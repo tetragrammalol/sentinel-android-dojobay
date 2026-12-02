@@ -1089,8 +1089,15 @@ class ImportBackUpActivity : SentinelActivity() {
         viewModel.viewModelScope.launch(Dispatchers.Default + importExceptionHandler) {
             val json = try {
                 // #555: a pasted backup is untrusted; SafeJson caps depth
-                // and value count before org.json runs.
-                SafeJson.parseObject(string, JsonSource.LOCAL)
+                // and value count before org.json runs. The character cap
+                // is the intake cap, so a valid 1 MB to 5 MB backup parses.
+                SafeJson.parseObject(
+                    string,
+                    JsonSource.LOCAL,
+                    maxChars = SafeJson.LOCAL_BACKUP_MAX_BYTES,
+                )
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 null
             }

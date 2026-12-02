@@ -53,6 +53,7 @@ import org.bitcoinj.crypto.ChildNumber
 import org.bouncycastle.util.encoders.Hex
 import com.samourai.sentinel.helpers.JsonSource
 import com.samourai.sentinel.helpers.SafeJson
+import org.json.JSONException
 import org.json.JSONObject
 import org.koin.java.KoinJavaComponent
 import java.nio.ByteBuffer
@@ -428,12 +429,16 @@ class AddNewPubKeyBottomSheet : GenericBottomSheet {
     companion object {
         private const val ARG_PUBKEY = "add_new_pubkey_arg_pubkey"
 
-        internal fun isDojoPairingPayload(payload: String): Boolean = runCatching {
+        internal fun isDojoPairingPayload(payload: String): Boolean = try {
             // #555: scanned/imported text is untrusted; SafeJson caps
-            // depth and value count before org.json runs.
+            // depth and value count before org.json runs. Only a parse
+            // failure means "not a pairing"; an Error or a coroutine
+            // cancellation is not swallowed.
             SafeJson.parseObject(payload.trim(), JsonSource.LOCAL)
                 .let { it.has("external") && it.has("payload") }
-        }.getOrDefault(false)
+        } catch (_: JSONException) {
+            false
+        }
     }
 }
 
@@ -849,10 +854,13 @@ class ScanPubKeyFragment : Fragment() {
             val decoder = StandardCharsets.UTF_8.newDecoder()
             val buf = ByteBuffer.wrap(urBytes as ByteArray)
             val charBuffer = decoder.decode(buf)
-            val xpubsJson = runCatching {
-                // #555: UR bytes decode to untrusted JSON text.
+            val xpubsJson = try {
+                // #555: UR bytes decode to untrusted JSON text. Only a
+                // parse failure yields the empty result.
                 SafeJson.parseObject(charBuffer.toString(), JsonSource.LOCAL)
-            }.getOrElse { return URAccountDecode(emptyList(), emptyList()) }
+            } catch (_: JSONException) {
+                return URAccountDecode(emptyList(), emptyList())
+            }
             try {
                 fingerprintHex = xpubsJson.getString("xfp").lowercase()
             } catch (e: Exception) {}

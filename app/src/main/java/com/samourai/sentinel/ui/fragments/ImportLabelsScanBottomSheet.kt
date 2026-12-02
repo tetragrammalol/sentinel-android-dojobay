@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import com.samourai.sentinel.helpers.JsonSource
 import com.samourai.sentinel.helpers.SafeJson
+import org.json.JSONException
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 
@@ -248,7 +249,12 @@ fun isValidLabelsJsonl(text: String): Boolean {
     val firstLine = text.lineSequence().firstOrNull { it.isNotBlank() } ?: return false
     // #555: scanned label lines are untrusted; SafeJson caps depth
     // and value count before org.json runs.
-    return runCatching { SafeJson.parseObject(firstLine, JsonSource.LOCAL) }.isSuccess
+    return try {
+        SafeJson.parseObject(firstLine, JsonSource.LOCAL)
+        true
+    } catch (_: JSONException) {
+        false
+    }
 }
 
 sealed class LabelQrPayload {

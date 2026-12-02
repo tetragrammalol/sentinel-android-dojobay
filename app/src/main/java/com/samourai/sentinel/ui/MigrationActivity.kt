@@ -15,9 +15,11 @@ import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.utils.showFloatingSnackBar
 import com.samourai.sentinel.ui.views.confirm
 import com.samourai.sentinel.util.FormatsUtil
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import com.samourai.sentinel.R
 import com.samourai.sentinel.helpers.JsonSource
 import com.samourai.sentinel.helpers.SafeJson
 import kotlinx.coroutines.withContext
@@ -134,7 +136,11 @@ class MigrationActivity : AppCompatActivity() {
                 val payload = file.readText()
                 // #555: sentinel.dat is untrusted stored input; SafeJson
                 // caps depth and value count before org.json runs.
-                val json = SafeJson.parseObject(payload, JsonSource.LOCAL)
+                val json = SafeJson.parseObject(
+                    payload,
+                    JsonSource.LOCAL,
+                    maxChars = SafeJson.LOCAL_BACKUP_MAX_BYTES,
+                )
 
                 if (json.has("xpubs")) {
                     val xpubs = json.getJSONArray("xpubs")
@@ -207,10 +213,16 @@ class MigrationActivity : AppCompatActivity() {
                     }
                 }
 
+            } catch (ex: CancellationException) {
+                throw ex
             } catch (ex: Exception) {
-
+                // The exception text can carry parser or file detail; show
+                // one fixed message instead.
                 withContext(Dispatchers.Main) {
-                    showFloatingSnackBar(binding.startAsFresh, "Error: ${ex.message}")
+                    showFloatingSnackBar(
+                        binding.startAsFresh,
+                        getString(R.string.invalid_payload),
+                    )
                 }
             }
         }

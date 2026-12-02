@@ -23,7 +23,7 @@ class DojoStatusRowTest {
             DojoStatusRow.present(DojoContact.Unknown, now, torReady = true, checking = false),
         )
         assertEquals(
-            DojoRowPresentation(DojoStatusRow.NOT_CHECKED, DojoRowTone.QUIET),
+            DojoRowPresentation(DojoStatusRow.CHECKING, DojoRowTone.AMBER),
             DojoStatusRow.present(
                 DojoContact.Unknown, now, torReady = true, checking = true,
                 checkingSinceMillis = now,
@@ -297,5 +297,48 @@ class DojoStatusRowTest {
                 DojoContact.Unreachable(now, "io"), now, torReady = true, force = true, torLive = true,
             ),
         )
+    }
+
+    @Test
+    fun anUnknownContactWithACheckInFlightIsAmberChecking() {
+        val row = DojoStatusRow.present(
+            DojoContact.Unknown, now, torReady = true, checking = true,
+            checkingSinceMillis = now, retrying = false,
+        )
+        assertEquals(DojoStatusRow.CHECKING, row.text)
+        assertEquals(DojoRowTone.AMBER, row.tone)
+        assertFalse(row.showRetry)
+    }
+
+    @Test
+    fun anIdleUnknownContactStaysQuietNotChecked() {
+        val row = DojoStatusRow.present(
+            DojoContact.Unknown, now, torReady = true, checking = false,
+        )
+        assertEquals(DojoStatusRow.NOT_CHECKED, row.text)
+        assertEquals(DojoRowTone.QUIET, row.tone)
+        assertFalse(row.showRetry)
+    }
+
+    @Test
+    fun anUnknownContactStillCheckingPastGraceIsCouldNotConfirm() {
+        val row = DojoStatusRow.present(
+            DojoContact.Unknown, now, torReady = true, checking = true,
+            checkingSinceMillis = now - grace - 1, retrying = false,
+        )
+        assertEquals(DojoStatusRow.COULD_NOT_CONFIRM, row.text)
+        assertEquals(DojoRowTone.AMBER, row.tone)
+        assertTrue(row.showRetry)
+    }
+
+    @Test
+    fun aReachableContactStillHoldsGreenWhileARecheckRunsInsideGrace() {
+        val row = DojoStatusRow.present(
+            DojoContact.Reachable(now - 1_000), now, torReady = true, checking = true,
+            checkingSinceMillis = now,
+        )
+        assertEquals(DojoStatusRow.CONNECTED, row.text)
+        assertEquals(DojoRowTone.GREEN, row.tone)
+        assertFalse(row.showRetry)
     }
 }

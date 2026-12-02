@@ -21,10 +21,12 @@ internal data class DojoRowPresentation(
  * A last successful contact stays "Connected" (green) for
  * [NetworkRowLiveliness.GRACE_MS] while a re-check runs, with no
  * checking cue. The window is measured from when the check started.
- * With no prior contact, the row stays on a quiet "Not checked yet"
- * until a result arrives or the window lapses. Hard failures (a Dojo
- * error or an unreachable host) change at once and offer "Tap to
- * retry". A retry in flight uses the shared "Checking…" line. Tor
+ * With no prior contact, an idle row stays on a quiet "Not checked
+ * yet". A check that is already running paints amber "Checking…"
+ * for the grace window, then "Could not confirm" if it lapses. Hard
+ * failures (a Dojo error or an unreachable host) change at once and
+ * offer "Tap to retry". A retry in flight uses the shared "Checking…"
+ * line (quiet). Tor
  * down, STARTING, or a 1–99 bootstrap never paints green: the check
  * is Tor-only and fail-closed. An ON-but-not-ready gap can keep the
  * last green only while its gap clock is inside 60s.
@@ -123,7 +125,14 @@ internal object DojoStatusRow {
             NetworkRowLiveliness.Phase.LAST_GOOD ->
                 DojoRowPresentation(CONNECTED, DojoRowTone.GREEN)
             NetworkRowLiveliness.Phase.UNCHECKED ->
-                DojoRowPresentation(NOT_CHECKED, DojoRowTone.QUIET)
+                // A live probe with no prior contact is a check, not
+                // an idle "Not checked yet". Reachable last-good and
+                // a lapsed window keep their own phases above.
+                if (checking && contact is DojoContact.Unknown) {
+                    DojoRowPresentation(CHECKING, DojoRowTone.AMBER)
+                } else {
+                    DojoRowPresentation(NOT_CHECKED, DojoRowTone.QUIET)
+                }
             NetworkRowLiveliness.Phase.RETRYING ->
                 DojoRowPresentation(CHECKING, DojoRowTone.QUIET)
             NetworkRowLiveliness.Phase.GRACE_EXCEEDED ->

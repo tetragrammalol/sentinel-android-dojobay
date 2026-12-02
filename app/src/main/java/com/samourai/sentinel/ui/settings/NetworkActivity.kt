@@ -570,6 +570,9 @@ class NetworkActivity : SentinelActivity() {
                 if (!isFinishing && !isDestroyed) setDojoStatus()
             }
         }
+        // Paint now: the fees call may take a while, and until it
+        // returns the row must show amber "Checking…", not a quiet
+        // "Not checked yet".
         setDojoStatus()
     }
 
@@ -771,7 +774,14 @@ class NetworkActivity : SentinelActivity() {
                         getString(R.string.explorer_status_bound, state.hostLabel.orEmpty()) to activeColor
                     }
                 NetworkRowLiveliness.Phase.UNCHECKED ->
-                    NetworkRowLiveliness.NOT_CHECKED to quietColor
+                    // Same as the Dojo row: a probe already running
+                    // with no last-known-good is "Checking…", not an
+                    // idle "Not checked yet".
+                    if (state.health == ExplorerHealth.CHECKING) {
+                        NetworkRowLiveliness.CHECKING to waiting
+                    } else {
+                        NetworkRowLiveliness.NOT_CHECKED to quietColor
+                    }
                 NetworkRowLiveliness.Phase.RETRYING ->
                     NetworkRowLiveliness.CHECKING to quietColor
                 NetworkRowLiveliness.Phase.GRACE_EXCEEDED ->

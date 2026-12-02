@@ -32,12 +32,14 @@ class SentinelTorManagerLivenessTest {
     fun setUp() {
         TorLiveness.gate.reset()
         manager.verifierOverride = null
+        manager.onRecoveryRestart = null
         setTor(EnumTorState.ON, 100, proxy = true)
     }
 
     @After
     fun tearDown() {
         manager.verifierOverride = null
+        manager.onRecoveryRestart = null
         TorLiveness.gate.reset()
         setTor(EnumTorState.OFF, 0, proxy = false)
     }
@@ -145,6 +147,40 @@ class SentinelTorManagerLivenessTest {
         } finally {
             manager.onManualStart = null
         }
+    }
+
+    @Test
+    fun `stop cancels an in-flight verify and never restarts Tor`() {
+        val release = CompletableDeferred<TorLivenessVerifier.Report>()
+        manager.verifierOverride = { release.await() }
+        var restarts = 0
+        manager.onRecoveryRestart = { restarts++ }
+
+        manager.onAppForegrounded(torRequired = true, backgroundedMs = 3_600_000)
+        assertEquals(TorLivenessPhase.VERIFYING, manager.getLivenessPhase())
+
+        manager.stop()
+        assertEquals(
+            "a cancelled check must not stay VERIFYING",
+            TorLivenessPhase.LIVE,
+            manager.getLivenessPhase(),
+        )
+
+        // If cancel did not take, this dead-SOCKS verdict would restart Tor.
+        release.complete(
+            TorLivenessVerifier.Report(
+                TorLivenessVerifier.Outcome.RESTART_SOCKS_DEAD,
+                socksOk = false, signalOk = null, circuit = null,
+            ),
+        )
+        Thread.sleep(400)
+        assertEquals(0, restarts)
+        assertEquals(TorLivenessPhase.LIVE, manager.getLivenessPhase())
+        assertEquals(
+            "no runtime in this test, so stop is a no-op on the daemon snapshot",
+            EnumTorState.ON,
+            manager.getTorState().state,
+        )
     }
 
     private fun setTor(state: EnumTorState, progress: Int, proxy: Boolean) {

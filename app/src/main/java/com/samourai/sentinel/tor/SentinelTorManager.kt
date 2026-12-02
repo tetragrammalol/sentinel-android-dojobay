@@ -246,6 +246,13 @@ object SentinelTorManager {
     @Volatile
     internal var onManualStart: (() -> Unit)? = null
 
+    /**
+     * Observes an actual [restartForRecovery]. Tests use this to prove
+     * a cancelled resume check never restarts Tor. Null in production.
+     */
+    @Volatile
+    internal var onRecoveryRestart: (() -> Unit)? = null
+
     /** Public entry: user-directed start. Resets the retry budget + episode state. */
     fun start() {
         onManualStart?.invoke()
@@ -300,10 +307,17 @@ object SentinelTorManager {
     @Synchronized
     fun stop() {
         Timber.i("stop() called")
-        val r = runtime ?: return
+        // Cancel before any early return so a check in flight cannot
+        // later treat a cleared proxy as a dead SOCKS port.
+        verifyJob?.cancel()
+        verifyJob = null
+        val r = runtime
         val st = getTorState().state
-        if (st == EnumTorState.OFF || st == EnumTorState.STOPPING || stopInFlight) {
-            Timber.i("stop() no-op: state=$st inFlight=$stopInFlight (#164 guard)")
+        if (r == null || st == EnumTorState.OFF || st == EnumTorState.STOPPING || stopInFlight) {
+            if (r != null) {
+                Timber.i("stop() no-op: state=$st inFlight=$stopInFlight (#164 guard)")
+            }
+            abandonInFlightVerify()
             return
         }
         stopInFlight = true
@@ -524,6 +538,12 @@ object SentinelTorManager {
                     "outcome=${report?.outcome ?: "TIMED_OUT"} socks=${report?.socksOk} " +
                     "signal=${report?.signalOk} circuit=${report?.circuit} elapsedMs=$elapsed",
             )
+            // #648 L1: stop() won. Do not restart, and do not mark the
+            // check complete: stop already reset the gate.
+            val st = getTorState().state
+            if (stopInFlight || st == EnumTorState.OFF || st == EnumTorState.STOPPING) {
+                return@launch
+            }
             if (report != null && report.outcome.restart) {
                 restartForRecovery("resume-${report.outcome.name.lowercase()}")
                 return@launch
@@ -566,8 +586,13 @@ object SentinelTorManager {
     private fun restartForRecovery(reason: String) {
         synchronized(this) {
             if (internalRestart) return
+            // #648 L1: a user stop in flight, or a daemon already down,
+            // must not be turned back on by a stale resume check.
+            val st = getTorState().state
+            if (stopInFlight || st == EnumTorState.OFF || st == EnumTorState.STOPPING) return
             internalRestart = true
         }
+        onRecoveryRestart?.invoke()
         Timber.w("tor restart for recovery ($reason), data dirs kept")
         DojoReachability.reset()
         val r = runtime
@@ -598,6 +623,13 @@ object SentinelTorManager {
             }
             startInternal() // re-arms the watchdog, fresh episode
         }
+    }
+
+    /** Drop a VERIFYING or ROTATING phase left by a cancelled resume check. */
+    private fun abandonInFlightVerify() {
+        if (liveness.phase == TorLivenessPhase.LIVE) return
+        liveness.reset()
+        publishLivenessPhase()
     }
 
     private fun publishLivenessPhase() {

@@ -18,6 +18,8 @@ import com.samourai.sentinel.util.FormatsUtil
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import com.samourai.sentinel.helpers.JsonSource
+import com.samourai.sentinel.helpers.SafeJson
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.koin.java.KoinJavaComponent.inject
@@ -130,7 +132,9 @@ class MigrationActivity : AppCompatActivity() {
         scope.launch {
             try {
                 val payload = file.readText()
-                val json = JSONObject(payload)
+                // #555: sentinel.dat is untrusted stored input; SafeJson
+                // caps depth and value count before org.json runs.
+                val json = SafeJson.parseObject(payload, JsonSource.LOCAL)
 
                 if (json.has("xpubs")) {
                     val xpubs = json.getJSONArray("xpubs")
@@ -198,7 +202,8 @@ class MigrationActivity : AppCompatActivity() {
 
                 if (json.has("dojo")) {
                     if (dojoUtil.validate(json.getString("dojo"))) {
-                        dojoPayload = JSONObject(json.getString("dojo")).toString()
+                        dojoPayload = SafeJson
+                            .parseObject(json.getString("dojo"), JsonSource.LOCAL).toString()
                     }
                 }
 

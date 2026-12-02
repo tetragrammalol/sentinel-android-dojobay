@@ -51,6 +51,8 @@ import com.sparrowwallet.hummingbird.registry.RegistryType
 import android.os.SystemClock
 import org.bitcoinj.crypto.ChildNumber
 import org.bouncycastle.util.encoders.Hex
+import com.samourai.sentinel.helpers.JsonSource
+import com.samourai.sentinel.helpers.SafeJson
 import org.json.JSONObject
 import org.koin.java.KoinJavaComponent
 import java.nio.ByteBuffer
@@ -427,8 +429,10 @@ class AddNewPubKeyBottomSheet : GenericBottomSheet {
         private const val ARG_PUBKEY = "add_new_pubkey_arg_pubkey"
 
         internal fun isDojoPairingPayload(payload: String): Boolean = runCatching {
-            val json = JSONObject(payload.trim())
-            json.has("external") && json.has("payload")
+            // #555: scanned/imported text is untrusted; SafeJson caps
+            // depth and value count before org.json runs.
+            SafeJson.parseObject(payload.trim(), JsonSource.LOCAL)
+                .let { it.has("external") && it.has("payload") }
         }.getOrDefault(false)
     }
 }
@@ -845,8 +849,10 @@ class ScanPubKeyFragment : Fragment() {
             val decoder = StandardCharsets.UTF_8.newDecoder()
             val buf = ByteBuffer.wrap(urBytes as ByteArray)
             val charBuffer = decoder.decode(buf)
-            val xpubsJson = runCatching { JSONObject(charBuffer.toString()) }
-                .getOrElse { return URAccountDecode(emptyList(), emptyList()) }
+            val xpubsJson = runCatching {
+                // #555: UR bytes decode to untrusted JSON text.
+                SafeJson.parseObject(charBuffer.toString(), JsonSource.LOCAL)
+            }.getOrElse { return URAccountDecode(emptyList(), emptyList()) }
             try {
                 fingerprintHex = xpubsJson.getString("xfp").lowercase()
             } catch (e: Exception) {}

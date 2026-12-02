@@ -227,10 +227,8 @@ class SafeJsonSourceGateTest {
 
         /** JSON the app just built. A network body must not be added here. */
         val APP_GENERATED = mapOf(
-            "PinVault.kt" to 1,
             "MainSettingsFragment.kt" to 1,
             "BackupPreviewLine.kt" to 1,
-            "DojoCredentialsBottomSheet.kt" to 1,
         )
 
         /**
@@ -238,13 +236,8 @@ class SafeJsonSourceGateTest {
          * string. The counts are closed. A new call fails.
          */
         val LOCAL_IMPORT_FOLLOW_UP = mapOf(
-            "ImportPayloadIntake.kt" to 1,
             "PairingPayloadImport.kt" to 3,
             "ExportImportUtil.kt" to 4,
-            "ImportBackUpActivity.kt" to 1,
-            "AddNewPubKeyBottomSheet.kt" to 2,
-            "ImportLabelsScanBottomSheet.kt" to 1,
-            "MigrationActivity.kt" to 2,
         )
     }
 }

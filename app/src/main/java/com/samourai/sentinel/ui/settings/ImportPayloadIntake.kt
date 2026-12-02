@@ -2,6 +2,8 @@ package com.samourai.sentinel.ui.settings
 
 import com.samourai.sentinel.util.ImportLimits
 import com.samourai.sentinel.util.ImportTooLargeException
+import com.samourai.sentinel.helpers.JsonSource
+import com.samourai.sentinel.helpers.SafeJson
 import org.json.JSONObject
 
 /**
@@ -35,7 +37,9 @@ internal fun intakeImportPayload(text: String): ImportPayloadIntake {
  */
 internal fun importPayloadAccepted(text: String): Boolean {
     val json = try {
-        JSONObject(text)
+        // #555: scanned/imported text is untrusted; SafeJson caps depth
+        // and value count before org.json runs.
+        SafeJson.parseObject(text, JsonSource.LOCAL)
     } catch (_: Exception) {
         return false
     }

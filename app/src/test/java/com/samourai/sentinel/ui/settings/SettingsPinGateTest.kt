@@ -485,56 +485,58 @@ class SettingsPinGateTest {
     }
 
     @Test
-    fun `dismissing the remove PIN pad mid-check does not uncheck or pop after a successful result`() {
+    fun `dismissing the remove PIN pad mid-check syncs the row when removal succeeds and does not pop`() {
         storePinInVault()
         val settings = openSettings()
         val fragment = settingsFragment(settings)
         val box = pinEnabledPref(settings)
         assertTrue(box.isChecked)
+        assertEquals(true, prefs.pinEnabled)
 
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         fragment.removePinDisabler = { _, _ ->
             entered.countDown()
             assertTrue("disabler latch timed out", release.await(10, TimeUnit.SECONDS))
+            // Mirror a successful PinVault.disable persist: clear the
+            // vault material and set pinEnabled = false.
+            prefs.pinHash = ""
+            prefs.pinKeyMaterial = ""
+            prefs.pinEnabled = false
             true
         }
 
-        clickPref(settings, "pinEnabled")
-        assertTrue(removePadVisible(settings))
-        val pad = removePad(settings)!!
+        val backStackAfterDismiss = dismissRemovePadDuringDisable(settings, entered, release)
 
-        enterRemovePin(settings, RIGHT_PIN)
-        assertTrue("disabler did not start", entered.await(5, TimeUnit.SECONDS))
+        waitUntil("PIN row syncs to the persisted disabled state") { !box.isChecked }
+        assertEquals(false, prefs.pinEnabled)
+        assertFalse(prefs.isPinConfigured())
+        assertDummyBackStackUntouched(settings, backStackAfterDismiss)
+    }
 
-        // Dismiss the pad in code while the background disable is still running.
-        pad.dismiss()
-        idle()
-        assertFalse(removePadVisible(settings))
+    @Test
+    fun `dismissing the remove PIN pad mid-check keeps the row checked when removal fails`() {
+        storePinInVault()
+        val settings = openSettings()
+        val fragment = settingsFragment(settings)
+        val box = pinEnabledPref(settings)
+        assertTrue(box.isChecked)
+        assertEquals(true, prefs.pinEnabled)
 
-        // Plant an unrelated back-stack entry the late result must not pop.
-        settings.supportFragmentManager.beginTransaction()
-            .add(android.R.id.content, Fragment(), "sentinel-708-dummy")
-            .addToBackStack("sentinel-708-dummy")
-            .commit()
-        idle()
-        assertNotNull(settings.supportFragmentManager.findFragmentByTag("sentinel-708-dummy"))
-        val backStackAfterDismiss = settings.supportFragmentManager.backStackEntryCount
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        fragment.removePinDisabler = { _, _ ->
+            entered.countDown()
+            assertTrue("disabler latch timed out", release.await(10, TimeUnit.SECONDS))
+            false
+        }
 
-        release.countDown()
-        idle()
-        waitUntil("overlay dismisses after remove-PIN check finishes") { !removingPinOverlayVisible() }
+        val backStackAfterDismiss = dismissRemovePadDuringDisable(settings, entered, release)
 
-        assertTrue("PIN checkbox must stay checked after pad dismissal", box.isChecked)
+        assertTrue("PIN checkbox must stay checked when removal fails", box.isChecked)
+        assertEquals(true, prefs.pinEnabled)
         assertTrue(prefs.isPinConfigured())
-        assertFalse(settings.isFinishing)
-        assertEquals(
-            "late result must not pop an unrelated back-stack entry",
-            backStackAfterDismiss,
-            settings.supportFragmentManager.backStackEntryCount,
-        )
-        assertNotNull(settings.supportFragmentManager.findFragmentByTag("sentinel-708-dummy"))
-        assertFalse(removePadVisible(settings))
+        assertDummyBackStackUntouched(settings, backStackAfterDismiss)
     }
 
     @Test
@@ -610,6 +612,49 @@ class SettingsPinGateTest {
     private fun gatePadVisible(activity: SettingsActivity): Boolean {
         val pad = gatePad(activity)
         return pad != null && pad.isAdded && pad.view != null
+    }
+
+    private fun dismissRemovePadDuringDisable(
+        settings: SettingsActivity,
+        entered: CountDownLatch,
+        release: CountDownLatch,
+    ): Int {
+        clickPref(settings, "pinEnabled")
+        assertTrue(removePadVisible(settings))
+        val pad = removePad(settings)!!
+
+        enterRemovePin(settings, RIGHT_PIN)
+        assertTrue("disabler did not start", entered.await(5, TimeUnit.SECONDS))
+
+        // Dismiss the pad in code while the background disable is still running.
+        pad.dismiss()
+        idle()
+        assertFalse(removePadVisible(settings))
+
+        // Plant an unrelated back-stack entry the late result must not pop.
+        settings.supportFragmentManager.beginTransaction()
+            .add(android.R.id.content, Fragment(), "sentinel-708-dummy")
+            .addToBackStack("sentinel-708-dummy")
+            .commit()
+        idle()
+        assertNotNull(settings.supportFragmentManager.findFragmentByTag("sentinel-708-dummy"))
+        val backStackAfterDismiss = settings.supportFragmentManager.backStackEntryCount
+
+        release.countDown()
+        idle()
+        waitUntil("overlay dismisses after remove-PIN check finishes") { !removingPinOverlayVisible() }
+        return backStackAfterDismiss
+    }
+
+    private fun assertDummyBackStackUntouched(activity: SettingsActivity, expectedCount: Int) {
+        assertFalse(activity.isFinishing)
+        assertEquals(
+            "late result must not pop an unrelated back-stack entry",
+            expectedCount,
+            activity.supportFragmentManager.backStackEntryCount,
+        )
+        assertNotNull(activity.supportFragmentManager.findFragmentByTag("sentinel-708-dummy"))
+        assertFalse(removePadVisible(activity))
     }
 
     private fun pinEnabledPref(activity: SettingsActivity): CheckBoxPreference {

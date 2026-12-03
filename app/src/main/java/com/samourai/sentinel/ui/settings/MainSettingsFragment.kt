@@ -764,22 +764,29 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         kdfOverlay.show("Removing pin\u2026")
         val filesDir = requireContext().filesDir
         settingsScope.launch {
-            val removed = withContext(Dispatchers.IO) {
-                val ok = removePinDisabler(pin, filesDir)
-                if (ok) {
-                    accessFactory.reset()
-                    dojoUtility.store()
-                    collectionRepository.sync()
+            val removed = try {
+                withContext(Dispatchers.IO) {
+                    val ok = removePinDisabler(pin, filesDir)
+                    if (ok) {
+                        accessFactory.reset()
+                        dojoUtility.store()
+                        collectionRepository.sync()
+                    }
+                    ok
                 }
-                ok
+            } finally {
+                kdfOverlay.dismiss()
             }
-            kdfOverlay.dismiss()
             // #708: same late-result guard as #663 for the Settings gate.
             // A result that arrives after the pad has been dismissed must
-            // not uncheck the preference or pop an unrelated back-stack entry.
+            // not dismiss the pad or pop an unrelated back-stack entry.
+            // If the fragment is still attached, sync the row from the
+            // persisted pinEnabled value so a successful disable cannot
+            // leave "User PIN code enabled" on screen.
             if (!isAdded) return@launch
             val current = parentFragmentManager.findFragmentByTag(TAG_PIN_ENTER) as? LockScreenDialog
             if (current !== lockScreenDialog || !lockScreenDialog.isAdded || lockScreenDialog.view == null || lockScreenDialog.isRemoving) {
+                checkBox.isChecked = prefsUtil.pinEnabled == true
                 return@launch
             }
             if (removed) {

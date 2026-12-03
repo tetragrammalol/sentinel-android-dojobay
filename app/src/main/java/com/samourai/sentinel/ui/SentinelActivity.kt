@@ -91,14 +91,13 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
         // Prefs are nullable by design (GenericPrefDelegate<T?>); `!!` here crashed
         // on a fresh install and after clearAll().
         if (prefsUtil.isPinConfigured() && accessFactory.isTimedOut) {
-            startActivity(Intent(this, MainActivity::class.java).apply {
-                // #528: CLEAR_TASK is ignored unless NEW_TASK is set too.
-                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK or Intent.FLAG_ACTIVITY_NEW_TASK)
-            })
-            // Finish and bail out: continuing to resume behind the lock screen
-            // leaves this activity in a half-initialised state, and anything that
-            // subsequently touches its views throws.
-            finish()
+            // #290: lock in place. The lock screen is pushed on top of
+            // this activity instead of clearing the task, so a correct
+            // PIN returns here with the flow intact. The lock screen is
+            // opaque and sets the screenshot policy; backing out of it
+            // removes the whole task (#528).
+            startActivity(MainActivity.relockIntent(this))
+            // Bail out: nothing below may run on a locked session.
             return
         }
         // #511: apply Disable Screenshots both ways. The old branch
@@ -126,7 +125,8 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
     override fun onUserInteraction() {
         super.onUserInteraction()
         if (prefsUtil.isPinConfigured()) {
-            accessFactory.updatePin()
+            // #290: never revives an expired window; the lock does.
+            accessFactory.refreshIfActive()
         }
     }
 

@@ -7,6 +7,7 @@ import android.view.ViewGroup
 import android.os.Looper
 import android.widget.TextView
 import androidx.core.os.bundleOf
+import androidx.preference.CheckBoxPreference
 import androidx.preference.Preference
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -63,10 +64,10 @@ import java.util.ArrayDeque
 import java.nio.charset.StandardCharsets
 
 /**
- * #288 / #331: Export and Erase must ask for the PIN when one is
- * configured. After #317 the PIN lives in PinVault key material and
- * pinHash is blank, so the gate has to follow isPinConfigured() and
- * PinVault.unlock, not pinHash alone.
+ * #288 / #331 / #680: Export, Erase, and turning street mode off must
+ * ask for the PIN when one is configured. After #317 the PIN lives in
+ * PinVault key material and pinHash is blank, so the gate has to follow
+ * isPinConfigured() and PinVault.verify, not pinHash alone.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -482,7 +483,110 @@ class SettingsPinGateTest {
         assertTrue(vault.verify(WRONG_PIN) is UnlockResult.Unavailable)
     }
 
-    private fun storePinInVault() {
+    @Test
+    fun `turning street mode on is ungated even when a PIN is configured`() {
+        storePinInVault()
+        prefs.streetMode = false
+        val settings = openSettings()
+        assertFalse(streetModeChecked(settings))
+
+        clickPref(settings, "streetMode")
+
+        assertFalse(gatePadVisible(settings))
+        assertEquals(true, prefs.streetMode)
+        assertTrue(streetModeChecked(settings))
+    }
+
+    @Test
+    fun `turning street mode off with no PIN configured happens immediately`() {
+        assertFalse(prefs.isPinConfigured())
+        prefs.streetMode = true
+        val settings = openSettings()
+        assertTrue(streetModeChecked(settings))
+
+        clickPref(settings, "streetMode")
+
+        assertFalse(gatePadVisible(settings))
+        assertEquals(false, prefs.streetMode)
+        assertFalse(streetModeChecked(settings))
+    }
+
+    @Test
+    fun `turning street mode off with a PIN configured waits for a valid PIN`() {
+        storePinInVault()
+        prefs.streetMode = true
+        val settings = openSettings()
+        clickPref(settings, "streetMode")
+        assertTrue(gatePadVisible(settings))
+        assertStreetModeStillOn(settings)
+
+        enterGatePin(settings, WRONG_PIN)
+        waitUntil("incorrect PIN is shown for street mode") { incorrectPinShown(settings) }
+        assertTrue(gatePadVisible(settings))
+        assertStreetModeStillOn(settings)
+
+        enterGatePin(settings, RIGHT_PIN)
+        waitUntil("street mode turns off") { prefs.streetMode == false }
+        assertFalse(gatePadVisible(settings))
+        assertEquals(false, prefs.streetMode)
+        assertFalse(streetModeChecked(settings))
+    }
+
+    @Test
+    fun `cancel, unavailable vault, and process recreation leave street mode on`() {
+        storePinInVault()
+        prefs.streetMode = true
+        val settings = openSettings()
+        clickPref(settings, "streetMode")
+        assertTrue(gatePadVisible(settings))
+        assertStreetModeStillOn(settings)
+
+        settings.onBackPressedDispatcher.onBackPressed()
+        idle()
+        assertFalse(gatePadVisible(settings))
+        assertStreetModeStillOn(settings)
+
+        closeActivity()
+        ShadowDialog.reset()
+        prefs.pinKeyMaterial = "not-valid-json"
+        prefs.streetMode = true
+        val unavailable = openSettings()
+        clickPref(unavailable, "streetMode")
+        assertTrue(gatePadVisible(unavailable))
+        enterGatePin(unavailable, RIGHT_PIN)
+        waitUntil("PIN unavailable is shown for street mode") { pinUnavailableShown(unavailable) }
+        assertTrue(gatePadVisible(unavailable))
+        assertFalse(incorrectPinShown(unavailable))
+        assertStreetModeStillOn(unavailable)
+
+        closeActivity()
+        ShadowDialog.reset()
+        storePinInVault()
+        prefs.streetMode = true
+        val beforeRecreate = openSettings()
+        clickPref(beforeRecreate, "streetMode")
+        assertTrue(gatePadVisible(beforeRecreate))
+        assertStreetModeStillOn(beforeRecreate)
+
+        controller = controller!!.recreate()
+        idle()
+        val recreated = controller!!.get()
+        waitUntil("gate pad closes after recreation") { !gatePadVisible(recreated) }
+        assertStreetModeStillOn(recreated)
+    }
+
+    private fun streetModeChecked(activity: SettingsActivity): Boolean {
+        val pref = settingsFragment(activity).findPreference<CheckBoxPreference>("streetMode")
+        assertNotNull("missing streetMode preference", pref)
+        return pref!!.isChecked
+    }
+
+    private fun assertStreetModeStillOn(activity: SettingsActivity) {
+        assertEquals(true, prefs.streetMode)
+        assertTrue(streetModeChecked(activity))
+    }
+
+        private fun storePinInVault() {
         PinVault(prefs).enable(RIGHT_PIN)
         prefs.pinHash = ""
         assertTrue(prefs.isPinConfigured())

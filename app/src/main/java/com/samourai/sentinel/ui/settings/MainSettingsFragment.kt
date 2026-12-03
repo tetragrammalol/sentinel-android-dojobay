@@ -104,8 +104,8 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
      */
     private var pendingNewPin: String? = null
 
-    /** #288: the destructive actions that ask for the PIN first. */
-    private enum class GatedAction { EXPORT, ERASE }
+    /** #288 / #680: the settings actions that ask for the PIN first. */
+    private enum class GatedAction { EXPORT, ERASE, STREET_OFF }
 
     /**
      * #288: which action a successful PIN entry should run. Memory of this
@@ -148,6 +148,9 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
      */
     private val padBackStackListener = FragmentManager.OnBackStackChangedListener {
         syncPadAccessibility()
+        // #680: Back or a refused gate must leave the checkbox in
+        // agreement with prefs, never showing off while street mode is on.
+        if (preferenceManager != null) syncStreetModePref()
     }
 
     /**
@@ -231,11 +234,24 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         }
 
         val streetModePref = findPreference<CheckBoxPreference>("streetMode")
-        streetModePref?.isChecked = prefsUtil.streetMode ?: false
         streetModePref?.let { pref ->
-            pref.setOnPreferenceClickListener {
-                prefsUtil.streetMode = pref.isChecked
-                true
+            syncStreetModePref()
+            // #680: do not let the checkbox flip itself. Turning street
+            // mode off is a reveal and must wait for the PIN when one is
+            // configured. Returning false matches pinEnabled: the widget
+            // stays put until we write prefs and sync the box ourselves.
+            pref.setOnPreferenceChangeListener { _, newValue ->
+                if (newValue == true) {
+                    prefsUtil.streetMode = true
+                    syncStreetModePref()
+                } else {
+                    // Keep the current (on) state visible until the
+                    // gated action writes the off value, or until a
+                    // refused attempt resyncs it.
+                    syncStreetModePref()
+                    requirePin(GatedAction.STREET_OFF)
+                }
+                false
             }
         }
 
@@ -622,7 +638,8 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
      * person at the keyboard chooses, and Erase destroys the wallet - both
      * previously ran straight from a tap, so anyone holding the unlocked
      * phone could do either. Being inside the unlock window is not consent
-     * for those two.
+     * for those two. Turning street mode off is the same class of reveal
+     * (#680): every masked amount becomes visible.
      *
      * With no PIN configured there is nothing to check and the action runs as
      * before; this gate is not a substitute for setting one.
@@ -699,7 +716,21 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         when (action) {
             GatedAction.EXPORT -> export()
             GatedAction.ERASE -> clearWallet()
+            GatedAction.STREET_OFF -> {
+                prefsUtil.streetMode = false
+                syncStreetModePref()
+            }
         }
+    }
+
+    /**
+     * #680: the checkbox is only a mirror of [PrefsUtil.streetMode]. The
+     * change listener never lets the widget commit first, so a cancelled
+     * or failed PIN entry has to put the box back from prefs.
+     */
+    private fun syncStreetModePref() {
+        findPreference<CheckBoxPreference>("streetMode")?.isChecked =
+            prefsUtil.streetMode ?: false
     }
 
     private fun onPinEntered(pin: String) {

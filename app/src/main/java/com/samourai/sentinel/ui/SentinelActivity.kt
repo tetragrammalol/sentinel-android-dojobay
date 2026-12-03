@@ -31,6 +31,17 @@ import kotlin.math.roundToInt
 internal fun shouldBounceUnadmittedSession(sessionAdmitted: Boolean): Boolean =
     !sessionAdmitted
 
+/** #290: a touch that finds the window expired must lock, not just fail to refresh. */
+internal fun shouldRelockOnInteraction(refreshed: Boolean): Boolean = !refreshed
+
+/**
+ * #290: fragments that start hardware (the camera scanners) from their
+ * own onResume ask this first. True while the hosting activity is
+ * locked in place; they resume again once the PIN returns.
+ */
+internal fun androidx.fragment.app.Fragment.isHostSessionLocked(): Boolean =
+    (activity as? SentinelActivity)?.relocking == true
+
 open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
 
     private val accessFactory: AccessFactory by inject(AccessFactory::class.java);
@@ -86,17 +97,18 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
         overridePendingTransition(R.anim.no_anim, R.anim.slide_out)
     }
 
-    override fun onResume() {
+    /**
+     * #290: final so a subclass cannot run resume work on a locked
+     * session. Subclasses put that work in [onAdmittedResume], which
+     * runs only after the session passed the idle check below.
+     */
+    final override fun onResume() {
         super.onResume()
+        relocking = false
         // Prefs are nullable by design (GenericPrefDelegate<T?>); `!!` here crashed
         // on a fresh install and after clearAll().
         if (prefsUtil.isPinConfigured() && accessFactory.isTimedOut) {
-            // #290: lock in place. The lock screen is pushed on top of
-            // this activity instead of clearing the task, so a correct
-            // PIN returns here with the flow intact. The lock screen is
-            // opaque and sets the screenshot policy; backing out of it
-            // removes the whole task (#528).
-            startActivity(MainActivity.relockIntent(this))
+            lockInPlace()
             // Bail out: nothing below may run on a locked session.
             return
         }
@@ -108,6 +120,26 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
         if (!hasShowingLockScreen()) {
             window.applyScreenshotPolicy(prefsUtil.displaySecure == true)
         }
+        onAdmittedResume()
+    }
+
+    /** Resume work for subclasses. Never called while the session is expired. */
+    protected open fun onAdmittedResume() {}
+
+    /** #290: true while a re-lock launched from this activity is on its way up. */
+    internal var relocking = false
+        private set
+
+    /**
+     * #290: lock in place. The lock screen is pushed on top of this
+     * activity instead of clearing the task, so a correct PIN returns
+     * here with the flow intact. The lock screen is opaque and sets the
+     * screenshot policy; backing out of it removes the whole task (#528).
+     */
+    private fun lockInPlace() {
+        if (relocking) return
+        relocking = true
+        startActivity(MainActivity.relockIntent(this))
     }
 
     /**
@@ -125,8 +157,13 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
     override fun onUserInteraction() {
         super.onUserInteraction()
         if (prefsUtil.isPinConfigured()) {
-            // #290: never revives an expired window; the lock does.
-            accessFactory.refreshIfActive()
+            // #290: never revives an expired window. An activity that
+            // stayed in front past the window locks on this touch, not
+            // at the next resume.
+            val refreshed = accessFactory.refreshIfActive()
+            if (shouldRelockOnInteraction(refreshed)) {
+                lockInPlace()
+            }
         }
     }
 

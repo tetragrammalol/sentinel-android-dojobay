@@ -92,17 +92,79 @@ class PinInactivityTimeoutTest {
     }
 
     @Test
+    fun `interaction after expiry relocks and interaction inside the window does not`() {
+        access.updatePin()
+        now += window + 1
+        assertTrue(shouldRelockOnInteraction(access.refreshIfActive()))
+        now = 1_000L
+        access.updatePin()
+        now += window - 1
+        assertFalse(shouldRelockOnInteraction(access.refreshIfActive()))
+    }
+
+    @Test
+    fun `a foreground touch on an expired session launches the relock`() {
+        val activity = source("app/src/main/java/com/samourai/sentinel/ui/SentinelActivity.kt")
+        val start = activity.indexOf("override fun onUserInteraction()")
+        val body = activity.substring(start, activity.indexOf("override fun onOptionsItemSelected"))
+        assertTrue(body.contains("accessFactory.refreshIfActive()"))
+        assertTrue(body.contains("shouldRelockOnInteraction(refreshed)"))
+        assertTrue(body.contains("lockInPlace()"))
+        assertFalse(body.contains("updatePin()"))
+        val lock = activity.substring(activity.indexOf("private fun lockInPlace()"), activity.indexOf("override fun onUserInteraction()"))
+        assertTrue(lock.contains("if (relocking) return"))
+        assertTrue(lock.indexOf("relocking = true") < lock.indexOf("startActivity("))
+    }
+
+    @Test
     fun `expiry locks in place instead of clearing the task`() {
         val activity = source("app/src/main/java/com/samourai/sentinel/ui/SentinelActivity.kt")
-        val start = activity.indexOf("override fun onResume()")
-        val body = activity.substring(start, activity.indexOf("// #511", start))
+        val start = activity.indexOf("final override fun onResume()")
+        val body = activity.substring(start, activity.indexOf("protected open fun onAdmittedResume()", start))
         assertTrue(body.contains("accessFactory.isTimedOut"))
-        assertTrue(body.contains("MainActivity.relockIntent(this)"))
+        assertTrue(body.contains("lockInPlace()"))
         assertFalse(body.contains("CLEAR_TASK"))
         assertFalse(body.contains("finish()"))
-        assertTrue(body.indexOf("return", body.indexOf("relockIntent")) > 0)
+        val lock = activity.substring(activity.indexOf("private fun lockInPlace()"), activity.indexOf("override fun onUserInteraction()"))
+        assertTrue(lock.contains("MainActivity.relockIntent(this)"))
+        assertFalse(lock.contains("CLEAR_TASK"))
+        // Locked: bail out before the admitted hook. Admitted: the hook runs last.
+        val bail = body.indexOf("return", body.indexOf("lockInPlace()"))
+        assertTrue(bail > 0)
+        assertTrue(bail < body.indexOf("onAdmittedResume()"))
         assertTrue(activity.contains("accessFactory.refreshIfActive()"))
         assertFalse(activity.contains("accessFactory.updatePin()"))
+    }
+
+    @Test
+    fun `subclass resume work cannot run on a locked session`() {
+        val activity = source("app/src/main/java/com/samourai/sentinel/ui/SentinelActivity.kt")
+        assertTrue(activity.contains("final override fun onResume()"))
+        val root = sequenceOf(File("app/src/main/java"), File("src/main/java")).first { it.isDirectory }
+        val offenders = root.walkTopDown().filter { it.extension == "kt" }.filter { file ->
+            val text = file.readText()
+            // BroadcastTx.kt only overrides onResume in its ScanTxFragment.
+            file.name != "SentinelActivity.kt" && file.name != "BroadcastTx.kt" && text.contains(": SentinelActivity") &&
+                text.contains("override fun onResume()")
+        }.map { it.name }.toList()
+        assertTrue(offenders.toString(), offenders.isEmpty())
+        listOf("home/HomeActivity.kt", "settings/NetworkActivity.kt").forEach {
+            val text = source("app/src/main/java/com/samourai/sentinel/ui/$it")
+            assertTrue(it, text.contains("override fun onAdmittedResume()"))
+        }
+    }
+
+    @Test
+    fun `camera scanner fragments do not start while the host is locked`() {
+        listOf(
+            "broadcast/BroadcastTx.kt",
+            "dojo/DojoConfigureBottomSheet.kt",
+            "tools/sweep/SweepPrivKeyFragment.kt",
+            "fragments/AddNewPubKeyBottomSheet.kt",
+        ).forEach {
+            val text = source("app/src/main/java/com/samourai/sentinel/ui/$it")
+            assertTrue(it, text.contains("if (isHostSessionLocked()) return"))
+        }
     }
 
     @Test

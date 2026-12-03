@@ -1,5 +1,6 @@
 package com.samourai.sentinel.ui.tools.sweep
 
+import com.samourai.sentinel.ui.isHostSessionLocked
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipboardManager
@@ -1323,6 +1324,7 @@ class ScanPrivKeyFragment : BottomSheetDialogFragment() {
 
     override fun onResume() {
         super.onResume()
+        if (isHostSessionLocked()) return
         if (AndroidUtil.isPermissionGranted(Manifest.permission.CAMERA, appContext)) {
             mCodeScanner.startScanner()
         }

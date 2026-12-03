@@ -267,8 +267,6 @@ android {
     testOptions {
         unitTests {
             includeAndroidResources = true
-            // #290: AccessFactory reads SystemClock.elapsedRealtime; plain JVM tests get 0.
-            returnDefaultValues = true
         }
     }
 }

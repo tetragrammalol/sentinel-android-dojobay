@@ -126,18 +126,21 @@ class DojoVersionDisplayOnlyTest {
 
     @After
     fun tearDown() {
-        activities.closeAll()
-        savedEnableTor.forEach { (p, enabled) -> p.enableTor = enabled }
-        if (savedPayloads.isNotEmpty()) {
-            val payload = DojoUtility::class.java.getDeclaredField("dojoPayload").apply { isAccessible = true }
-            savedPayloads.forEach { (d, value) -> payload.set(d, value) }
+        try {
+            activities.closeAll()
+        } finally {
+            savedEnableTor.forEach { (p, enabled) -> p.enableTor = enabled }
+            if (savedPayloads.isNotEmpty()) {
+                val payload = DojoUtility::class.java.getDeclaredField("dojoPayload").apply { isAccessible = true }
+                savedPayloads.forEach { (d, value) -> payload.set(d, value) }
+            }
+            dojo.clearDojo()
+            setTor(on = false, proxy = null)
+            DojoReportedVersion.clear(prefs)
+            GlobalContext.getOrNull()?.let { stopKoin() }
+            socks.close()
+            server.shutdown()
         }
-        dojo.clearDojo()
-        setTor(on = false, proxy = null)
-        DojoReportedVersion.clear(prefs)
-        GlobalContext.getOrNull()?.let { stopKoin() }
-        socks.close()
-        server.shutdown()
     }
 
     private val pairedHost = "d".repeat(56) + ".onion"

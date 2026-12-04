@@ -94,9 +94,12 @@ class PrePairNoVersionTest {
 
     @After
     fun tearDown() {
-        activities.closeAll()
-        setTorProxy(null)
-        GlobalContext.getOrNull()?.let { stopKoin() }
+        try {
+            activities.closeAll()
+        } finally {
+            setTorProxy(null)
+            GlobalContext.getOrNull()?.let { stopKoin() }
+        }
     }
 
     private fun setTor(proxy: Proxy?) {

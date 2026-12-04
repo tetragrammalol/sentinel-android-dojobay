@@ -69,13 +69,16 @@ class PinGateUiTest {
 
     @After
     fun tearDown() {
-        activities.closeAll()
-        prefs.pinHash = savedPinHash
-        prefs.pinKeyMaterial = savedPinKey
-        prefs.pinEnabled = savedPinEnabled
-        prefs.scramblePin = savedScramble
-        prefs.haptics = savedHaptics
-        if (GlobalContext.getOrNull() != null) stopKoin()
+        try {
+            activities.closeAll()
+        } finally {
+            prefs.pinHash = savedPinHash
+            prefs.pinKeyMaterial = savedPinKey
+            prefs.pinEnabled = savedPinEnabled
+            prefs.scramblePin = savedScramble
+            prefs.haptics = savedHaptics
+            if (GlobalContext.getOrNull() != null) stopKoin()
+        }
     }
 
     @Test

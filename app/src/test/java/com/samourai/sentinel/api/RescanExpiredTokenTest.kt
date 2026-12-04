@@ -138,17 +138,20 @@ class RescanExpiredTokenTest {
 
     @After
     fun tearDown() {
-        activities.closeAll()
-        if (this::api.isInitialized) {
-            api.beforeNewCall = null
-            api.afterCall = null
-            api.onResponseClosed = null
-            runCatching { api.client.connectionPool.evictAll() }
+        try {
+            activities.closeAll()
+        } finally {
+            if (this::api.isInitialized) {
+                api.beforeNewCall = null
+                api.afterCall = null
+                api.onResponseClosed = null
+                runCatching { api.client.connectionPool.evictAll() }
+            }
+            restorePairingGate()
+            Timber.uproot(tree)
+            assertNoSecretsInLogs()
+            server.shutdown()
         }
-        restorePairingGate()
-        Timber.uproot(tree)
-        assertNoSecretsInLogs()
-        server.shutdown()
     }
 
     @Test

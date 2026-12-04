@@ -92,12 +92,15 @@ class PayNymWaitScreenTest {
 
     @After
     fun tearDown() {
-        activities.closeAll()
-        setTor(EnumTorState.OFF, 0)
-        if (GlobalContext.getOrNull() != null) stopKoin()
-        val field = AccessFactory::class.java.getDeclaredField("sessionAdmitted")
-        field.isAccessible = true
-        field.setBoolean(null, false)
+        try {
+            activities.closeAll()
+        } finally {
+            setTor(EnumTorState.OFF, 0)
+            if (GlobalContext.getOrNull() != null) stopKoin()
+            val field = AccessFactory::class.java.getDeclaredField("sessionAdmitted")
+            field.isAccessible = true
+            field.setBoolean(null, false)
+        }
     }
 
     private fun looper() = shadowOf(Looper.getMainLooper())

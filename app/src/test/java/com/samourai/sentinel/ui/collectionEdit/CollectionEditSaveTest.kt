@@ -95,17 +95,20 @@ class CollectionEditSaveTest {
 
     @After
     fun tearDown() {
-        activities.closeAll()
-        if (GlobalContext.getOrNull() != null) {
-            stopKoin()
-        }
-        PubKeyRequests.clear()
-        val app = ApplicationProvider.getApplicationContext<Application>()
-        val access = AccessFactory.getInstance(app)
-        if (savedAdmitted) access.admitSession() else {
-            val field = AccessFactory::class.java.getDeclaredField("sessionAdmitted")
-            field.isAccessible = true
-            field.setBoolean(null, false)
+        try {
+            activities.closeAll()
+        } finally {
+            if (GlobalContext.getOrNull() != null) {
+                stopKoin()
+            }
+            PubKeyRequests.clear()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val access = AccessFactory.getInstance(app)
+            if (savedAdmitted) access.admitSession() else {
+                val field = AccessFactory::class.java.getDeclaredField("sessionAdmitted")
+                field.isAccessible = true
+                field.setBoolean(null, false)
+            }
         }
     }
 

@@ -58,8 +58,11 @@ class HideOverlayWindowsTest {
 
     @After
     fun tearDown() {
-        activities.closeAll()
-        if (GlobalContext.getOrNull() != null) stopKoin()
+        try {
+            activities.closeAll()
+        } finally {
+            if (GlobalContext.getOrNull() != null) stopKoin()
+        }
     }
 
     @Test

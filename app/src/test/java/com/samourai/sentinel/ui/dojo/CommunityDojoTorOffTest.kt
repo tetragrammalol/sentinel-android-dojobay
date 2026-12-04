@@ -92,16 +92,19 @@ class CommunityDojoTorOffTest {
 
     @After
     fun tearDown() {
-        activities.closeAll()
-        SentinelTorManager.onManualStart = null
-        startCount = 0
-        setTor(EnumTorState.OFF, 0, proxy = false)
-        prefs.enableTor = false
-        SentinelTorManager::class.java.getDeclaredField("runtime").apply {
-            isAccessible = true
-            set(SentinelTorManager, null)
+        try {
+            activities.closeAll()
+        } finally {
+            SentinelTorManager.onManualStart = null
+            startCount = 0
+            setTor(EnumTorState.OFF, 0, proxy = false)
+            prefs.enableTor = false
+            SentinelTorManager::class.java.getDeclaredField("runtime").apply {
+                isAccessible = true
+                set(SentinelTorManager, null)
+            }
+            GlobalContext.getOrNull()?.let { stopKoin() }
         }
-        GlobalContext.getOrNull()?.let { stopKoin() }
     }
 
     @Test

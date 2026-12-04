@@ -70,11 +70,14 @@ class ImportPinKdfOverlayTest {
 
     @After
     fun tearDown() {
-        activities.closeAll()
-        setSessionAdmitted(false)
-        if (startedKoin && GlobalContext.getOrNull() != null) {
-            stopKoin()
-            startedKoin = false
+        try {
+            activities.closeAll()
+        } finally {
+            setSessionAdmitted(false)
+            if (startedKoin && GlobalContext.getOrNull() != null) {
+                stopKoin()
+                startedKoin = false
+            }
         }
     }
 

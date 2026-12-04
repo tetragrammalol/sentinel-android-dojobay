@@ -73,11 +73,14 @@ class PayNymPageTest {
 
     @After
     fun clearSession() {
-        activities.closeAll()
-        if (GlobalContext.getOrNull() != null) stopKoin()
-        val field = AccessFactory::class.java.getDeclaredField("sessionAdmitted")
-        field.isAccessible = true
-        field.setBoolean(null, false)
+        try {
+            activities.closeAll()
+        } finally {
+            if (GlobalContext.getOrNull() != null) stopKoin()
+            val field = AccessFactory::class.java.getDeclaredField("sessionAdmitted")
+            field.isAccessible = true
+            field.setBoolean(null, false)
+        }
     }
 
     @Test

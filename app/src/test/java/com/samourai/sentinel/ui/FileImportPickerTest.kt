@@ -108,21 +108,24 @@ class FileImportPickerTest {
 
     @After
     fun tearDown() {
-        activities.closeAll()
-        setCheckActivities(false)
-        removePicker()
-        if (GlobalContext.getOrNull() != null) {
-            stopKoin()
+        try {
+            activities.closeAll()
+        } finally {
+            setCheckActivities(false)
+            removePicker()
+            if (GlobalContext.getOrNull() != null) {
+                stopKoin()
+            }
+            prefs?.let {
+                it.pinHash = savedPinHash
+                it.pinKeyMaterial = savedPinKey
+                it.pinEnabled = savedPinEnabled
+                it.displaySecure = savedSecure
+            }
+            staticBoolean("sessionAdmitted", savedAdmitted)
+            staticLong("lastPin", savedLastPin)
+            ShadowToast.reset()
         }
-        prefs?.let {
-            it.pinHash = savedPinHash
-            it.pinKeyMaterial = savedPinKey
-            it.pinEnabled = savedPinEnabled
-            it.displaySecure = savedSecure
-        }
-        staticBoolean("sessionAdmitted", savedAdmitted)
-        staticLong("lastPin", savedLastPin)
-        ShadowToast.reset()
     }
 
     @Test

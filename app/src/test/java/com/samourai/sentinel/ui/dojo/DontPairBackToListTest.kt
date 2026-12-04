@@ -84,8 +84,11 @@ class DontPairBackToListTest {
 
     @After
     fun tearDown() {
-        activities.closeAll()
-        GlobalContext.getOrNull()?.let { stopKoin() }
+        try {
+            activities.closeAll()
+        } finally {
+            GlobalContext.getOrNull()?.let { stopKoin() }
+        }
     }
 
     private fun setTorReady() {

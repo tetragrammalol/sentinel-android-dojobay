@@ -71,8 +71,11 @@ class PayNymViewSpinnerTest {
 
     @After
     fun tearDownKoin() {
-        activities.closeAll()
-        GlobalContext.getOrNull()?.let { stopKoin() }
+        try {
+            activities.closeAll()
+        } finally {
+            GlobalContext.getOrNull()?.let { stopKoin() }
+        }
     }
 
     private fun startSheetKoin(): PrefsUtil {

@@ -84,10 +84,13 @@ class SweepCollectionRaceTest {
 
     @After
     fun tearDown() {
-        activities.closeAll()
-        if (::api.isInitialized) api.release.countDown()
-        idleMain()
-        if (GlobalContext.getOrNull() != null) stopKoin()
+        try {
+            activities.closeAll()
+        } finally {
+            if (::api.isInitialized) api.release.countDown()
+            idleMain()
+            if (GlobalContext.getOrNull() != null) stopKoin()
+        }
     }
 
     @Test

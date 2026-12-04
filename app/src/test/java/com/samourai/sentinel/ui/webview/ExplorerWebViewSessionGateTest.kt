@@ -68,9 +68,12 @@ class ExplorerWebViewSessionGateTest {
 
     @After
     fun tearDown() {
-        activities.closeAll()
-        if (GlobalContext.getOrNull() != null) stopKoin()
-        setSessionAdmitted(false)
+        try {
+            activities.closeAll()
+        } finally {
+            if (GlobalContext.getOrNull() != null) stopKoin()
+            setSessionAdmitted(false)
+        }
     }
 
     @Test

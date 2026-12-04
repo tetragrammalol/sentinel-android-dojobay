@@ -60,10 +60,13 @@ class SweepValidationLoadingTest {
 
     @After
     fun drainMainThread() {
-        activities.closeAll()
-        // validate() and SentinelState both post main-thread work. Finish it
-        // before Koin is torn down.
-        shadowOf(android.os.Looper.getMainLooper()).idle()
+        try {
+            activities.closeAll()
+        } finally {
+            // validate() and SentinelState both post main-thread work. Finish it
+            // before Koin is torn down.
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+        }
     }
 
     @Test

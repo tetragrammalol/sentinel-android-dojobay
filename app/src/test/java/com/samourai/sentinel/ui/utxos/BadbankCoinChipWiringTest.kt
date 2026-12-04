@@ -100,9 +100,12 @@ class BadbankCoinChipWiringTest {
 
     @After
     fun tearDown() {
-        activities.closeAll()
-        if (this::db.isInitialized) db.close()
-        if (GlobalContext.getOrNull() != null) stopKoin()
+        try {
+            activities.closeAll()
+        } finally {
+            if (this::db.isInitialized) db.close()
+            if (GlobalContext.getOrNull() != null) stopKoin()
+        }
     }
 
     @Test

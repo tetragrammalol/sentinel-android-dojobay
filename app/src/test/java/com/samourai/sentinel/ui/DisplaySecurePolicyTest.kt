@@ -104,16 +104,18 @@ class DisplaySecurePolicyTest {
 
     @After
     fun tearDown() {
-        controller?.pause()?.stop()?.destroy()
-        activities.closeAll()
-        controller = null
-        prefs.displaySecure = savedSecure
-        prefs.pinHash = savedPinHash
-        prefs.pinKeyMaterial = savedPinKey
-        prefs.pinEnabled = savedPinEnabled
-        sessionAdmitted(savedAdmitted)
-        DojoUtility.skipAsyncPayloadRead = false
-        if (GlobalContext.getOrNull() != null) stopKoin()
+        try {
+            activities.closeAll()
+        } finally {
+            controller = null
+            prefs.displaySecure = savedSecure
+            prefs.pinHash = savedPinHash
+            prefs.pinKeyMaterial = savedPinKey
+            prefs.pinEnabled = savedPinEnabled
+            sessionAdmitted(savedAdmitted)
+            DojoUtility.skipAsyncPayloadRead = false
+            if (GlobalContext.getOrNull() != null) stopKoin()
+        }
     }
 
     @Test

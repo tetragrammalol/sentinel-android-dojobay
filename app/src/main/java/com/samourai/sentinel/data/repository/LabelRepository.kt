@@ -267,7 +267,11 @@ class LabelRepository {
      * diagram and a BIP-329 export read it like any other), but tagged
      * [OWN_COMPOSE_ORIGIN] so [labelledAddrRefs] leaves it out: the
      * walk keeps offering the address until it really has history, so
-     * an abandoned self-transfer never burns a receive index.
+     * a self-transfer never burns a receive index.
+     *
+     * Called only once the transaction is broadcast (the compose label
+     * is held in memory until then, see PendingDestinationLabel), so an
+     * abandoned compose never reaches this door at all.
      *
      * An address that already carries a label from anywhere else keeps
      * that label's origin (only the text changes), so a mark that

@@ -299,9 +299,16 @@ class TxDiagramTest {
     }
 
     @Test
-    fun `#729 the address caption names the collections, else the row title`() {
-        assertEquals("Desktop, ColdCard", addressCaptionSubject("March DCA savings", listOf("Desktop", "ColdCard")))
-        assertEquals("Desktop", addressCaptionSubject("Payment", listOf("Desktop")))
+    fun `#729 the address caption carries the full row title, then the collections`() {
+        assertEquals(
+            "March DCA savings, Desktop, Hardware signer",
+            addressCaptionSubject("March DCA savings", listOf("Desktop", "Hardware signer")),
+        )
+        assertEquals("Payment, Desktop", addressCaptionSubject("Payment", listOf("Desktop")))
+        // a long title is carried whole, never shortened
+        val long = "Quarterly consolidation of the small deposits from the old cold storage wallet"
+        assertEquals(long, addressCaptionSubject(long, emptyList()))
+        assertEquals("$long, Desktop", addressCaptionSubject(long, listOf("Desktop")))
         assertEquals("Payment", addressCaptionSubject("Payment", emptyList()))
         assertEquals("Landlord", addressCaptionSubject("Landlord", emptyList()))
         assertEquals("Change", addressCaptionSubject("Change", emptyList()))
@@ -311,7 +318,7 @@ class TxDiagramTest {
     fun `#729 the spoken row name carries the collections the chips show`() {
         assertEquals("Payment", rowSpokenName("Payment", emptyList()))
         assertEquals("Rent, Desktop", rowSpokenName("Rent", listOf("Desktop")))
-        assertEquals("Rent, Desktop, ColdCard", rowSpokenName("Rent", listOf("Desktop", "ColdCard")))
+        assertEquals("Rent, Desktop, Hardware signer", rowSpokenName("Rent", listOf("Desktop", "Hardware signer")))
     }
 
     private fun whirlpoolMatch(id: String, label: String, account: Int?) =
@@ -333,8 +340,8 @@ class TxDiagramTest {
     fun `#729 the Whirlpool advisory fires for Premix, Postmix and Bad Bank, never Deposit`() {
         for (account in WhirlpoolAccount.values()) {
             assertEquals(
-                listOf(WhirlpoolAdvisory(account, listOf("Desktop ColdCard"))),
-                whirlpoolAdvisoriesFor(listOf(whirlpoolMatch("a", "Desktop ColdCard", account.number)), fromPicker = false),
+                listOf(WhirlpoolAdvisory(account, listOf("Desktop Hardware signer"))),
+                whirlpoolAdvisoriesFor(listOf(whirlpoolMatch("a", "Desktop Hardware signer", account.number)), fromPicker = false),
             )
         }
         // Deposit (account 0), a standalone address (null) and no match say nothing.
@@ -387,12 +394,12 @@ class TxDiagramTest {
             addressLabels = emptyMap(),
             ownOutputs = mapOf(
                 ownScriptKey(scriptOf(destination)) to
-                    listOf(whirlpoolMatch("a", "Desktop ColdCard", WhirlpoolAccount.POSTMIX.number)),
+                    listOf(whirlpoolMatch("a", "Desktop Hardware signer", WhirlpoolAccount.POSTMIX.number)),
             ),
             destinationFromPicker = fromPicker,
         )
         assertEquals(
-            listOf(WhirlpoolAdvisory(WhirlpoolAccount.POSTMIX, listOf("Desktop ColdCard"))),
+            listOf(WhirlpoolAdvisory(WhirlpoolAccount.POSTMIX, listOf("Desktop Hardware signer"))),
             build(fromPicker = false).whirlpoolAdvisories,
         )
         assertEquals(emptyList<WhirlpoolAdvisory>(), build(fromPicker = true).whirlpoolAdvisories)

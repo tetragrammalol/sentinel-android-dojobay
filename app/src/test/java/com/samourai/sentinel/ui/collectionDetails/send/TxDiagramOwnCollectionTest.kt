@@ -245,18 +245,18 @@ class TxDiagramOwnCollectionTest {
 
     @Test
     fun `a pasted Premix, Postmix or Bad Bank address raises the Whirlpool advisory`() {
-        val (wallet, accounts) = pairedWallet("Desktop ColdCard", seedByte = 41)
+        val (wallet, accounts) = pairedWallet("Desktop Hardware signer", seedByte = 41)
         for (account in WhirlpoolAccount.values()) {
             val destination = accounts.getValue(account).receiveAt(2)
             val diagram = review(destination, collections = listOf(collection("spend", "Spending", spending.pub), wallet))
             assertEquals(
                 "$account",
-                listOf(WhirlpoolAdvisory(account, listOf("Desktop ColdCard"))),
+                listOf(WhirlpoolAdvisory(account, listOf("Desktop Hardware signer"))),
                 diagram.whirlpoolAdvisories,
             )
             val payment = diagram.rows.single { it.kind == TxDiagramRow.Kind.DESTINATION }
             assertTrue(payment.selfTransfer)
-            assertEquals(listOf("Desktop ColdCard"), payment.collections)
+            assertEquals(listOf("Desktop Hardware signer"), payment.collections)
         }
     }
 
@@ -264,9 +264,9 @@ class TxDiagramOwnCollectionTest {
     fun `the Whirlpool advisory says the account and the collection`() {
         val ctx = ApplicationProvider.getApplicationContext<Application>()
         assertEquals(
-            "This pays a Whirlpool Postmix address in Desktop ColdCard. " +
+            "This pays a Whirlpool Postmix address in Desktop Hardware signer. " +
                 "Whirlpool accounts normally only receive through mixing.",
-            whirlpoolAdvisoryText(ctx, WhirlpoolAdvisory(WhirlpoolAccount.POSTMIX, listOf("Desktop ColdCard"))),
+            whirlpoolAdvisoryText(ctx, WhirlpoolAdvisory(WhirlpoolAccount.POSTMIX, listOf("Desktop Hardware signer"))),
         )
         assertEquals(
             "This pays a Whirlpool Premix address in Phone, Desktop. " +
@@ -282,7 +282,7 @@ class TxDiagramOwnCollectionTest {
 
     @Test
     fun `a pasted Deposit address or an outside address raises no Whirlpool advisory`() {
-        val (wallet, accounts) = pairedWallet("Desktop ColdCard", seedByte = 42)
+        val (wallet, accounts) = pairedWallet("Desktop Hardware signer", seedByte = 42)
         val deposit = review(accounts.getValue(null).receiveAt(2), collections = listOf(wallet))
         assertEquals(emptyList<WhirlpoolAdvisory>(), deposit.whirlpoolAdvisories)
         assertTrue(deposit.rows.single { it.kind == TxDiagramRow.Kind.DESTINATION }.selfTransfer)
@@ -295,7 +295,7 @@ class TxDiagramOwnCollectionTest {
     fun `a picked destination never raises the Whirlpool advisory`() {
         // The picker only walks a receive account; even an address that
         // a Whirlpool account also holds stays quiet when it was picked.
-        val (wallet, accounts) = pairedWallet("Desktop ColdCard", seedByte = 43)
+        val (wallet, accounts) = pairedWallet("Desktop Hardware signer", seedByte = 43)
         for (account in WhirlpoolAccount.values()) {
             val pub = accounts.getValue(account).pub
             val destination = accounts.getValue(account).receiveAt(2)

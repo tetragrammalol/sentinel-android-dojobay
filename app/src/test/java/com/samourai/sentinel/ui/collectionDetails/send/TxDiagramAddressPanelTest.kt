@@ -97,9 +97,9 @@ class TxDiagramAddressPanelTest {
             sheet,
             TxDiagramRowSpec(
                 "March DCA savings", "0.008", null, TxDiagramGlyph.SELF_TRANSFER,
-                chips = listOf("Desktop", "ColdCard"), address = selfAddress,
-                caption = caption("Desktop, ColdCard"),
-                spoken = "March DCA savings, Desktop, ColdCard 0.008",
+                chips = listOf("Desktop", "Hardware signer"), address = selfAddress,
+                caption = caption("March DCA savings, Desktop, Hardware signer"),
+                spoken = "March DCA savings, Desktop, Hardware signer 0.008",
             ),
         )
         val pay = row(
@@ -111,7 +111,7 @@ class TxDiagramAddressPanelTest {
             TxDiagramRowSpec("Change", "0.0022", null, TxDiagramGlyph.CHANGE, address = changeAddress, caption = caption("Change")),
         )
         row(sheet, TxDiagramRowSpec("Fee", "0.0001", null, TxDiagramGlyph.FEE))
-        sheet.controller.register(0, self, selfAddress, caption("Desktop, ColdCard"), TxDiagramGlyph.SELF_TRANSFER)
+        sheet.controller.register(0, self, selfAddress, caption("March DCA savings, Desktop, Hardware signer"), TxDiagramGlyph.SELF_TRANSFER)
         sheet.controller.register(1, pay, payAddress, caption("Payment"), TxDiagramGlyph.PAYMENT)
         sheet.controller.register(2, change, changeAddress, caption("Change"), TxDiagramGlyph.CHANGE)
         layout(sheet)
@@ -166,7 +166,7 @@ class TxDiagramAddressPanelTest {
     @Test
     fun `one quiet non-interactive chip per collection, none for an outside payment`() {
         val sheet = sheet()
-        for (names in listOf(listOf("Desktop"), listOf("Desktop", "ColdCard"), listOf("Phone", "Desktop", "Sparrow"))) {
+        for (names in listOf(listOf("Desktop"), listOf("Desktop", "Hardware signer"), listOf("Phone", "Desktop", "Sparrow"))) {
             val view = row(sheet, TxDiagramRowSpec("Payment", "1", null, TxDiagramGlyph.SELF_TRANSFER, chips = names))
             val chips = view.findViewById<TxDiagramChipFlow>(R.id.txDiagramRowChips)
             assertEquals(View.VISIBLE, chips.visibility)
@@ -194,7 +194,7 @@ class TxDiagramAddressPanelTest {
             sheet,
             TxDiagramRowSpec(
                 "Payment", "1", null, TxDiagramGlyph.SELF_TRANSFER,
-                chips = listOf("Phone", "Desktop", "Sparrow", "ColdCard Mk4 Backup wallet from the old office"),
+                chips = listOf("Phone", "Desktop", "Sparrow", "Hardware signer Mk4 Backup wallet from the old office"),
             ),
         )
         val chips = view.findViewById<TxDiagramChipFlow>(R.id.txDiagramRowChips)
@@ -255,6 +255,72 @@ class TxDiagramAddressPanelTest {
 
     // --- the panel ---
 
+    // --- a long title: shortened in the row, whole in the panel ---
+
+    private val longTitle =
+        "Quarterly consolidation of the small deposits that came in from the old cold " +
+            "storage wallet before the migration, kept together for the accountant"
+
+    private fun longTitleRow(sheet: Sheet): View {
+        val subject = addressCaptionSubject(longTitle, listOf("Desktop"))
+        val view = row(
+            sheet,
+            TxDiagramRowSpec(
+                longTitle, "0.008", null, TxDiagramGlyph.SELF_TRANSFER,
+                chips = listOf("Desktop"), address = selfAddress, caption = caption(subject),
+                spoken = rowSpokenName(longTitle, listOf("Desktop")) + " 0.008",
+            ),
+        )
+        sheet.controller.register(0, view, selfAddress, caption(subject), TxDiagramGlyph.SELF_TRANSFER)
+        layout(sheet)
+        return view
+    }
+
+    @Test
+    fun `a long row title stays on one ellipsized line`() {
+        val sheet = sheet()
+        val view = longTitleRow(sheet)
+        val name = view.findViewById<TextView>(R.id.txDiagramRowName)
+        assertEquals(1, name.maxLines)
+        assertEquals(android.text.TextUtils.TruncateAt.END, name.ellipsize)
+        // the full title is still the row's text, only drawn shortened
+        assertEquals(longTitle, name.text.toString())
+    }
+
+    @Test
+    fun `the open panel's caption shows the full title, wrapped, never ellipsized`() {
+        val sheet = sheet()
+        val view = longTitleRow(sheet)
+        view.performClick()
+        layout(sheet)
+        val expected = caption(addressCaptionSubject(longTitle, listOf("Desktop")))
+        assertEquals(expected, sheet.caption.text.toString())
+        assertTrue(sheet.caption.text.toString().contains(longTitle))
+        assertEquals(Int.MAX_VALUE, sheet.caption.maxLines)
+        assertNull(sheet.caption.ellipsize)
+        // free to wrap: no single-line cap, a height that follows its text,
+        // and the width left over beside the icon (Robolectric's legacy
+        // text metrics cannot prove the wrapping itself; the 360dp render
+        // does)
+        assertFalse(sheet.caption.isSingleLine)
+        assertEquals(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, sheet.caption.layoutParams.height)
+        assertEquals(0, sheet.caption.layoutParams.width)
+        assertEquals(android.view.Gravity.TOP, (sheet.caption.parent as LinearLayout).gravity and android.view.Gravity.VERTICAL_GRAVITY_MASK)
+        // the address below it is untouched by the longer caption
+        assertEquals(selfAddress, sheet.address.text.toString().replace("\n", ""))
+    }
+
+    @Test
+    fun `TalkBack announces the full title in the caption`() {
+        val sheet = sheet()
+        val view = longTitleRow(sheet)
+        view.performClick()
+        val expected = caption(addressCaptionSubject(longTitle, listOf("Desktop")))
+        assertEquals(view to "$expected, $selfAddress", sheet.announced.last())
+        assertTrue(sheet.announced.last().second.contains(longTitle))
+        assertTrue(view.contentDescription.toString().contains(longTitle))
+    }
+
     @Test
     fun `tapping a row opens one full-width panel with its caption, glyph and chunked address`() {
         val sheet = sheet()
@@ -268,7 +334,7 @@ class TxDiagramAddressPanelTest {
         assertEquals(View.VISIBLE, sheet.panel.visibility)
         assertTrue(self.isSelected)
         assertFalse(pay.isSelected)
-        assertEquals("Desktop, ColdCard address", sheet.caption.text.toString())
+        assertEquals("March DCA savings, Desktop, Hardware signer address", sheet.caption.text.toString())
         assertEquals(View.VISIBLE, sheet.icon.visibility)
         assertEquals(R.drawable.ic_tx_self_transfer_24dp, shadowOf(sheet.icon.drawable).createdFromResId)
         // full card width: the panel spans the card's content, wider than a column
@@ -344,18 +410,18 @@ class TxDiagramAddressPanelTest {
         assertTrue(self.isFocusable)
         assertTrue(self.isClickable)
         assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, sheet.panel.importantForAccessibility)
-        assertEquals("March DCA savings, Desktop, ColdCard 0.008", self.contentDescription.toString())
+        assertEquals("March DCA savings, Desktop, Hardware signer 0.008", self.contentDescription.toString())
 
         self.performClick()
-        assertEquals(self to "Desktop, ColdCard address, $selfAddress", sheet.announced.last())
+        assertEquals(self to "March DCA savings, Desktop, Hardware signer address, $selfAddress", sheet.announced.last())
         // while open the row's own description carries the plain address
         assertEquals(
-            "March DCA savings, Desktop, ColdCard 0.008, Desktop, ColdCard address: $selfAddress",
+            "March DCA savings, Desktop, Hardware signer 0.008, March DCA savings, Desktop, Hardware signer address: $selfAddress",
             self.contentDescription.toString(),
         )
         pay.performClick()
         assertEquals(pay to "Payment address, $payAddress", sheet.announced.last())
-        assertEquals("March DCA savings, Desktop, ColdCard 0.008", self.contentDescription.toString())
+        assertEquals("March DCA savings, Desktop, Hardware signer 0.008", self.contentDescription.toString())
         pay.performClick()
         assertEquals(pay to "Payment address hidden", sheet.announced.last())
         assertEquals("Payment 0.007", pay.contentDescription.toString())

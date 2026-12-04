@@ -192,7 +192,9 @@
                          in a side column, and no row ever grows. One panel at a
                          time: tapping another row swaps it, tapping the open
                          row closes it. The caption repeats the row's marker and
-                         names whose address it is. The address is zebra-striped
+                         the row's FULL title (the row itself shortens a long
+                         title to one ellipsized line; here it wraps, never
+                         cut) and the collections it pays. The address is zebra-striped
                          Roboto Mono, never truncated, and breaks only between
                          4-character chunks. The row stays the single focusable
                          unit for TalkBack (the open and close are announced),
@@ -214,7 +216,7 @@
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:gravity="center_vertical"
+                            android:gravity="top"
                             android:orientation="horizontal"
                             android:paddingStart="4dp">
 
@@ -222,6 +224,7 @@
                                 android:id="@+id/txDiagramAddressPanelIcon"
                                 android:layout_width="12dp"
                                 android:layout_height="12dp"
+                                android:layout_marginTop="2dp"
                                 android:alpha="0.9"
                                 android:contentDescription="@null"
                                 android:visibility="gone" />
@@ -232,6 +235,7 @@
                                 android:layout_height="wrap_content"
                                 android:layout_marginStart="6dp"
                                 android:layout_weight="1"
+                                android:ellipsize="none"
                                 android:fontFamily="sans-serif-medium"
                                 android:textColor="@color/md_grey_500"
                                 android:textSize="11sp" />

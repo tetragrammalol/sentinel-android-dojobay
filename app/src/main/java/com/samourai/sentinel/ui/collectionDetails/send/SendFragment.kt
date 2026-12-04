@@ -520,12 +520,14 @@ class SendFragment : Fragment() {
 
     /** #706: the Compose-tap work - makeTx, then the diagram build. */
     private fun composeTap() {
-        // #644: the label typed beside To is written at compose, for
-        // a typed external destination and (#729) for a verified
-        // own-collection pick alike. The own pick's label is stored so
-        // the fresh-address walk does not count it, so it never marks
-        // the receive address as handed out. A blank label writes
-        // nothing.
+        // #644: the label typed beside To is noted at compose, for a
+        // typed external destination and (#729) for a verified
+        // own-collection pick alike, but only held for the review: it
+        // is written when a transaction paying that address is
+        // broadcast, so backing out of the review stores nothing. An
+        // own pick's label is stored so the fresh-address walk does
+        // not count it, so it never marks the receive address as
+        // handed out. A blank label notes nothing.
         viewModel.setDestinationLabel(
             fragmentSpendBinding.destinationLabelEditText.text?.toString().orEmpty()
         )

@@ -247,13 +247,13 @@ internal fun glyphOf(row: TxDiagramRow): TxDiagramGlyph = when (row.kind) {
 
 /**
  * #729: who the full-width address panel says the address belongs
- * to: the matched collection names, comma-joined in row order, for a
- * payment to the user's own collections; otherwise the row's own
- * title (its label, or Payment / Change). The screen appends
- * " address".
+ * to: the row's FULL title (a row shortens a long title to one
+ * ellipsized line, the panel never does), then the collections the
+ * payment pays when it pays our own. The screen appends " address",
+ * and the panel's caption wraps rather than cut it.
  */
 internal fun addressCaptionSubject(title: String, collections: List<String>): String =
-    if (collections.isNotEmpty()) collections.joinToString(", ") else title
+    rowSpokenName(title, collections)
 
 /**
  * #729: how TalkBack names a row: its title, then the collections it

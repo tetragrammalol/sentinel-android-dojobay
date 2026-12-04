@@ -165,7 +165,7 @@ class TxDiagramColumnLayoutTest {
         val inputs = root.findViewById<LinearLayout>(R.id.txDiagramInputs)
         val outputs = root.findViewById<LinearLayout>(R.id.txDiagramOutputs)
         addRows(inputs, 2, "Input")
-        addChipRow(outputs, "March DCA savings", listOf("Desktop", "ColdCard"))
+        addChipRow(outputs, "March DCA savings", listOf("Desktop", "Hardware signer"))
         addRows(outputs, 3, "Out")
         layout(root)
 
@@ -200,7 +200,7 @@ class TxDiagramColumnLayoutTest {
         val outputs = root.findViewById<LinearLayout>(R.id.txDiagramOutputs)
         val links = root.findViewById<TxDiagramLinks>(R.id.txDiagramLinks)
         addRows(inputs, 2, "Input")
-        addChipRow(outputs, "March DCA savings", listOf("Desktop", "ColdCard"))
+        addChipRow(outputs, "March DCA savings", listOf("Desktop", "Hardware signer"))
         addRows(outputs, 3, "Out")
         links.setSlots(listOf(10L, 5L), listOf(8L, 4L, 2L, 1L), 15L)
         layout(root)

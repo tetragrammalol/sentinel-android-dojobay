@@ -40,10 +40,11 @@ import org.robolectric.annotation.Config
 
 /**
  * #729 (#644 follow-up): the label typed beside To is kept on a
- * verified own-collection pick - written, and shown on the review the
- * way an external send's label is - without marking the fresh receive
- * address as handed out. #644's guard existed because the fresh walk
- * skips a labelled address: an abandoned compose would burn the index.
+ * verified own-collection pick - stored once the transaction is
+ * finalized (see ComposeLabelFinalizeTest for the timing), and shown on
+ * the review the way an external send's label is - without marking the
+ * fresh receive address as handed out. #644's guard existed because the
+ * fresh walk skips a labelled address, which would burn the index.
  * These tests run the real walk (setOwnDestination) against a real
  * in-memory label store, before and after the label lands.
  */
@@ -152,28 +153,29 @@ class SendOwnDestinationLabelTest {
     }
 
     @Test
-    fun `a label typed on a picked own destination is kept and shown`() {
+    fun `a label typed on a picked own destination is not written at the compose tap`() {
         val (vm, index) = pick(depositPub(seedByte = 61, counter = 3))
         assertEquals(3, index)
-        val fresh = vm.destinationAddress()!!
         vm.setDestinationLabel("  Consolidation ")
-        drainUntil { runBlocking { labels.addrLabels()[fresh] } == "Consolidation" }
-        // the review diagram reads addrLabels(): the label is there, trimmed
-        assertEquals("Consolidation", runBlocking { labels.addrLabels()[fresh] })
-        assertEquals(LabelRepository.OWN_COMPOSE_ORIGIN, originOf(fresh))
+        Thread.sleep(200)
+        shadowOf(Looper.getMainLooper()).idle()
+        // held for the review, stored only when the transaction is finalized
+        assertTrue(runBlocking { labels.addrLabels() }.isEmpty())
+        assertEquals(0, runBlocking { db.labelEntryDao().getAll(labels.currentNetwork()).size })
     }
 
     @Test
-    fun `the kept label does not mark the receive address as handed out, so the index does not advance`() {
+    fun `the own-compose label, once stored, does not mark the receive address as handed out, so the index does not advance`() {
         val pub = depositPub(seedByte = 62, counter = 5)
         val (first, firstIndex) = pick(pub)
         val fresh = first.destinationAddress()!!
-        first.setDestinationLabel("Cold storage top-up")
-        drainUntil { runBlocking { labels.addrLabels()[fresh] } != null }
+        // the door the broadcast hook uses for a picked own destination
+        runBlocking { labels.setOwnComposeAddrLabel(fresh, "Cold storage top-up") }
+        assertEquals(LabelRepository.OWN_COMPOSE_ORIGIN, originOf(fresh))
         assertFalse(runBlocking { labels.labelledAddrRefs() }.contains(fresh))
 
-        // Compose abandoned. The next pick of the same collection walks
-        // to the very same address and index: nothing was burned.
+        // The next pick of the same collection walks to the very same
+        // address and index: nothing was burned.
         val (second, secondIndex) = pick(pub)
         assertEquals(firstIndex, secondIndex)
         assertEquals(fresh, second.destinationAddress())
@@ -223,17 +225,5 @@ class SendOwnDestinationLabelTest {
         assertNull(originOf(address))
         assertTrue(runBlocking { labels.labelledAddrRefs() }.contains(address))
         assertEquals("Pasted and labelled", runBlocking { labels.addrLabels()[address] })
-    }
-
-    @Test
-    fun `an external typed destination is still labelled as a handed-out mark`() {
-        val vm = sendViewModel()
-        vm.ownOutputCollections = { emptyList() }
-        val address = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"
-        vm.setDestinationAddress(address)
-        vm.setDestinationLabel("Landlord")
-        drainUntil { runBlocking { labels.addrLabels()[address] } == "Landlord" }
-        assertNull(originOf(address))
-        assertTrue(runBlocking { labels.labelledAddrRefs() }.contains(address))
     }
 }

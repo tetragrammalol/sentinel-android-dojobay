@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- #729: a diagram row's background. Transparent until the row's
      address is open in the full-width panel under the diagram; then a
-     faint accent wash with a 2dp accent bar on the leading edge, the
-     same bar the panel wears, so the eye ties the two together. -->
+     faint accent wash (theme colorAccent at 12%) with a 2dp accent bar
+     on the leading edge, the same bar the panel wears, so the eye ties
+     the two together. -->
 <selector xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:state_selected="true">
         <layer-list>
@@ -18,7 +19,7 @@
                 android:gravity="start|fill_vertical"
                 android:top="4dp">
                 <shape android:shape="rectangle">
-                    <solid android:color="@color/v3_accent" />
+                    <solid android:color="?attr/colorAccent" />
                     <corners android:radius="1dp" />
                 </shape>
             </item>

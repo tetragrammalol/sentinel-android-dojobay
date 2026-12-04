@@ -8,6 +8,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.test.core.app.ApplicationProvider
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.access.AccessFactory
+import com.samourai.sentinel.test.LiveActivities
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.views.KdfProgressOverlay
 import kotlinx.coroutines.CompletableDeferred
@@ -45,6 +46,8 @@ import org.robolectric.shadows.ShadowDialog
 @Config(sdk = [34])
 class ImportPinKdfOverlayTest {
 
+    private val activities = LiveActivities()
+
     private var startedKoin = false
 
     @Before
@@ -67,6 +70,7 @@ class ImportPinKdfOverlayTest {
 
     @After
     fun tearDown() {
+        activities.closeAll()
         setSessionAdmitted(false)
         if (startedKoin && GlobalContext.getOrNull() != null) {
             stopKoin()
@@ -156,7 +160,7 @@ class ImportPinKdfOverlayTest {
 
     @Test
     fun destroyingTheImportScreenDismissesAShowingOverlay() {
-        val controller = Robolectric.buildActivity(ImportBackUpActivity::class.java)
+        val controller = activities.track(Robolectric.buildActivity(ImportBackUpActivity::class.java))
         val activity = controller.create().start().resume().get()
         val overlay = kdfOverlay(activity)
         overlay.show(FRESH_IMPORT_PIN_LABEL)
@@ -168,7 +172,7 @@ class ImportPinKdfOverlayTest {
     }
 
     private fun shownHost(): KdfProgressOverlay {
-        val controller = Robolectric.buildActivity(KdfHostActivity::class.java)
+        val controller = activities.track(Robolectric.buildActivity(KdfHostActivity::class.java))
         return controller.create().start().resume().get().overlay
     }
 

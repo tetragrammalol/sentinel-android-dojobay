@@ -13,6 +13,7 @@ import androidx.viewpager2.widget.ViewPager2
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.access.AccessFactory
 import com.samourai.sentinel.data.db.SentinelCollectionStore
+import com.samourai.sentinel.test.LiveActivities
 import com.samourai.sentinel.ui.dojo.DojoConfigureBottomSheet
 import com.samourai.sentinel.ui.dojo.DojoCredentialsBottomSheet
 import com.samourai.sentinel.ui.dojo.DojoUtility
@@ -55,6 +56,8 @@ import java.io.File
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class DisplaySecurePolicyTest {
+
+    private val activities = LiveActivities()
 
     private companion object {
         const val API_KEY = "synthetic-node-key"
@@ -102,6 +105,7 @@ class DisplaySecurePolicyTest {
     @After
     fun tearDown() {
         controller?.pause()?.stop()?.destroy()
+        activities.closeAll()
         controller = null
         prefs.displaySecure = savedSecure
         prefs.pinHash = savedPinHash
@@ -114,7 +118,7 @@ class DisplaySecurePolicyTest {
 
     @Test
     fun `policy sets and clears only the secure flag`() {
-        val window = Robolectric.buildActivity(Activity::class.java).setup().get().window
+        val window = activities.track(Robolectric.buildActivity(Activity::class.java)).setup().get().window
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.applyScreenshotPolicy(true)
         assertTrue(window.isScreenshotBlocked())
@@ -494,7 +498,7 @@ class DisplaySecurePolicyTest {
     }
 
     private fun launch(): PolicyHostActivity {
-        val created = Robolectric.buildActivity(PolicyHostActivity::class.java)
+        val created = activities.track(Robolectric.buildActivity(PolicyHostActivity::class.java))
         // Not in the manifest, so it does not pick up AppThemeV3 on its own.
         created.get().setTheme(R.style.AppThemeV3)
         controller = created.setup()

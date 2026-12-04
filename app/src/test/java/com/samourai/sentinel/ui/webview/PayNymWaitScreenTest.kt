@@ -12,6 +12,7 @@ import androidx.lifecycle.MutableLiveData
 import androidx.test.core.app.ApplicationProvider
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.access.AccessFactory
+import com.samourai.sentinel.test.LiveActivities
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.tor.EnumTorState
 import com.samourai.sentinel.tor.SentinelTorManager
@@ -59,6 +60,8 @@ class ShadowWebViewFeatureProxySupported {
 @Config(sdk = [34], shadows = [ShadowWebViewFeatureProxySupported::class], instrumentedPackages = ["androidx.webkit"])
 class PayNymWaitScreenTest {
 
+    private val activities = LiveActivities()
+
     private val app = ApplicationProvider.getApplicationContext<Application>()
     private val nym = "+91xTx93x3"
     private val page = PayNymPage.urlFor(nym)!!
@@ -89,6 +92,7 @@ class PayNymWaitScreenTest {
 
     @After
     fun tearDown() {
+        activities.closeAll()
         setTor(EnumTorState.OFF, 0)
         if (GlobalContext.getOrNull() != null) stopKoin()
         val field = AccessFactory::class.java.getDeclaredField("sessionAdmitted")
@@ -104,7 +108,7 @@ class PayNymWaitScreenTest {
     private fun open(): ExplorerWebViewActivity {
         setTor(EnumTorState.STARTING, 40)
         val intent = PayNymPage.intent(app, page)!!
-        val activity = Robolectric.buildActivity(ExplorerWebViewActivity::class.java, intent).setup().get()
+        val activity = activities.track(Robolectric.buildActivity(ExplorerWebViewActivity::class.java, intent)).setup().get()
         looper().idle()
         return activity
     }

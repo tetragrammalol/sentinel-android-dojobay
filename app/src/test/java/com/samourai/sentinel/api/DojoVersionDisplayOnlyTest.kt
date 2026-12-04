@@ -14,6 +14,7 @@ import com.samourai.sentinel.data.db.SentinelCollectionStore
 import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.helpers.fromJSON
 import com.samourai.sentinel.helpers.toJSON
+import com.samourai.sentinel.test.LiveActivities
 import com.samourai.sentinel.tor.EnumTorState
 import com.samourai.sentinel.tor.SentinelTorManager
 import com.samourai.sentinel.tor.TorState
@@ -66,6 +67,8 @@ import java.net.Proxy
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 class DojoVersionDisplayOnlyTest {
+
+    private val activities = LiveActivities()
 
     private lateinit var server: MockWebServer
     private lateinit var prefs: PrefsUtil
@@ -123,6 +126,7 @@ class DojoVersionDisplayOnlyTest {
 
     @After
     fun tearDown() {
+        activities.closeAll()
         savedEnableTor.forEach { (p, enabled) -> p.enableTor = enabled }
         if (savedPayloads.isNotEmpty()) {
             val payload = DojoUtility::class.java.getDeclaredField("dojoPayload").apply { isAccessible = true }
@@ -287,7 +291,7 @@ class DojoVersionDisplayOnlyTest {
     //
 
     private fun shownVersion(): String {
-        val activity = Robolectric.buildActivity(AppCompatActivity::class.java)
+        val activity = activities.track(Robolectric.buildActivity(AppCompatActivity::class.java))
             .also { it.get().setTheme(R.style.AppThemeV3) }.setup().get()
         val sheet = DojoCredentialsBottomSheet()
         sheet.show(activity.supportFragmentManager, "dojo_credentials")

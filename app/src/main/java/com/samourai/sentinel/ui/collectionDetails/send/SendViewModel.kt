@@ -882,17 +882,39 @@ class SendViewModel : ViewModel() {
     }
 
     /**
-     * #644: the label typed beside To, written at the Compose tap.
-     * External typed destinations only - a fresh own-collection
-     * walk address must stay unmarked, so it still counts as unused
-     * when handed out later. A blank label writes nothing: a
-     * compose is never a delete.
+     * #644: the label typed beside To, written at the Compose tap. A
+     * blank label writes nothing: a compose is never a delete.
+     *
+     * A typed external destination is labelled as before
+     * ([LabelRepository.setAddrLabel]).
+     *
+     * #729 (#644 follow-up): a verified own-collection destination is
+     * labelled too - self-transfers are common, and dropping the label
+     * there was a nuisance - but through
+     * [LabelRepository.setOwnComposeAddrLabel], which the fresh-address
+     * walk does not count. #644's guard protected exactly that: a label
+     * on the fresh walk address would make the next walk skip it as
+     * handed out, so an abandoned compose would burn the index. The
+     * own-compose label leaves the walk's answer, and so the receive
+     * index, exactly where it was. An unverified own destination
+     * (refused, or still walking) writes nothing.
      */
     fun setDestinationLabel(label: String) {
-        val external = (destination as? Destination.External)?.address ?: ""
-        if (label.isBlank() || external.isBlank()) return
-        labelWriteJob = viewModelScope.launch {
-            labelRepository.setAddrLabel(external, label.trim())
+        if (label.isBlank()) return
+        val trimmed = label.trim()
+        when (val d = destination) {
+            is Destination.External -> {
+                if (d.address.isBlank()) return
+                labelWriteJob = viewModelScope.launch {
+                    labelRepository.setAddrLabel(d.address, trimmed)
+                }
+            }
+            is Destination.Own -> {
+                if (!d.verified || d.freshAddress.isBlank()) return
+                labelWriteJob = viewModelScope.launch {
+                    labelRepository.setOwnComposeAddrLabel(d.freshAddress, trimmed)
+                }
+            }
         }
     }
 
@@ -1087,6 +1109,10 @@ class SendViewModel : ViewModel() {
                     coinLabels = coinLabels,
                     addressLabels = addressLabels,
                     ownOutputs = ownOutputs,
+                    // #729: a picked destination is a collection's
+                    // receive account, so it never raises the
+                    // Whirlpool advisory.
+                    destinationFromPicker = pickedCollectionId != null,
                 )
             } catch (e: CancellationException) {
                 throw e

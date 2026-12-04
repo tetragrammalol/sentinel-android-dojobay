@@ -6,6 +6,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.samourai.sentinel.core.SentinelState
 import com.samourai.sentinel.data.db.SentinelRoomDb
+import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.data.repository.LabelRepository
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.wallet.segwit.SegwitAddress
@@ -68,6 +69,9 @@ class SendDestinationLabelTest {
                     single { db.labelEntryDao() }
                     single { db.txEntropyDao() }
                     single { LabelRepository() }
+                    // SentinelState's init posts a collection observer to
+                    // the main looper; the drains below run it.
+                    single { CollectionRepository() }
                 },
             )
         }

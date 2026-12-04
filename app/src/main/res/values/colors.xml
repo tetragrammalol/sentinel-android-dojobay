@@ -185,4 +185,10 @@
     <color name="off_black">#181818</color>
     <color name="text_ui2_grey">#96979a</color>
 
+    <!-- #729: the review diagram's row selection, collection chips and
+         full-width address panel (accent is v3_accent). -->
+    <color name="tx_diagram_row_selected">#1F3685FA</color>
+    <color name="tx_diagram_chip_background">#14FFFFFF</color>
+    <color name="tx_diagram_address_panel_background">#FF252A31</color>
+    <color name="tx_diagram_address_panel_stroke">#593685FA</color>
 </resources>

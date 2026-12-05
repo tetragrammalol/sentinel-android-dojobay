@@ -83,6 +83,28 @@ class BroadcastCompletionTest {
     }
 
     @Test
+    fun `an already-known error nested as a cause is still recorded`() {
+        val wrapped = IOException(
+            "call failed",
+            ApiService.TransactionAlreadyKnown("Transaction already in block chain"),
+        )
+        val outcome = BroadcastCompletion.onFinished(wrapped, scripts)
+        assertTrue(outcome.recordRecentlyPaid)
+        assertFalse(outcome.commitLabelAndShowSuccess)
+        assertTrue(held())
+    }
+
+    @Test
+    fun `a cancellation that carries a timeout cause records nothing`() {
+        val cancelled = CancellationException("scope closed")
+        cancelled.initCause(SocketTimeoutException("timeout"))
+        val outcome = BroadcastCompletion.onFinished(cancelled, scripts)
+        assertFalse(outcome.recordRecentlyPaid)
+        assertFalse(outcome.commitLabelAndShowSuccess)
+        assertEquals(0, RecentlyPaidOwnAddresses.size())
+    }
+
+    @Test
     fun `a timed-out broadcast records the outputs but is not a visible success`() {
         val outcome = BroadcastCompletion.onFinished(SocketTimeoutException("timeout"), scripts)
         assertTrue(outcome.recordRecentlyPaid)

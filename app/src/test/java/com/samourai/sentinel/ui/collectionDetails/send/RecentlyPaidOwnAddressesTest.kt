@@ -228,7 +228,31 @@ class RecentlyPaidOwnAddressesTest {
             source("com/samourai/sentinel/ui/settings/MainSettingsFragment.kt"),
             "clearWallet",
         )
-        assertTrue("clearWallet calls reset()", "RecentlyPaidOwnAddresses.reset()" in wipe)
+        val wipeResets = Regex(Regex.escape("RecentlyPaidOwnAddresses.reset()"))
+            .findAll(wipe).map { it.range.first }.toList()
+        assertEquals("clearWallet resets twice", 2, wipeResets.size)
+        val wipeIo = wipe.indexOf("withContext(Dispatchers.IO)")
+        assertTrue("early reset before the wipe IO block", wipeIo >= 0 && wipeResets[0] < wipeIo)
+        val wipeIoBrace = wipe.indexOf('{', wipeIo)
+        var depth = 0
+        var wipeIoEnd = -1
+        for (i in wipeIoBrace until wipe.length) {
+            when (wipe[i]) {
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) {
+                        wipeIoEnd = i
+                        break
+                    }
+                }
+            }
+        }
+        val wipeLaunch = wipe.indexOf("startActivity")
+        assertTrue(
+            "reset also after the wipe IO block",
+            wipeIoEnd > wipeIo && wipeLaunch > wipeIoEnd && wipeResets[1] in (wipeIoEnd + 1) until wipeLaunch,
+        )
 
         val switch = functionBody(
             source("com/samourai/sentinel/ui/settings/NetworkActivity.kt"),

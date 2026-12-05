@@ -5,20 +5,68 @@ package com.samourai.sentinel.api
  * (in the mempool or in a block). Recording its outputs on the
  * recently-paid list is always safe: the worst case is skipping an
  * address the chain already shows as used.
+ *
+ * Matching is tight on purpose. Reject reasons are matched as whole
+ * tokens (for example txn-already-in-mempool). Known Core and Dojo
+ * phrases are matched with word boundaries. A loose substring such as
+ * "already known" is not used, so a fee or conflict message that
+ * happens to contain those words is not treated as a duplicate.
  */
 internal fun isAlreadyKnownBroadcastMessage(message: String?): Boolean {
     if (message.isNullOrBlank()) return false
     val m = message.lowercase()
-    return ALREADY_KNOWN_PHRASES.any { it in m }
+    if (ALREADY_KNOWN_TOKENS.any { hasRejectToken(m, it) }) return true
+    return ALREADY_KNOWN_PHRASES.any { hasPhrase(m, it) }
 }
 
+/** Hyphenated reject reasons, matched as a whole token. */
+private val ALREADY_KNOWN_TOKENS = listOf(
+    "txn-already-in-mempool",
+    "txn-already-known",
+)
+
+/**
+ * Human-readable replies, including Bitcoin Core's pre-28
+ * "Transaction already in block chain" and Core 28+ RPC -27
+ * "Transaction outputs already in utxo set".
+ */
 private val ALREADY_KNOWN_PHRASES = listOf(
     "already in block chain",
     "already in the block chain",
     "already in blockchain",
     "already in the blockchain",
-    "txn-already-in-mempool",
+    "already in utxo set",
     "already in the mempool",
     "already in mempool",
-    "already known",
+    "transaction already known",
 )
+
+private fun isTokenChar(c: Char): Boolean = c.isLetterOrDigit() || c == '-'
+
+/** True when [token] appears in [message] as a whole reject-reason token. */
+private fun hasRejectToken(message: String, token: String): Boolean {
+    var start = 0
+    while (true) {
+        val i = message.indexOf(token, start)
+        if (i < 0) return false
+        val beforeOk = i == 0 || !isTokenChar(message[i - 1])
+        val after = i + token.length
+        val afterOk = after == message.length || !isTokenChar(message[after])
+        if (beforeOk && afterOk) return true
+        start = i + 1
+    }
+}
+
+/** True when [phrase] appears in [message] with word boundaries on both sides. */
+private fun hasPhrase(message: String, phrase: String): Boolean {
+    var start = 0
+    while (true) {
+        val i = message.indexOf(phrase, start)
+        if (i < 0) return false
+        val beforeOk = i == 0 || !message[i - 1].isLetterOrDigit()
+        val after = i + phrase.length
+        val afterOk = after == message.length || !message[after].isLetterOrDigit()
+        if (beforeOk && afterOk) return true
+        start = i + 1
+    }
+}

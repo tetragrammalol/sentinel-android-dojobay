@@ -103,6 +103,28 @@ class BroadcastPushTest {
     }
 
     @Test
+    fun `a Core 28 already-in-utxo-set reply is TransactionAlreadyKnown`() {
+        enqueueError(500, "Transaction outputs already in utxo set")
+        try {
+            runBlocking { api.broadcast("00") }
+            fail("expected TransactionAlreadyKnown")
+        } catch (e: ApiService.TransactionAlreadyKnown) {
+            assertEquals("Transaction outputs already in utxo set", e.message)
+        }
+    }
+
+    @Test
+    fun `a txn-already-known reply is TransactionAlreadyKnown`() {
+        enqueueError(400, "txn-already-known")
+        try {
+            runBlocking { api.broadcast("00") }
+            fail("expected TransactionAlreadyKnown")
+        } catch (e: ApiService.TransactionAlreadyKnown) {
+            assertEquals("txn-already-known", e.message)
+        }
+    }
+
+    @Test
     fun `an ordinary pushtx error stays a plain Exception`() {
         enqueueError(500, "min relay fee not met")
         try {

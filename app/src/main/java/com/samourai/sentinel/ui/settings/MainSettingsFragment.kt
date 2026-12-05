@@ -590,6 +590,10 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                                     // after the observer's OFF and wedged the
                                     // state for process lifetime.
                                 }
+                                // Again after the wipe IO, so a broadcast
+                                // that finished during the erase cannot
+                                // leave skips for the next wallet.
+                                RecentlyPaidOwnAddresses.reset()
                                 startActivity(Intent(activity, HomeActivity::class.java).apply {
                                     // #528: CLEAR_TASK is ignored unless NEW_TASK is set too.
                                     addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK or Intent.FLAG_ACTIVITY_NEW_TASK)

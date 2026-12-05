@@ -66,6 +66,10 @@ internal fun reuseFreshnessNote(verdict: ReusedOwnAddress): FreshnessNote? =
 internal fun renderReuseCard(binding: FragmentSpendBinding, card: SendViewModel.ReuseCard?) {
     val root = binding.reusedAddressCard
     if (card == null) {
+        // Drop any in-flight appear announcement so a later show starts clean.
+        root.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_NONE
+        root.contentDescription = null
+        root.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         root.visibility = View.GONE
         return
     }
@@ -108,11 +112,27 @@ internal fun renderReuseCard(binding: FragmentSpendBinding, card: SendViewModel.
     binding.reusedAddressSyncNote.visibility = if (sync == null) View.GONE else View.VISIBLE
     root.visibility = View.VISIBLE
     if (appearing) {
-        // TalkBack: the announcement view is a polite live region.
-        // Its text is set only when the card appears, so a refresh in
-        // place (a sync started or ended) is not spoken again. This
-        // replaces announceForAccessibility, which is deprecated.
-        binding.reusedAddressAnnouncement.text =
+        // TalkBack: the card itself is a polite live region only for
+        // this appearance. View.notifyViewAccessibilityStateChangedIfNeeded
+        // sends TYPE_WINDOW_CONTENT_CHANGED from a live region as soon
+        // as the content description changes, so the title and body are
+        // spoken once. The live region and description are then dropped
+        // (after that event has been dispatched) so the card is a plain
+        // container again: a view with a live region is always
+        // important for accessibility (View.isImportantForAccessibility),
+        // and a non-empty content description both upgrades AUTO to YES
+        // (View.setContentDescription) and can replace the subtree a
+        // service would otherwise compute. importantForAccessibility=no
+        // is not used: that mode returns false immediately and can
+        // suppress the announcement. A refresh in place does not set
+        // the description again, so it is not spoken twice.
+        root.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        root.contentDescription =
             ctx.getString(R.string.send_reuse_title) + ". " + binding.reusedAddressBody.text
+        root.post {
+            root.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_NONE
+            root.contentDescription = null
+            root.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        }
     }
 }

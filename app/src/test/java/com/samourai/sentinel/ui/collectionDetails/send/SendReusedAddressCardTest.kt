@@ -49,6 +49,8 @@ import org.bitcoinj.crypto.ChildNumber
 import org.bitcoinj.crypto.HDKeyDerivation
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -547,22 +549,62 @@ class SendReusedAddressCardTest {
             fragmentContext().getSystemService(android.view.accessibility.AccessibilityManager::class.java)
         )
         a11y.setEnabled(true)
+        a11y.setTouchExplorationEnabled(true)
         val fragment = launch()
         val b = binding(fragment)
         val used = receiveAt(deposit.pubKey, 7)
         seedHistory(used)
         typeTo(b, used)
         waitUntil { cardShown(b) }
-        val announcement = b.reusedAddressAnnouncement
-        assertEquals(android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE, announcement.accessibilityLiveRegion)
-        val firstText = announcement.text.toString()
-        assertTrue(firstText, firstText.contains("received funds before"))
-        // a sync starts and ends under the open card: the announcement is not rewritten
+        fun announcements() = a11y.sentAccessibilityEvents.filter { event ->
+            // the live-region event carries the card's content description
+            event.eventType == android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+                event.contentDescription?.toString()?.contains("received funds before") == true
+        }
+        assertTrue(
+            "the appearance is spoken (events=${a11y.sentAccessibilityEvents.map { it.eventType to (it.contentDescription ?: it.text) }})",
+            announcements().isNotEmpty(),
+        )
+        val first = announcements().size
+        // a sync starts and ends under the open card: no second announcement
         SyncStateBus.syncState.value = SyncState.Syncing(0, 1)
         idle()
         SyncStateBus.syncState.value = SyncState.Success(System.currentTimeMillis())
         waitUntil { false }
-        assertEquals("a refresh in place does not rewrite the announcement", firstText, announcement.text.toString())
+        assertEquals("a refresh in place is not spoken again", first, announcements().size)
+    }
+
+    @Test
+    fun `after the appearance is announced the card is not a separate TalkBack stop`() {
+        val a11y = org.robolectric.Shadows.shadowOf(
+            fragmentContext().getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+        )
+        a11y.setEnabled(true)
+        val fragment = launch()
+        val b = binding(fragment)
+        val used = receiveAt(deposit.pubKey, 7)
+        seedHistory(used)
+        typeTo(b, used)
+        waitUntil { cardShown(b) }
+        idle()
+        // the helper view is gone; the temporary live region and description
+        // have been dropped, so the card is a plain container again
+        assertEquals(
+            "the announcement helper is no longer in the layout",
+            0,
+            fragment.requireView().resources.getIdentifier(
+                "reusedAddressAnnouncement", "id", fragment.requireView().context.packageName,
+            ),
+        )
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_NONE, b.reusedAddressCard.accessibilityLiveRegion)
+        assertTrue(b.reusedAddressCard.contentDescription.isNullOrEmpty())
+        assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, b.reusedAddressCard.importantForAccessibility)
+        assertFalse("a plain container is not a swipe stop of its own", b.reusedAddressCard.isImportantForAccessibility)
+        // the heading and the buttons stay stops of their own
+        assertTrue(b.reusedAddressTitle.isAccessibilityHeading)
+        assertTrue(b.reusedAddressTitle.isImportantForAccessibility)
+        assertTrue(b.reusedAddressKeepBtn.isImportantForAccessibility)
+        assertTrue(b.reusedAddressSwapBtn.isImportantForAccessibility)
     }
 
     private fun fragmentContext(): android.content.Context = ApplicationProvider.getApplicationContext()

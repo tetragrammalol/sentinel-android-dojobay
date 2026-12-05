@@ -126,17 +126,6 @@
                         android:textSize="14sp"
                         android:textStyle="bold" />
 
-                    <!-- TalkBack: a polite live region, spoken when the
-                         card appears (text is set only then). 0sp so it
-                         takes no space on the card. -->
-                    <TextView
-                        android:id="@+id/reusedAddressAnnouncement"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:accessibilityLiveRegion="polite"
-                        android:importantForAccessibility="yes"
-                        android:textSize="0sp" />
-
                     <TextView
                         android:id="@+id/reusedAddressBody"
                         android:layout_width="match_parent"

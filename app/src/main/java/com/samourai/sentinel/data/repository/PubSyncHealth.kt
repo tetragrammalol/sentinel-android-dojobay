@@ -1,5 +1,7 @@
 package com.samourai.sentinel.data.repository
 
+import androidx.annotation.VisibleForTesting
+import com.samourai.sentinel.core.SentinelState
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -23,6 +25,17 @@ internal enum class SyncFailureKind {
  * every mark: the failure belonged to the Dojo that was just removed.
  */
 internal object PubSyncHealth {
+    /**
+     * #729: which network the active wallet is on. Every mark is kept
+     * under the key AND the network, so a mark made on one network can
+     * never speak for the same key string on the other.
+     */
+    @VisibleForTesting
+    @Volatile
+    internal var isTestnet: () -> Boolean = { SentinelState.isTestNet() }
+
+    private fun slot(pubKey: String): String = (if (isTestnet()) "t:" else "m:") + pubKey
+
     private val failed = ConcurrentHashMap<String, SyncFailureKind>()
 
     /**
@@ -39,12 +52,12 @@ internal object PubSyncHealth {
 
     fun markFailed(pubKey: String, kind: SyncFailureKind) {
         if (pubKey.isEmpty()) return
-        failed[pubKey] = kind
+        failed[slot(pubKey)] = kind
     }
 
     fun clear(pubKey: String) {
         if (pubKey.isEmpty()) return
-        failed.remove(pubKey)
+        failed.remove(slot(pubKey))
     }
 
     /**
@@ -53,8 +66,9 @@ internal object PubSyncHealth {
      */
     fun markSynced(pubKey: String, atMillis: Long, incompleteHistory: Boolean) {
         if (pubKey.isEmpty()) return
-        syncedAt[pubKey] = atMillis
-        if (incompleteHistory) incomplete.add(pubKey) else incomplete.remove(pubKey)
+        val key = slot(pubKey)
+        syncedAt[key] = atMillis
+        if (incompleteHistory) incomplete.add(key) else incomplete.remove(key)
     }
 
     /**
@@ -66,14 +80,14 @@ internal object PubSyncHealth {
      */
     fun markUnconfirmed(pubKey: String) {
         if (pubKey.isEmpty()) return
-        incomplete.add(pubKey)
+        incomplete.add(slot(pubKey))
     }
 
     /** #729: when [pubKey] last synced in this process, or null if it has not. */
-    fun syncedAtMillis(pubKey: String): Long? = syncedAt[pubKey]
+    fun syncedAtMillis(pubKey: String): Long? = syncedAt[slot(pubKey)]
 
     /** #729: true when [pubKey]'s last applied answer was missing part of its history. */
-    fun hasIncompleteHistory(pubKey: String): Boolean = incomplete.contains(pubKey)
+    fun hasIncompleteHistory(pubKey: String): Boolean = incomplete.contains(slot(pubKey))
 
     fun clearAll() {
         failed.clear()
@@ -83,9 +97,9 @@ internal object PubSyncHealth {
         incomplete.clear()
     }
 
-    fun isHidden(pubKey: String): Boolean = pubKey.isNotEmpty() && failed.containsKey(pubKey)
+    fun isHidden(pubKey: String): Boolean = pubKey.isNotEmpty() && failed.containsKey(slot(pubKey))
 
-    fun kindOf(pubKey: String): SyncFailureKind? = failed[pubKey]
+    fun kindOf(pubKey: String): SyncFailureKind? = failed[slot(pubKey)]
 }
 
 internal fun combineSyncFailures(kinds: List<SyncFailureKind>): SyncFailureKind = when {

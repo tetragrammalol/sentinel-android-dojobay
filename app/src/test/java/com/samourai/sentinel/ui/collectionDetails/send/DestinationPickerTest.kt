@@ -48,6 +48,7 @@ class DestinationPickerTest {
             isImportFromWallet = false,
             labels = listOf("an address", "Deposit", "Bad Bank"),
             types = listOf(AddressTypes.ADDRESS, AddressTypes.BIP84, AddressTypes.BIP44),
+            accounts = listOf(null, 0, 2147483644),
         )
         assertEquals(1, idx)
     }
@@ -95,6 +96,29 @@ class DestinationPickerTest {
                 labels = listOf("my postmix", "my bad bank"),
                 types = listOf(AddressTypes.BIP84, AddressTypes.BIP84),
                 accounts = listOf(2147483646, 2147483644),
+            )
+        )
+    }
+
+    @Test
+    fun `a manual key whose account number cannot be read is unknown, never a destination`() {
+        // fail safe: an unparseable key is not assumed to be a plain account
+        assertNull(
+            resolveDestinationPubIndex(
+                isImportFromWallet = false,
+                labels = listOf("garbled"),
+                types = listOf(AddressTypes.BIP84),
+                accounts = listOf(null),
+            )
+        )
+        assertEquals(
+            "the readable plain key after it is still offered",
+            1,
+            resolveDestinationPubIndex(
+                isImportFromWallet = false,
+                labels = listOf("garbled", "savings"),
+                types = listOf(AddressTypes.BIP84, AddressTypes.BIP84),
+                accounts = listOf(null, 0),
             )
         )
     }

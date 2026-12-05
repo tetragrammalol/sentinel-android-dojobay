@@ -21,6 +21,8 @@ class SyncFreshnessTest {
 
     @Before
     fun setUp() {
+        // a plain JVM test: no app preferences to read the network from
+        PubSyncHealth.isTestnet = { false }
         PubSyncHealth.clearAll()
         SyncStateBus.syncState.postValueNow(SyncState.Idle)
     }
@@ -151,5 +153,24 @@ class SyncFreshnessTest {
         assertEquals(FreshnessState.FAILED, worseFreshness(FreshnessState.FAILED, FreshnessState.CHANGED))
         assertEquals(FreshnessState.CHANGED, worseFreshness(FreshnessState.CONFIRMED, FreshnessState.CHANGED))
         assertEquals(FreshnessState.CONFIRMED, worseFreshness(FreshnessState.CONFIRMED, FreshnessState.CONFIRMED))
+    }
+
+    @Test
+    fun `a mark made on one network never speaks for the same key on the other`() {
+        var testnet = false
+        PubSyncHealth.isTestnet = { testnet }
+        PubSyncHealth.markSynced("key", 100L, incompleteHistory = false)
+        PubSyncHealth.markFailed("key2", SyncFailureKind.DOJO)
+        PubSyncHealth.markUnconfirmed("key3")
+        assertEquals(100L, PubSyncHealth.syncedAtMillis("key"))
+        testnet = true
+        assertNull(PubSyncHealth.syncedAtMillis("key"))
+        assertFalse(PubSyncHealth.isHidden("key2"))
+        assertNull(PubSyncHealth.kindOf("key2"))
+        assertFalse(PubSyncHealth.hasIncompleteHistory("key3"))
+        assertEquals(FreshnessState.NOT_SYNCED, freshnessStateOf(listOf("key"), false, { PubSyncHealth.isHidden(it) }, { PubSyncHealth.hasIncompleteHistory(it) }, { PubSyncHealth.syncedAtMillis(it) != null }))
+        testnet = false
+        assertTrue(PubSyncHealth.isHidden("key2"))
+        assertTrue(PubSyncHealth.hasIncompleteHistory("key3"))
     }
 }

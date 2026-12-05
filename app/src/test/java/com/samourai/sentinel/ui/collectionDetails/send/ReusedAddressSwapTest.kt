@@ -58,6 +58,7 @@ import org.junit.After
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -672,6 +673,65 @@ class ReusedAddressSwapTest {
         val card = vm.reusedAddress.value!!
         assertEquals(FreshnessState.INCOMPLETE, card.verdict.freshness)
         assertEquals(1_764_000_000_000L, card.verdict.lastGoodSync)
+    }
+
+    // --- I7: two Send screens do not land on one fresh address ---
+
+    @Test
+    fun `a second screen's pick walks past the address the first screen holds`() {
+        val vm1 = sendViewModel()
+        val vm2 = sendViewModel()
+        val first = pickDesktop(vm1)
+        assertEquals(spending.receiveAt(2), first)
+        val second = pickDesktop(vm2)
+        assertEquals("the held address is skipped", spending.receiveAt(3), second)
+        assertEquals(3, vm2.destinationWalkIndex())
+    }
+
+    @Test
+    fun `two picks at the same moment do not land on one address`() {
+        val vm1 = sendViewModel()
+        val vm2 = sendViewModel()
+        vm1.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        vm2.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        vm1.setOwnDestination("desktop", spending.pub)
+        vm2.setOwnDestination("desktop", spending.pub)
+        waitUntil { vm1.destinationWalkIndex() != null && vm2.destinationWalkIndex() != null }
+        assertNotNull(vm1.destinationAddress())
+        assertNotNull(vm2.destinationAddress())
+        assertNotEquals(vm1.destinationAddress(), vm2.destinationAddress())
+    }
+
+    @Test
+    fun `a screen that leaves the address lets the next screen have it`() {
+        val vm1 = sendViewModel()
+        val vm2 = sendViewModel()
+        assertEquals(spending.receiveAt(2), pickDesktop(vm1))
+        vm1.setField("destination", Destination.External(outside))
+        assertEquals(spending.receiveAt(2), pickDesktop(vm2))
+    }
+
+    @Test
+    fun `a screen's own re-pick is not blocked by its own hold`() {
+        val vm = sendViewModel()
+        assertEquals(spending.receiveAt(2), pickDesktop(vm))
+        vm.setOwnDestination("desktop", spending.pub)
+        waitFor(500)
+        assertEquals(spending.receiveAt(2), vm.destinationAddress())
+    }
+
+    @Test
+    fun `a holder that is unregistered or has nothing in To holds nothing`() {
+        var held: String? = "addr-1"
+        val a = OwnAddressReservations.register { held }
+        val b = OwnAddressReservations.register { null }
+        assertEquals(setOf("addr-1"), OwnAddressReservations.heldByOthers(b))
+        assertEquals(emptySet<String>(), OwnAddressReservations.heldByOthers(a))
+        held = null
+        assertEquals(emptySet<String>(), OwnAddressReservations.heldByOthers(b))
+        held = "addr-2"
+        OwnAddressReservations.unregister(a)
+        assertEquals(emptySet<String>(), OwnAddressReservations.heldByOthers(b))
     }
 
     // --- harness ---

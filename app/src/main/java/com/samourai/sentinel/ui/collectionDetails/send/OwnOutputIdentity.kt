@@ -140,6 +140,15 @@ internal fun accountNumberOf(pubKey: String): Int? =
         null
     }
 
+/**
+ * #729: true only for a key whose account number was read and is not a
+ * Premix, Postmix or Bad Bank account. A key that does not decode is
+ * unknown, and unknown is not plain: it is never a destination and
+ * never a swap target (fail safe, not fail open).
+ */
+internal fun isPlainAccount(account: Int?): Boolean =
+    account != null && WhirlpoolAccount.of(account) == null
+
 /** #729: the output script shapes the wallet derives. */
 internal enum class OwnScriptForm { P2WPKH, P2SH_P2WPKH, P2PKH }
 

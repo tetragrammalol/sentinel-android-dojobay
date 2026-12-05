@@ -281,10 +281,11 @@ internal fun resolveDestinationPubIndex(
     // #729: a manually imported Premix, Postmix or Bad Bank xpub is
     // never a destination: those accounts only receive through mixing.
     // [accounts] is each pub's own BIP32 account number
-    // ([accountNumberOf]); a collection holding only such pubs has no
-    // receive pub and the picker refuses it.
+    // ([accountNumberOf]); a key whose number cannot be read counts as
+    // unknown and is refused too. A collection holding only such pubs
+    // has no receive pub and the picker refuses it.
     val first = types.indices.indexOfFirst { i ->
-        types[i] != AddressTypes.ADDRESS && WhirlpoolAccount.of(accounts.getOrNull(i)) == null
+        types[i] != AddressTypes.ADDRESS && isPlainAccount(accounts.getOrNull(i))
     }
     return if (first >= 0) first else null
 }

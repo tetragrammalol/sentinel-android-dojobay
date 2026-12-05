@@ -160,6 +160,11 @@ class PubSyncFreshnessRecordTest {
     }
 
 
+    @After
+    fun restoreNetworkSeam() {
+        PubSyncHealth.isTestnet = { com.samourai.sentinel.core.SentinelState.isTestNet() }
+    }
+
     @Before
     fun clearMarks() {
         PubSyncHealth.clearAll()
@@ -349,6 +354,20 @@ class PubSyncFreshnessRecordTest {
         assertFalse("unproven is a note, not a spend block", PubSyncHealth.isHidden("xpub-a"))
         server.dispatcher = dojo(wallet = { healthy() })
         round(collection.id)
+        assertEquals(FreshnessState.CONFIRMED, state("xpub-a"))
+    }
+
+    @Test(timeout = 60_000)
+    fun `a proven sync on one network confirms nothing on the other`() {
+        val collection = seedCollection("nets", "xpub-a")
+        server.dispatcher = dojo(wallet = { healthy() })
+        round(collection.id)
+        assertEquals(FreshnessState.CONFIRMED, state("xpub-a"))
+        // the network seam, as a switch of the active network would flip it
+        var testnet = true
+        PubSyncHealth.isTestnet = { testnet }
+        assertEquals(FreshnessState.NOT_SYNCED, state("xpub-a"))
+        testnet = false
         assertEquals(FreshnessState.CONFIRMED, state("xpub-a"))
     }
 

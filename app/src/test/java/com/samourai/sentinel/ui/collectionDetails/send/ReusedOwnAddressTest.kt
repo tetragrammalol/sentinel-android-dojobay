@@ -315,4 +315,24 @@ class ReusedOwnAddressTest {
         const val POSTMIX = 2147483646
         const val BAD_BANK = 2147483644
     }
+
+    @Test
+    fun `a key whose account number cannot be read is never a swap target`() {
+        val garbled = pub("not-a-real-key", AddressTypes.BIP84, label = "garbled")
+        val matched = pub(postmix, AddressTypes.BIP84, label = "Postmix")
+        val onlyGarbled = collection("m", "Manual", matched, garbled)
+        assertEquals(null, depositFor(onlyGarbled, matched, OwnScriptForm.P2WPKH, activeIsTestnet = false))
+        val withDeposit = collection("m", "Manual", matched, garbled, pub(deposit84, AddressTypes.BIP84))
+        assertEquals(deposit84, depositFor(withDeposit, matched, OwnScriptForm.P2WPKH, activeIsTestnet = false)?.pubKey)
+    }
+
+    @Test
+    fun `only a readable non-whirlpool account number is plain`() {
+        assertTrue(isPlainAccount(0))
+        assertTrue(isPlainAccount(12))
+        assertTrue(!isPlainAccount(null))
+        assertTrue(!isPlainAccount(PREMIX))
+        assertTrue(!isPlainAccount(POSTMIX))
+        assertTrue(!isPlainAccount(BAD_BANK))
+    }
 }

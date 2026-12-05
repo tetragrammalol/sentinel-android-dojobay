@@ -170,7 +170,8 @@ internal fun reusedOwnAddressFor(
  * #729: the Deposit of [collection] a swap walks, for a used address
  * of [form] found on [matched]: never a Premix, Postmix or Bad Bank
  * account, always the same script type, never a pub of the other
- * network. The matched pub itself when it qualifies; otherwise (a
+ * network, never a key whose account number cannot be read. The matched
+ * pub itself when it qualifies; otherwise (a
  * Whirlpool match) a paired wallet's Deposit, or a manual collection's
  * first plain account. Null when there is none.
  */
@@ -184,7 +185,7 @@ internal fun depositFor(
     val eligible = collection.pubs.filter { pub ->
         pub.type != AddressTypes.ADDRESS &&
             ownScriptFormOf(pub.type) == form &&
-            WhirlpoolAccount.of(accountNumberOf(pub.pubKey)) == null &&
+            isPlainAccount(accountNumberOf(pub.pubKey)) &&
             !pubIsCrossNetwork(pub, activeIsTestnet)
     }
     if (eligible.any { it.pubKey == matched.pubKey }) return matched

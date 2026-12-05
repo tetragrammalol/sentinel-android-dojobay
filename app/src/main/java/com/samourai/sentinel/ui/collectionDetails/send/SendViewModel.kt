@@ -82,6 +82,14 @@ class SendViewModel : ViewModel() {
     private var destinationGeneration = 0
 
     /**
+     * #729: this form's claim on the own address in To, read live, so
+     * the walks of other open Send screens move past it.
+     */
+    private val ownAddressClaim = OwnAddressReservations.register {
+        (destination as? Destination.Own)?.freshAddress
+    }
+
+    /**
      * #77: set while the custom fee field holds no usable rate. Composing
      * must stop then: the last good rate is still in FeeUtil, and building
      * a PSBT with it would not be the fee the user is looking at.
@@ -1656,7 +1664,8 @@ class SendViewModel : ViewModel() {
         val walk = firstFresh(
             start = start,
             ceiling = RECEIVE_WALK_CEILING,
-            usedAddresses = historyAddresses + exclude,
+            // #729: and whatever another open Send screen is about to pay
+            usedAddresses = historyAddresses + exclude + OwnAddressReservations.heldByOthers(ownAddressClaim),
             isLabelled = { it in labelled },
             isRecentlyPaid = { candidate ->
                 walkParams != null &&
@@ -1679,6 +1688,7 @@ class SendViewModel : ViewModel() {
         exclude: Set<String>,
         fromSwap: Boolean,
         expected: Pair<String, Int>? = null,
+        attempt: Int = 0,
     ) {
         invalidateReviewedSnapshot()
         ownDestinationJob?.cancel()
@@ -1726,6 +1736,15 @@ class SendViewModel : ViewModel() {
             withContext(Dispatchers.Main) {
                 if (generation != destinationGeneration) return@withContext
                 when {
+                    verified && attempt < MAX_WALK_RETRIES &&
+                        (walk as FreshWalk.Found).address in OwnAddressReservations.heldByOthers(ownAddressClaim) -> {
+                        // #729: another open Send screen took this very
+                        // address while this walk ran. Walk again, past it.
+                        startOwnWalk(
+                            collectionId, pub, start, historyKeys, exclude, fromSwap, expected, attempt + 1,
+                        )
+                        return@withContext
+                    }
                     verified && expected != null &&
                         ((walk as FreshWalk.Found).address != expected.first || walk.index != expected.second) -> {
                         // The walk no longer lands on the address the card
@@ -1869,6 +1888,7 @@ class SendViewModel : ViewModel() {
         SyncStateBus.syncState.removeObserver(syncStateObserver)
         // #729: a ViewModel that goes away takes its armed label with it.
         PendingDestinationLabel.disarm(this)
+        OwnAddressReservations.unregister(ownAddressClaim)
         super.onCleared()
     }
 
@@ -1902,3 +1922,6 @@ internal fun shouldBeQuiet(reason: SendViewModel.SpendBlocker, roundInFlight: Bo
  */
 internal fun spendableTotal(pool: List<Utxo>, isBlocked: (Utxo) -> Boolean): Long =
     pool.filter { !isBlocked(it) }.sumOf { it.value ?: 0L }
+
+/** #729: how often one walk may be redone because another screen took its address first. */
+private const val MAX_WALK_RETRIES = 3

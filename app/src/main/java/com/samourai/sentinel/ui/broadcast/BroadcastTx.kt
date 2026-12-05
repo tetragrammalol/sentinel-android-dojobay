@@ -242,7 +242,11 @@ class BroadcastTx : SentinelActivity() {
                     } else if (it != null) {
                         Toast.makeText(
                                 applicationContext,
-                                BroadcastCompletion.failureToastMessage(outcome, it),
+                                BroadcastCompletion.failureToastMessage(
+                                    outcome,
+                                    it,
+                                    getString(R.string.broadcast_may_already_be_on_the_network),
+                                ),
                                 Toast.LENGTH_LONG
                         ).show()
                     }

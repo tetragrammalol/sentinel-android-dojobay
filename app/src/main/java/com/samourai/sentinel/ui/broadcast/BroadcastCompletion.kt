@@ -1,5 +1,6 @@
 package com.samourai.sentinel.ui.broadcast
 
+import com.samourai.sentinel.R
 import com.samourai.sentinel.api.ApiService
 import com.samourai.sentinel.api.isAlreadyKnownBroadcastMessage
 import com.samourai.sentinel.ui.collectionDetails.send.RecentlyPaidOwnAddresses
@@ -22,8 +23,8 @@ import java.net.SocketTimeoutException
  * network. Any other error, and a genuine cancellation, leave the
  * list alone.
  */
-internal const val BROADCAST_MAY_ALREADY_BE_ON_THE_NETWORK =
-    "The transaction may already be on the network"
+internal val BROADCAST_MAY_ALREADY_BE_ON_THE_NETWORK =
+    R.string.broadcast_may_already_be_on_the_network
 
 internal data class BroadcastCompletionOutcome(
     val recordRecentlyPaid: Boolean,
@@ -58,13 +59,19 @@ internal object BroadcastCompletion {
     }
 
     /**
-     * The Broadcast screen's failure toast. An already-known or
-     * timed-out push is not a visible success, but the node may
-     * already hold the transaction.
+     * The Broadcast screen's failure toast. [alreadyOnTheNetworkMessage]
+     * is the resolved [BROADCAST_MAY_ALREADY_BE_ON_THE_NETWORK] string
+     * (the activity calls getString). An already-known or timed-out
+     * push is not a visible success, but the node may already hold
+     * the transaction.
      */
-    fun failureToastMessage(outcome: BroadcastCompletionOutcome, error: Throwable): String =
+    fun failureToastMessage(
+        outcome: BroadcastCompletionOutcome,
+        error: Throwable,
+        alreadyOnTheNetworkMessage: String,
+    ): String =
         if (outcome.mayAlreadyBeOnTheNetwork) {
-            BROADCAST_MAY_ALREADY_BE_ON_THE_NETWORK
+            alreadyOnTheNetworkMessage
         } else {
             "Unable to broadcast ${error.message}"
         }

@@ -50,6 +50,41 @@ class ComposeLabelCommitPointTest {
             "the old generic toast is not hardcoded on the failure path",
             "Unable to broadcast \${it.message}" !in text,
         )
+        assertTrue(
+            "the toast text is resolved from the string resource",
+            "getString(R.string.broadcast_may_already_be_on_the_network)" in text.substring(hook),
+        )
+        assertTrue(
+            "the English toast is not hardcoded on the screen",
+            "The transaction may already be on the network" !in text,
+        )
+    }
+
+    @Test
+    fun `the already-on-the-network toast lives in strings xml as a fixed sentence`() {
+        val xml = sequenceOf(
+            File("src/main/res/values/strings.xml"),
+            File("app/src/main/res/values/strings.xml"),
+        ).firstOrNull { it.isFile }?.readText()
+            ?: error("strings.xml not found from ${File(".").absolutePath}")
+        val key = "broadcast_may_already_be_on_the_network"
+        val at = xml.indexOf("name=\"$key\"")
+        assertTrue("missing string $key", at >= 0)
+        val open = xml.indexOf('>', at)
+        val close = xml.indexOf("</string>", open)
+        assertTrue(open > at && close > open)
+        val value = xml.substring(open + 1, close)
+        assertEquals("The transaction may already be on the network", value)
+        assertTrue("fixed sentence, no format args", "%" !in value)
+        val helper = source("com/samourai/sentinel/ui/broadcast/BroadcastCompletion.kt")
+        assertTrue(
+            "helper points at the resource, not a hardcoded sentence",
+            "R.string.broadcast_may_already_be_on_the_network" in helper,
+        )
+        assertTrue(
+            "English toast is not hardcoded in the helper",
+            "The transaction may already be on the network" !in helper,
+        )
     }
 
     @Test

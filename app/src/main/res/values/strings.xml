@@ -801,6 +801,10 @@
     <string name="send_tx_diagram_transaction">Transaction</string>
     <!-- #669: the compose progress note - shown while selection
          validation runs, so the button reads as busy, not dead. -->
+    <!-- #766: failure toast when a pushtx is already known to the
+         node, or timed out after a possible accept. A fixed sentence
+         with no address, amount, or error text. -->
+    <string name="broadcast_may_already_be_on_the_network">The transaction may already be on the network</string>
     <string name="send_computing" translatable="false">Calculating…</string>
     <!-- #706: the same note from the Compose tap until the review opens. -->
     <string name="send_composing_tap" translatable="false">Composing…</string>

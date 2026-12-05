@@ -30,6 +30,7 @@ import com.samourai.sentinel.data.repository.LabelRepository
 import com.samourai.sentinel.databinding.LayoutBroadcastBottomSheetBinding
 import com.samourai.sentinel.ui.SentinelActivity
 import com.samourai.sentinel.ui.collectionDetails.send.PendingDestinationLabel
+import com.samourai.sentinel.ui.collectionDetails.send.RecentlyPaidOwnAddresses
 import com.samourai.sentinel.ui.utils.AndroidUtil
 import com.samourai.sentinel.ui.utils.PermissionResult
 import com.samourai.sentinel.ui.utils.permissionResultOf
@@ -223,6 +224,10 @@ class BroadcastTx : SentinelActivity() {
                         // transaction - the one point a compose label is
                         // finalized. Written only when this transaction
                         // pays the address the open review labelled.
+                        // The paid addresses count as used for the
+                        // fresh-address walk until the next sync shows
+                        // them (nothing stored).
+                        RecentlyPaidOwnAddresses.recordBroadcast(outputScripts)
                         PendingDestinationLabel.commitOnBroadcast(
                             outputScripts, dataBaseScope, labelRepository,
                         )

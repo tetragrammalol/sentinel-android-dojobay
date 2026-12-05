@@ -13,6 +13,8 @@ import androidx.test.core.app.ApplicationProvider
 import com.samourai.sentinel.R
 import com.samourai.sentinel.api.ApiService
 import com.samourai.sentinel.core.SentinelState
+import com.samourai.sentinel.core.SyncState
+import com.samourai.sentinel.core.SyncStateBus
 import com.samourai.sentinel.core.access.AccessFactory
 import com.samourai.sentinel.core.hd.HD_Account
 import com.samourai.sentinel.data.AddressTypes
@@ -141,11 +143,14 @@ class SendReusedAddressCardTest {
             )
         }
         PubSyncHealth.clearAll()
+        SyncStateBus.syncState.value = SyncState.Idle
         RecentlyPaidOwnAddresses.reset()
         deposit = PubKeyModel(
             pubKey = accountPub(41, 84, 0), label = "Deposit", type = AddressTypes.BIP84,
             account_index = 12, change_index = 3, fingerPrint = "0badf00d", balance = 50_000_000L,
         )
+        // by default the key has synced in this process; the freshness tests undo that
+        PubSyncHealth.markSynced(deposit.pubKey, 1_764_900_000_000L, incompleteHistory = false)
     }
 
     @After
@@ -290,8 +295,15 @@ class SendReusedAddressCardTest {
         typeTo(b, receiveAt(deposit.pubKey, 2))
         waitUntil { cardShown(b) }
         assertEquals(View.VISIBLE, b.reusedAddressSyncNote.visibility)
-        assertTrue(b.reusedAddressSyncNote.text.startsWith("Couldn't check with your Dojo: the last sync of Desktop failed. Last good sync: "))
+        assertTrue(
+            b.reusedAddressSyncNote.text.toString(),
+            b.reusedAddressSyncNote.text.startsWith(
+                "Sentinel couldn't confirm this address is unused: the last sync of Desktop failed. Last synced: "
+            ),
+        )
         assertTrue(!b.reusedAddressSyncNote.text.contains("never"))
+        // "never used" is only said when the sync can back it up
+        assertEquals("Fresh in Desktop (receive #12, no known use)", b.reusedAddressFreshCaption.text.toString())
         assertEquals(View.VISIBLE, b.reusedAddressSwapBtn.visibility)
         shot(fragment, "A-card-failed-sync", b.reusedAddressCard)
     }
@@ -332,6 +344,112 @@ class SendReusedAddressCardTest {
         shot(fragment, "A-card-single-address", b.reusedAddressCard)
     }
 
+    // --- #729: when Sentinel cannot confirm an address is unused ---
+
+    @Test
+    fun `picking before any sync in this process shows the one freshness note under To`() {
+        PubSyncHealth.clearAll()
+        val fragment = launch()
+        val b = binding(fragment)
+        assertEquals(View.GONE, b.destinationFreshnessNote.visibility)
+        fragment.viewModel.setOwnDestination("desktop", deposit)
+        waitUntil { b.destinationFreshnessNote.visibility == View.VISIBLE }
+        assertEquals(View.VISIBLE, b.destinationFreshnessNote.visibility)
+        val text = b.destinationFreshnessNote.text.toString()
+        assertTrue(text, text.startsWith("Sentinel couldn't confirm this address is unused yet: Desktop has not synced since the app started. Last synced: "))
+        assertTrue(text, !text.contains("never"))
+        assertEquals("the pick still lands, advice only", receiveAt(deposit.pubKey, 12), b.btcAddress.text.toString())
+        // the toast never says "confirmed, unused" next to a note that says it could not be
+        assertEquals(
+            "Fresh address found - receive index 12, no known use, not confirmed",
+            org.robolectric.shadows.ShadowToast.getTextOfLatestToast(),
+        )
+        assertEquals(View.GONE, b.reusedAddressCard.visibility)
+        shot(fragment, "picker-unverified", b.destinationFreshnessNote)
+
+        // a finished sync that confirms the same address clears it
+        PubSyncHealth.markSynced(deposit.pubKey, System.currentTimeMillis(), incompleteHistory = false)
+        SyncStateBus.syncState.value = SyncState.Syncing(0, 1)
+        idle()
+        assertTrue(b.destinationFreshnessNote.text.toString().contains("is syncing now"))
+        SyncStateBus.syncState.value = SyncState.Success(System.currentTimeMillis())
+        waitUntil { b.destinationFreshnessNote.visibility == View.GONE }
+        assertEquals(View.GONE, b.destinationFreshnessNote.visibility)
+    }
+
+    @Test
+    fun `a confirmed pick shows no freshness note`() {
+        val fragment = launch()
+        val b = binding(fragment)
+        fragment.viewModel.setOwnDestination("desktop", deposit)
+        waitUntil { fragment.viewModel.destinationWalkIndex() != null }
+        idle()
+        assertEquals(View.GONE, b.destinationFreshnessNote.visibility)
+        assertEquals(
+            "Fresh address confirmed - receive index 12, unused, no label",
+            org.robolectric.shadows.ShadowToast.getTextOfLatestToast(),
+        )
+    }
+
+    @Test
+    fun `the swap card says syncing while a round runs, and refreshes when it ends`() {
+        val fragment = launch()
+        val b = binding(fragment)
+        SyncStateBus.syncState.value = SyncState.Syncing(0, 1)
+        idle()
+        typeTo(b, receiveAt(deposit.pubKey, 7))
+        waitUntil { cardShown(b) }
+        assertEquals(View.VISIBLE, b.reusedAddressSyncNote.visibility)
+        assertTrue(b.reusedAddressSyncNote.text.toString(), b.reusedAddressSyncNote.text.startsWith(
+            "Sentinel couldn't confirm this address is unused yet: Desktop is syncing now. Last synced: "
+        ))
+        assertEquals("Fresh in Desktop (receive #12, no known use)", b.reusedAddressFreshCaption.text.toString())
+        assertEquals(View.VISIBLE, b.reusedAddressSwapBtn.visibility)
+        shot(fragment, "card-syncing", b.reusedAddressCard)
+
+        SyncStateBus.syncState.value = SyncState.Success(System.currentTimeMillis())
+        waitUntil { b.reusedAddressSyncNote.visibility == View.GONE }
+        assertEquals(View.GONE, b.reusedAddressSyncNote.visibility)
+        assertEquals("Fresh in Desktop (receive #12, never used)", b.reusedAddressFreshCaption.text.toString())
+    }
+
+    @Test
+    fun `an unconfirmed pick says so on the review, neutral not amber`() {
+        PubSyncHealth.clearAll()
+        val fragment = launch()
+        val b = binding(fragment)
+        val picked = receiveAt(deposit.pubKey, 12)
+        val script = scriptForAddress(picked, params)
+        val note = FreshnessNote(FreshnessState.NOT_SYNCED, "Desktop", 1_764_900_000_000L)
+        val diagram = diagramFor(
+            inputs = listOf(TxDiagramInput("ab".repeat(32) + ":0", 1_000_000L)),
+            outputs = listOf(TxDiagramOutput(script, 250_000L), TxDiagramOutput(scriptForAddress(outside, params), 749_000L)),
+            destinationAddress = picked,
+            params = params,
+            coinLabels = emptyMap(),
+            addressLabels = emptyMap(),
+            ownFreshness = note,
+        )
+        assertEquals(listOf(note), diagram.unconfirmedFreshness)
+        val field = SendViewModel::class.java.getDeclaredField("_txDiagram").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        (field.get(fragment.viewModel) as MutableLiveData<TxDiagram?>).value = diagram
+        idle()
+        val sheet = b.fragmentBroadcastTx
+        sheet.root.visibility = View.VISIBLE
+        idle()
+        val footer = sheet.txDiagramFooter
+        assertEquals(View.VISIBLE, footer.visibility)
+        assertTrue(footer.text.toString(), footer.text.startsWith("Sentinel couldn't confirm this address is unused yet: Desktop has not synced since the app started."))
+        assertEquals(
+            "unknown is not found: the line is the quiet grey, not the warning amber",
+            ContextCompat.getColor(fragment.requireContext(), R.color.md_grey_500),
+            footer.currentTextColor,
+        )
+        assertTrue(sheet.txDiagramCard.contentDescription.contains("couldn't confirm"))
+        shot(fragment, "review-unverified", sheet.txDiagramCard)
+    }
+
     // --- the review line ---
 
     @Test
@@ -347,7 +465,7 @@ class SendReusedAddressCardTest {
         val own = identifyOwnOutputs(listOf(usedScript), collections, params, false)
         val verdict = reusedOwnAddressFor(
             used, usedScript, own[ownScriptKey(usedScript)]!!, collections, false,
-            historyOf = { _, _ -> setOf(used) }, isLabelled = { false }, isRecentlyPaid = { false }, isSyncFailed = { false },
+            historyOf = { _, _ -> setOf(used) }, isLabelled = { false }, isRecentlyPaid = { false }, syncStateOf = { FreshnessState.CONFIRMED },
         )!!
         val diagram = diagramFor(
             inputs = listOf(TxDiagramInput("ab".repeat(32) + ":0", 1_000_000L)),

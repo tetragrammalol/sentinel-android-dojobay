@@ -5,8 +5,6 @@ import android.view.View
 import com.samourai.sentinel.R
 import com.samourai.sentinel.databinding.FragmentSpendBinding
 import com.samourai.sentinel.ui.utils.ZebraStripedAddress
-import java.text.DateFormat
-import java.util.Date
 
 /**
  * #729 item 3: the words and the card for a used own destination.
@@ -54,20 +52,9 @@ internal fun reuseReviewLineText(ctx: Context, verdict: ReusedOwnAddress): Strin
     reusePositionText(ctx, verdict),
 )
 
-/** The failed-sync note with the last good sync time, or null when the last sync was good. */
-internal fun reuseSyncNoteText(
-    ctx: Context,
-    verdict: ReusedOwnAddress,
-    format: (Long) -> String = { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(it)) },
-): String? {
-    if (!verdict.syncUnverified) return null
-    val last = if (verdict.lastGoodSync > 0L) format(verdict.lastGoodSync) else ctx.getString(R.string.send_reuse_sync_never)
-    return ctx.getString(
-        R.string.send_reuse_sync_unverified,
-        reuseCollectionName(ctx, verdict.collectionLabel),
-        last,
-    )
-}
+/** The card's freshness note, or null when the fresh address can be confirmed unused. */
+internal fun reuseFreshnessNote(verdict: ReusedOwnAddress): FreshnessNote? =
+    freshnessNoteFor(verdict.freshness, verdict.collectionLabel, verdict.lastGoodSync)
 
 /**
  * Paint [card] onto the Send screen's card, or hide it. The used and
@@ -94,8 +81,13 @@ internal fun renderReuseCard(binding: FragmentSpendBinding, card: SendViewModel.
     val swappable = verdict.target != null && fresh != null && freshIndex != null
     if (swappable) {
         val targetName = reuseCollectionName(ctx, verdict.target!!.collectionLabel)
-        binding.reusedAddressFreshCaption.text =
-            ctx.getString(R.string.send_reuse_fresh_caption, targetName, freshIndex!!)
+        // "never used" is only said when the sync can back it up.
+        binding.reusedAddressFreshCaption.text = ctx.getString(
+            if (verdict.freshness == FreshnessState.CONFIRMED) R.string.send_reuse_fresh_caption
+            else R.string.send_reuse_fresh_caption_unconfirmed,
+            targetName,
+            freshIndex!!,
+        )
         binding.reusedAddressFresh.text = ZebraStripedAddress.stripe(ctx, fresh!!)
     }
     binding.reusedAddressFreshCaption.visibility = if (swappable) View.VISIBLE else View.GONE
@@ -109,7 +101,8 @@ internal fun renderReuseCard(binding: FragmentSpendBinding, card: SendViewModel.
     }
     binding.reusedAddressNote.text = note.orEmpty()
     binding.reusedAddressNote.visibility = if (note == null) View.GONE else View.VISIBLE
-    val sync = reuseSyncNoteText(ctx, verdict)
+    // The freshness note is about the fresh address, so it only shows with one.
+    val sync = reuseFreshnessNote(verdict)?.takeIf { swappable }?.let { freshnessNoteText(ctx, it) }
     binding.reusedAddressSyncNote.text = sync.orEmpty()
     binding.reusedAddressSyncNote.visibility = if (sync == null) View.GONE else View.VISIBLE
     root.visibility = View.VISIBLE

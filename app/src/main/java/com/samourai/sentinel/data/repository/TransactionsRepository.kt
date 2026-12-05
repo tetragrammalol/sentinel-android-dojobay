@@ -384,6 +384,14 @@ class TransactionsRepository {
                         collection.pubs[index].balance = response.wallet.final_balance
                         // This pub's wallet applied. Its kept coins may be spent again.
                         PubSyncHealth.clear(pubKeyAssociated.pubKey)
+                        // #729: Send's freshness note reads this - the pub
+                        // synced in this process, and whether its history
+                        // walk lost a page or hit the row cap.
+                        PubSyncHealth.markSynced(
+                            pubKeyAssociated.pubKey,
+                            System.currentTimeMillis(),
+                            incompleteHistory = history.pagingFailed || history.hitPageCap,
+                        )
                         if (collection.pubs[index].type != AddressTypes.ADDRESS) {
                             val address =
                                 response.addresses?.find { address -> address.address == collection.pubs[index].pubKey }

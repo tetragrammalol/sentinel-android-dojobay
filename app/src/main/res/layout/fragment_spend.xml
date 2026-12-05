@@ -83,6 +83,20 @@
 
                 </com.google.android.material.textfield.TextInputLayout>
 
+                <!-- #729: Send to my wallet (or a swap) landed on an address
+                     Sentinel could not confirm unused: a sync is running,
+                     failed, was incomplete or has not run since launch.
+                     Neutral and short, never blocks. Bound in
+                     SendFragment (destinationFreshness). -->
+                <TextView
+                    android:id="@+id/destinationFreshnessNote"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:textColor="@color/txt_grey"
+                    android:textSize="12sp"
+                    android:visibility="gone" />
+
                 <!-- #729 item 3: a typed, pasted or scanned destination that is
                      one of our own used addresses. Advisory only: the used
                      address and the fresh Deposit address a swap would use are

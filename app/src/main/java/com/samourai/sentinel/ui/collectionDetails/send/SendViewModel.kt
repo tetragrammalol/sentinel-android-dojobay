@@ -132,6 +132,29 @@ class SendViewModel : ViewModel() {
     private val _reusedAddress = MutableLiveData<ReuseCard?>(null)
     internal val reusedAddress: LiveData<ReuseCard?> = _reusedAddress
 
+    /**
+     * #729: the own destination (picked or swapped) that Sentinel could
+     * not confirm unused when its walk ran. [note] is what the screen
+     * says and refreshes while a sync runs; the rest lets the walk be
+     * repeated once the keys have synced, so the note clears only when
+     * the same address comes out again.
+     */
+    private class OwnWalkRecord(
+        val generation: Int,
+        val collectionId: String,
+        val pub: PubKeyModel,
+        val address: String,
+        val start: Int,
+        val historyKeys: List<Pair<String, String>>,
+        val exclude: Set<String>,
+        val pubKeys: List<String>,
+    )
+
+    private var ownWalkRecord: OwnWalkRecord? = null
+    private val _destinationFreshness = MutableLiveData<FreshnessNote?>(null)
+    internal val destinationFreshness: LiveData<FreshnessNote?> = _destinationFreshness
+    private var lastFreshnessInFlight = false
+
     private var receivers: HashMap<String, BigInteger> = hashMapOf()
 
     private val _psbt = MutableLiveData("")
@@ -345,6 +368,13 @@ class SendViewModel : ViewModel() {
             verdictHeld = false
             prepareSpend()
         }
+        // #729: a round starting or ending changes what Send can confirm
+        // about an own address, so the notes re-read the live state.
+        val inFlight = isSyncInFlight(state)
+        if (inFlight != lastFreshnessInFlight) {
+            lastFreshnessInFlight = inFlight
+            refreshFreshnessNotes()
+        }
     }
 
     /** #612: the XPUBs hidden by the last [applySelectableUtxos]. */
@@ -488,6 +518,8 @@ class SendViewModel : ViewModel() {
         // against - an in-flight walk for another collection is dead.
         ownDestinationJob?.cancel()
         destinationGeneration++
+        clearOwnFreshness()
+        _reusedAddress.value = null
         destination = Destination.External("")
         // #190: a pin belongs to the account it was made against.
         _pinnedOutpoints.value = emptySet()
@@ -897,6 +929,7 @@ class SendViewModel : ViewModel() {
         // any pending own-collection walk is superseded.
         ownDestinationJob?.cancel()
         destinationGeneration++
+        clearOwnFreshness()
         destination = Destination.External(enteredAddress)
         warmOwnOutputScan(enteredAddress)
         prepareSpend()
@@ -1123,6 +1156,13 @@ class SendViewModel : ViewModel() {
         val pickedCollectionId = (this.destination as? Destination.Own)
             ?.takeIf { it.verified && it.freshAddress == destination }
             ?.collectionId
+        // #729: an own destination Sentinel could not confirm unused
+        // says so on the review, from the note the form holds now.
+        val ownFreshness = _destinationFreshness.value?.takeIf {
+            val own = this.destination as? Destination.Own
+            own != null && own.verified && own.freshAddress == destination &&
+                ownWalkRecord?.address == destination
+        }
         // #729: a warm-up scan for this same address fills the key
         // cache the diagram's scan reads, so the diagram waits for it
         // instead of deriving the same keys twice; one for any other
@@ -1175,6 +1215,7 @@ class SendViewModel : ViewModel() {
                     // receive account, so it never raises the
                     // Whirlpool advisory.
                     destinationFromPicker = pickedCollectionId != null,
+                    ownFreshness = ownFreshness,
                     reusedOutputs = reused
                         ?.let { mapOf(ownScriptKey(scriptForAddress(destination, params)) to it) }
                         .orEmpty(),
@@ -1287,6 +1328,33 @@ class SendViewModel : ViewModel() {
     }
 
     /**
+     * #729: a sync round started or ended while the card is up: read
+     * the verdict, the preview walk and the sync state again, in place
+     * (no flicker through "no card"). The card goes if the address is
+     * no longer a used own address, and never comes back for one the
+     * user kept or one that left To.
+     */
+    private fun refreshReuseCard() {
+        val card = _reusedAddress.value ?: return
+        val address = card.verdict.address
+        val params = SentinelState.getNetworkParam() ?: return
+        val collections = readOwnOutputCollections()
+        val activeIsTestnet = SentinelState.isTestNet()
+        viewModelScope.launch(Dispatchers.Default) {
+            val found = identifyPaymentCollections(address, params, collections, activeIsTestnet, null) {
+                ensureActive()
+            }
+            val fresh = reuseCardFor(address, params, found, collections, activeIsTestnet)
+                ?.let { ReuseCard(it.verdict, it.freshAddress, it.freshIndex, card.exclude) }
+            withContext(Dispatchers.Main) {
+                if (destination != Destination.External(address) || keptUsedAddress == address) return@withContext
+                if (_reusedAddress.value?.verdict?.address != address) return@withContext
+                _reusedAddress.value = fresh
+            }
+        }
+    }
+
+    /**
      * #729 item 3: the card for [address], or null when it is not a
      * used own address. The preview walk is the swap's own walk; a
      * walk that finds nothing leaves the fresh address null. Display
@@ -1354,7 +1422,7 @@ class SendViewModel : ViewModel() {
             historyOf = { collectionId, pubKey -> histories[collectionId to pubKey].orEmpty() },
             isLabelled = { it in labelled },
             isRecentlyPaid = { RecentlyPaidOwnAddresses.containsAddress(network, it, params) },
-            isSyncFailed = { PubSyncHealth.isHidden(it) },
+            syncStateOf = { currentFreshnessState(it) },
         )
     }
 
@@ -1597,6 +1665,7 @@ class SendViewModel : ViewModel() {
         val generation = ++destinationGeneration
         lastConfirmedFromSwap = false
         _reusedAddress.value = null
+        clearOwnFreshness()
         // #654: classify the pub by its OWN xpub serialization before
         // anything walks - the walk (firstFresh/derivedReceiveAddress)
         // derives on the ACTIVE network parameters, so a cross-network
@@ -1624,7 +1693,14 @@ class SendViewModel : ViewModel() {
             return
         }
         ownDestinationJob = viewModelScope.launch(Dispatchers.Default) {
+            // #729: what the walk can know is what the keys last synced.
+            // Read before the walk starts and again once it is done, so a
+            // round that begins mid-walk still counts.
+            val pubKeys = (historyKeys.map { it.second } + pub.pubKey).distinct()
+            val stateBefore = currentFreshnessState(pubKeys)
             val (walk, verified) = walkOwnFresh(pub, start, historyKeys, exclude, activeIsTestnet)
+            val state = worseFreshness(stateBefore, currentFreshnessState(pubKeys))
+            val collection = readOwnOutputCollections().firstOrNull { it.id == collectionId }
             withContext(Dispatchers.Main) {
                 if (generation != destinationGeneration) return@withContext
                 when {
@@ -1634,6 +1710,15 @@ class SendViewModel : ViewModel() {
                         address = found.address
                         destinationWalkedIndex = found.index
                         lastConfirmedFromSwap = fromSwap
+                        if (state != FreshnessState.CONFIRMED) {
+                            ownWalkRecord = OwnWalkRecord(
+                                generation, collectionId, pub, found.address, start,
+                                historyKeys, exclude, pubKeys,
+                            )
+                            _destinationFreshness.value = freshnessNoteFor(
+                                state, collection?.collectionLabel.orEmpty(), collection?.lastRefreshed ?: 0L,
+                            )
+                        }
                         warmOwnOutputScan(found.address)
                         _destinationNotice.value = R.string.send_destination_fresh_confirmed
                     }
@@ -1655,6 +1740,67 @@ class SendViewModel : ViewModel() {
                     }
                 }
                 prepareSpend()
+            }
+        }
+    }
+
+    private fun clearOwnFreshness() {
+        ownWalkRecord = null
+        _destinationFreshness.value = null
+    }
+
+    /**
+     * #729: a sync round started or ended. The swap card re-reads its
+     * verdict and preview in place, and an own destination that was not
+     * confirmed gets its note refreshed or, once every key has synced,
+     * the same walk again: the note clears only when that walk lands
+     * on the very address already in To. If it does not, the address
+     * may have been used since the pick, and the note says so.
+     */
+    private fun refreshFreshnessNotes() {
+        refreshReuseCard()
+        val record = ownWalkRecord ?: return
+        val current = destination as? Destination.Own
+        if (current == null || !current.verified || current.freshAddress != record.address) {
+            clearOwnFreshness()
+            return
+        }
+        val collection = readOwnOutputCollections().firstOrNull { it.id == record.collectionId }
+        val label = collection?.collectionLabel.orEmpty()
+        val lastSync = collection?.lastRefreshed ?: 0L
+        val state = currentFreshnessState(record.pubKeys)
+        if (state != FreshnessState.CONFIRMED) {
+            _destinationFreshness.value = freshnessNoteFor(state, label, lastSync)
+            return
+        }
+        val activeIsTestnet = SentinelState.isTestNet()
+        val generation = record.generation
+        viewModelScope.launch(Dispatchers.Default) {
+            val holders = readOwnOutputCollections().flatMap { c ->
+                c.pubs.filter { it.pubKey == record.pub.pubKey }
+            }
+            val livePub = holders.firstOrNull() ?: record.pub
+            val from = maxOf(record.start, holders.maxOfOrNull { it.account_index } ?: 0)
+            val (walk, verified) = try {
+                walkOwnFresh(livePub, from, record.historyKeys, record.exclude, activeIsTestnet)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.e(e, "own destination freshness re-check failed")
+                return@launch
+            }
+            // The keys may have gone stale again while the walk ran.
+            val after = currentFreshnessState(record.pubKeys)
+            withContext(Dispatchers.Main) {
+                if (generation != destinationGeneration || ownWalkRecord !== record) return@withContext
+                val same = verified && (walk as? FreshWalk.Found)?.address == record.address
+                when {
+                    after != FreshnessState.CONFIRMED ->
+                        _destinationFreshness.value = freshnessNoteFor(after, label, lastSync)
+                    same -> clearOwnFreshness()
+                    else -> _destinationFreshness.value =
+                        freshnessNoteFor(FreshnessState.CHANGED, label, lastSync)
+                }
             }
         }
     }

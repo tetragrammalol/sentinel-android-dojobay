@@ -74,6 +74,9 @@ class ReusedOwnAddressTest {
         labelled: Set<String> = emptySet(),
         recentlyPaid: Set<String> = emptySet(),
         failed: Set<String> = emptySet(),
+        incomplete: Set<String> = emptySet(),
+        unsynced: Set<String> = emptySet(),
+        syncing: Boolean = false,
     ): ReusedOwnAddress? {
         val script = scriptForAddress(address, main)
         val matches = identifyOwnOutputs(listOf(script), collections, main, false)[ownScriptKey(script)].orEmpty()
@@ -83,7 +86,13 @@ class ReusedOwnAddressTest {
             historyOf = { collectionId, pubKey -> history["$collectionId|$pubKey"].orEmpty() },
             isLabelled = { it in labelled },
             isRecentlyPaid = { it in recentlyPaid },
-            isSyncFailed = { it in failed },
+            syncStateOf = { keys ->
+                freshnessStateOf(
+                    keys, roundInFlight = syncing,
+                    isFailed = { it in failed }, isIncomplete = { it in incomplete },
+                    hasSynced = { it !in unsynced },
+                )
+            },
         )
     }
 
@@ -103,7 +112,7 @@ class ReusedOwnAddressTest {
         assertNull(v.noSwap)
         assertEquals(deposit84, v.target!!.pub.pubKey)
         assertEquals(10, v.target!!.start)
-        assertFalse(v.syncUnverified)
+        assertEquals(FreshnessState.CONFIRMED, v.freshness)
     }
 
     @Test
@@ -240,7 +249,7 @@ class ReusedOwnAddressTest {
     fun `a failed last sync keeps the swap and carries the last good sync time`() {
         val c = collection("s", "Savings", pub(deposit84, AddressTypes.BIP84, receive = 10), lastRefreshed = 1_764_000_000_000L)
         val v = verdict(bip84(deposit84, 0, 2), listOf(c), failed = setOf(deposit84))!!
-        assertTrue(v.syncUnverified)
+        assertEquals(FreshnessState.FAILED, v.freshness)
         assertEquals(1_764_000_000_000L, v.lastGoodSync)
         assertNotNull("the swap stays available", v.target)
     }
@@ -248,8 +257,29 @@ class ReusedOwnAddressTest {
     @Test
     fun `a failed sync of the deposit alone also marks the verdict unverified`() {
         val wallet = ashigaru(pub(deposit84, AddressTypes.BIP84, label = "Deposit BIP84"))
-        assertTrue(verdict(bip84(postmix, 0, 1), listOf(wallet), failed = setOf(deposit84))!!.syncUnverified)
-        assertFalse(verdict(bip84(postmix, 0, 1), listOf(wallet))!!.syncUnverified)
+        assertEquals(
+            FreshnessState.FAILED,
+            verdict(bip84(postmix, 0, 1), listOf(wallet), failed = setOf(deposit84))!!.freshness,
+        )
+        assertEquals(FreshnessState.CONFIRMED, verdict(bip84(postmix, 0, 1), listOf(wallet))!!.freshness)
+    }
+
+    @Test
+    fun `the verdict carries each reason a fresh address cannot be confirmed, one decision`() {
+        val c = listOf(savings)
+        val a = bip84(deposit84, 0, 2)
+        assertEquals(FreshnessState.SYNCING, verdict(a, c, syncing = true)!!.freshness)
+        assertEquals(FreshnessState.INCOMPLETE, verdict(a, c, incomplete = setOf(deposit84))!!.freshness)
+        assertEquals(FreshnessState.NOT_SYNCED, verdict(a, c, unsynced = setOf(deposit84))!!.freshness)
+        // a failure outranks an incomplete history and a missing sync, and a running round outranks all
+        assertEquals(
+            FreshnessState.FAILED,
+            verdict(a, c, failed = setOf(deposit84), incomplete = setOf(deposit84), unsynced = setOf(deposit84))!!.freshness,
+        )
+        assertEquals(
+            FreshnessState.SYNCING,
+            verdict(a, c, syncing = true, failed = setOf(deposit84))!!.freshness,
+        )
     }
 
     // --- batching ---
@@ -262,7 +292,7 @@ class ReusedOwnAddressTest {
         val own = identifyOwnOutputs(scripts.values.map { it.second }, listOf(savings), main, false)
         val out = reusedOwnAddressesFor(
             scripts, own, listOf(savings), false,
-            historyOf = { _, _ -> emptySet() }, isLabelled = { false }, isRecentlyPaid = { false }, isSyncFailed = { false },
+            historyOf = { _, _ -> emptySet() }, isLabelled = { false }, isRecentlyPaid = { false }, syncStateOf = { FreshnessState.CONFIRMED },
         )
         assertEquals(setOf(ownScriptKey(scriptForAddress(used, main))), out.keys)
         assertEquals(used, out.values.single().address)

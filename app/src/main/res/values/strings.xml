@@ -801,8 +801,15 @@
     <string name="send_reuse_no_swap_single">This is a single watched address, so there is no fresh address to swap in. Ask the wallet that holds this key for a new address.</string>
     <string name="send_reuse_no_swap_deposit">%1$s has no Deposit account of this address type here, so there is no fresh address to swap in. Premix, Postmix and Bad Bank addresses are never offered.</string>
     <string name="send_reuse_no_fresh">No fresh address was found in %1$s within the next 100 addresses.</string>
-    <string name="send_reuse_sync_unverified">Couldn\'t check with your Dojo: the last sync of %1$s failed. Last good sync: %2$s. The fresh address skips every address known as used up to then.</string>
     <string name="send_reuse_sync_never">never</string>
+    <!-- #729: one message when Sentinel cannot confirm an own address is unused: on the picked address, the swap card and the review. %1$s is the collection, %2$s the last time it synced. -->
+    <string name="send_freshness_syncing">Sentinel couldn\'t confirm this address is unused yet: %1$s is syncing now. Last synced: %2$s.</string>
+    <string name="send_freshness_failed">Sentinel couldn\'t confirm this address is unused: the last sync of %1$s failed. Last synced: %2$s.</string>
+    <string name="send_freshness_incomplete">Sentinel couldn\'t confirm this address is unused: the last sync of %1$s did not read all of its history. Last synced: %2$s.</string>
+    <string name="send_freshness_not_synced">Sentinel couldn\'t confirm this address is unused yet: %1$s has not synced since the app started. Last synced: %2$s.</string>
+    <string name="send_freshness_changed">A sync of %1$s finished after this address was picked, and it may have been used since. Pick again for a fresh one. Last synced: %2$s.</string>
+    <string name="send_destination_fresh_unconfirmed_index">Fresh address found - receive index %1$d, no known use, not confirmed</string>
+    <string name="send_reuse_fresh_caption_unconfirmed">Fresh in %1$s (receive #%2$d, no known use)</string>
     <string name="send_reuse_keep">Keep this one</string>
     <string name="send_reuse_swap">Use fresh address</string>
     <string name="send_tx_diagram_reuse_received">This pays an address in %1$s that has received funds before (%2$s). Reusing an address links payments together on chain.</string>

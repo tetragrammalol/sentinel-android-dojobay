@@ -353,7 +353,13 @@ class SendFragment : Fragment() {
                     Toast.makeText(
                         host,
                         host.getString(
-                            R.string.send_destination_fresh_confirmed_index,
+                            // #729: never say "confirmed, unused" while the
+                            // freshness note says it could not be confirmed.
+                            if (viewModel.destinationFreshness.value == null) {
+                                R.string.send_destination_fresh_confirmed_index
+                            } else {
+                                R.string.send_destination_fresh_unconfirmed_index
+                            },
                             walked
                         ),
                         Toast.LENGTH_LONG
@@ -901,6 +907,15 @@ class SendFragment : Fragment() {
         viewModel.reusedAddress.observe(viewLifecycleOwner) { card ->
             if (_fragmentSpendBinding == null) return@observe
             renderReuseCard(fragmentSpendBinding, card)
+        }
+        // #729: one freshness message for a picked or swapped address;
+        // it refreshes while a sync runs and clears once the walk is
+        // confirmed against a finished sync.
+        viewModel.destinationFreshness.observe(viewLifecycleOwner) { note ->
+            if (_fragmentSpendBinding == null) return@observe
+            val view = fragmentSpendBinding.destinationFreshnessNote
+            view.text = note?.let { freshnessNoteText(view.context, it) }.orEmpty()
+            view.visibility = if (note == null) View.GONE else View.VISIBLE
         }
         fragmentSpendBinding.reusedAddressKeepBtn.setOnClickListener {
             viewModel.keepUsedAddress()
@@ -1722,6 +1737,11 @@ class SendFragment : Fragment() {
         // (the user kept it). Amber, no swap from here: the form is
         // the place to change the destination.
         diagram.reusedAddresses.forEach { footerLines += reuseReviewLineText(ctx, it) }
+        // #729: an own address picked or swapped while Sentinel could
+        // not confirm it unused. Neutral: it says what is not known,
+        // where the amber lines above say what was found, so it never
+        // turns the footer amber by itself.
+        diagram.unconfirmedFreshness.forEach { footerLines += freshnessNoteText(ctx, it) }
         if (page.spendsEntirely) {
             footerLines += ctx.getString(R.string.send_tx_diagram_no_change)
         }

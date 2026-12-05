@@ -17,6 +17,8 @@ import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.data.Tx
 import com.samourai.sentinel.data.Utxo
 import com.samourai.sentinel.data.PubKeyCollection
+import com.samourai.sentinel.core.SyncState
+import com.samourai.sentinel.core.SyncStateBus
 import com.samourai.sentinel.data.repository.PubSyncHealth
 import com.samourai.sentinel.data.repository.SyncFailureKind
 import com.samourai.sentinel.data.db.SentinelCollectionStore
@@ -124,6 +126,10 @@ class ReusedAddressSwapTest {
         // every test seeds its own history for the same key
         runBlocking { db.txDao().delete() }
         PubSyncHealth.clearAll()
+        // by default the key has synced in this process and no round runs;
+        // the freshness tests undo that one thing at a time
+        PubSyncHealth.markSynced(spending.pub.pubKey, 1_764_000_000_000L, incompleteHistory = false)
+        SyncStateBus.syncState.value = SyncState.Idle
         shadowOf(Looper.getMainLooper()).idle()
     }
 
@@ -253,6 +259,30 @@ class ReusedAddressSwapTest {
         return vm.reusedAddress.value
     }
 
+    /** Pick [spending] as "Desktop" through the picker's door, with its stored last refresh. */
+    private fun pickDesktop(vm: SendViewModel): String {
+        vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        vm.setOwnDestination("desktop", spending.pub)
+        waitUntil { vm.destinationWalkIndex() != null }
+        assertNotNull("the walk must verify a fresh address", vm.destinationWalkIndex())
+        return vm.destinationAddress()!!
+    }
+
+    /** What a sync round does to Send: starts, applies the key's answer, ends. */
+    private fun syncRound(start: Boolean = true, finish: Boolean = true, apply: () -> Unit = {
+        PubSyncHealth.markSynced(spending.pub.pubKey, System.currentTimeMillis(), incompleteHistory = false)
+    }) {
+        if (start) {
+            SyncStateBus.syncState.value = SyncState.Syncing(done = 0, total = 1)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+        if (finish) {
+            apply()
+            SyncStateBus.syncState.value = SyncState.Success(System.currentTimeMillis())
+            waitFor(400)
+        }
+    }
+
     private fun waitFor(ms: Long) {
         val until = System.currentTimeMillis() + ms
         while (System.currentTimeMillis() < until) {
@@ -277,7 +307,7 @@ class ReusedAddressSwapTest {
         assertEquals("Desktop", card.verdict.collectionLabel)
         assertEquals(spending.receiveAt(5), card.freshAddress)
         assertEquals(5, card.freshIndex)
-        assertFalse(card.verdict.syncUnverified)
+        assertEquals(FreshnessState.CONFIRMED, card.verdict.freshness)
 
         vm.swapToFreshOwnAddress()
         waitUntil { vm.destinationWalkIndex() != null }
@@ -309,7 +339,7 @@ class ReusedAddressSwapTest {
         try {
             val vm = sendViewModel()
             val card = paste(vm, spending.receiveAt(0))!!
-            assertTrue(card.verdict.syncUnverified)
+            assertEquals(FreshnessState.FAILED, card.verdict.freshness)
             assertEquals(1_764_000_000_000L, card.verdict.lastGoodSync)
             assertEquals(spending.receiveAt(2), card.freshAddress)
             vm.swapToFreshOwnAddress()
@@ -381,6 +411,138 @@ class ReusedAddressSwapTest {
         val vm = sendViewModel()
         externalReview(vm, "")
         assertTrue(build(vm).reusedAddresses.isEmpty())
+    }
+
+    // --- #729: when Sentinel cannot confirm an address is unused ---
+
+    @Test
+    fun `a pick before any sync in this process says it could not be confirmed, and walks anyway`() {
+        // the process-death gap: the recently-paid list is empty again and the
+        // key has not synced since launch
+        PubSyncHealth.clearAll()
+        val vm = sendViewModel()
+        val picked = pickDesktop(vm)
+        assertEquals(spending.receiveAt(2), picked)
+        val note = vm.destinationFreshness.value!!
+        assertEquals(FreshnessState.NOT_SYNCED, note.state)
+        assertEquals("Desktop", note.collectionLabel)
+        assertEquals(1_764_000_000_000L, note.lastGoodSync)
+    }
+
+    @Test
+    fun `a confirmed pick has no note and no review line`() {
+        val vm = sendViewModel()
+        val picked = pickDesktop(vm)
+        assertNull(vm.destinationFreshness.value)
+        compose(vm, picked, "")
+        assertTrue(build(vm).unconfirmedFreshness.isEmpty())
+    }
+
+    @Test
+    fun `a pick while a sync runs says syncing, and the note clears once the finished sync confirms the same address`() {
+        syncRound(finish = false)
+        val vm = sendViewModel()
+        val picked = pickDesktop(vm)
+        assertEquals(FreshnessState.SYNCING, vm.destinationFreshness.value!!.state)
+        // the round ends with this key applied and nothing new seen
+        syncRound(start = false)
+        waitUntil { vm.destinationFreshness.value == null }
+        assertNull("the same address came out again: confirmed", vm.destinationFreshness.value)
+        assertEquals(picked, vm.destinationAddress())
+    }
+
+    @Test
+    fun `a sync that finishes and shows the picked address was used says it may have been used since`() {
+        PubSyncHealth.clearAll()
+        val vm = sendViewModel()
+        val picked = pickDesktop(vm)
+        assertEquals(FreshnessState.NOT_SYNCED, vm.destinationFreshness.value!!.state)
+        // the first sync of the session shows the picked index already received funds
+        syncRound(finish = false)
+        seedHistory(picked)
+        syncRound(start = false)
+        waitUntil { vm.destinationFreshness.value?.state == FreshnessState.CHANGED }
+        assertEquals(FreshnessState.CHANGED, vm.destinationFreshness.value!!.state)
+        assertEquals("the destination is left alone, never swapped silently", picked, vm.destinationAddress())
+    }
+
+    @Test
+    fun `a sync that fails refreshes the note to failed rather than clearing it`() {
+        PubSyncHealth.clearAll()
+        val vm = sendViewModel()
+        pickDesktop(vm)
+        syncRound(finish = false)
+        assertEquals(FreshnessState.SYNCING, vm.destinationFreshness.value!!.state)
+        syncRound(start = false) {
+            PubSyncHealth.markFailed(spending.pub.pubKey, SyncFailureKind.TRANSPORT)
+        }
+        assertEquals(FreshnessState.FAILED, vm.destinationFreshness.value!!.state)
+    }
+
+    @Test
+    fun `typing another destination or picking again drops the note`() {
+        PubSyncHealth.clearAll()
+        val vm = sendViewModel()
+        pickDesktop(vm)
+        assertNotNull(vm.destinationFreshness.value)
+        vm.setDestinationAddress(outside)
+        assertNull(vm.destinationFreshness.value)
+        // (the walked index of the first pick still stands, so wait on the note itself)
+        vm.setOwnDestination("desktop", spending.pub)
+        waitUntil { vm.destinationFreshness.value != null }
+        assertNotNull(vm.destinationFreshness.value)
+        PubSyncHealth.markSynced(spending.pub.pubKey, System.currentTimeMillis(), incompleteHistory = false)
+        vm.setOwnDestination("desktop", spending.pub)
+        assertNull("a new pick drops the old note at once", vm.destinationFreshness.value)
+        waitFor(500)
+        assertNull("a fresh walk against a synced key has nothing to say", vm.destinationFreshness.value)
+    }
+
+    @Test
+    fun `an unconfirmed pick says so on the review`() {
+        PubSyncHealth.clearAll()
+        val vm = sendViewModel()
+        val picked = pickDesktop(vm)
+        compose(vm, picked, "")
+        val line = build(vm).unconfirmedFreshness.single()
+        assertEquals(FreshnessState.NOT_SYNCED, line.state)
+        assertEquals("Desktop", line.collectionLabel)
+    }
+
+    @Test
+    fun `an unconfirmed swap says so, and a history page lost in the last sync counts too`() {
+        PubSyncHealth.markSynced(spending.pub.pubKey, 1L, incompleteHistory = true)
+        val vm = sendViewModel()
+        val card = paste(vm, spending.receiveAt(0))!!
+        assertEquals(FreshnessState.INCOMPLETE, card.verdict.freshness)
+        vm.swapToFreshOwnAddress()
+        waitUntil { vm.destinationWalkIndex() != null }
+        assertEquals(FreshnessState.INCOMPLETE, vm.destinationFreshness.value!!.state)
+    }
+
+    @Test
+    fun `the card re-reads in place when a sync starts and when it finishes`() {
+        PubSyncHealth.clearAll()
+        val vm = sendViewModel()
+        val card = paste(vm, spending.receiveAt(0))!!
+        assertEquals(FreshnessState.NOT_SYNCED, card.verdict.freshness)
+        syncRound(finish = false)
+        waitUntil { vm.reusedAddress.value?.verdict?.freshness == FreshnessState.SYNCING }
+        assertEquals(FreshnessState.SYNCING, vm.reusedAddress.value!!.verdict.freshness)
+        syncRound(start = false)
+        waitUntil { vm.reusedAddress.value?.verdict?.freshness == FreshnessState.CONFIRMED }
+        val after = vm.reusedAddress.value!!
+        assertEquals(FreshnessState.CONFIRMED, after.verdict.freshness)
+        assertEquals("the preview is walked again against the fresh data", spending.receiveAt(2), after.freshAddress)
+    }
+
+    @Test
+    fun `a kept address is not brought back by a sync`() {
+        val vm = sendViewModel()
+        assertNotNull(paste(vm, spending.receiveAt(0)))
+        vm.keepUsedAddress()
+        syncRound()
+        assertNull(vm.reusedAddress.value)
     }
 
     // --- harness ---

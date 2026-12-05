@@ -59,9 +59,11 @@ internal data class SwapTarget(
  * or null (a single watched address); [index] the derivation index.
  * [whirlpool] is set when the address is in a Premix, Postmix or Bad
  * Bank account. Exactly one of [target] and [noSwap] is set.
- * [syncUnverified] is true when the last sync of the matched or the
- * target pub failed: the verdict and the fresh address then only know
- * what the last good sync ([lastGoodSync], 0 for never) saw.
+ * [freshness] says whether the matched and target pubs are synced
+ * well enough to confirm the fresh address is unused (see
+ * [SyncFreshness.kt]); when it is not CONFIRMED the verdict and the
+ * fresh address only know what the last sync ([lastGoodSync], 0 for
+ * never) saw.
  */
 internal data class ReusedOwnAddress(
     val address: String,
@@ -73,7 +75,7 @@ internal data class ReusedOwnAddress(
     val whirlpool: WhirlpoolAccount?,
     val target: SwapTarget?,
     val noSwap: NoSwapReason?,
-    val syncUnverified: Boolean,
+    val freshness: FreshnessState,
     val lastGoodSync: Long,
 )
 
@@ -101,7 +103,7 @@ internal fun reusedOwnAddressFor(
     historyOf: (collectionId: String, pubKey: String) -> Set<String>,
     isLabelled: (String) -> Boolean,
     isRecentlyPaid: (String) -> Boolean,
-    isSyncFailed: (pubKey: String) -> Boolean,
+    syncStateOf: (pubKeys: Collection<String>) -> FreshnessState,
 ): ReusedOwnAddress? {
     var primary: OwnOutputMatch? = null
     var funds = false
@@ -155,7 +157,7 @@ internal fun reusedOwnAddressFor(
         whirlpool = whirlpool,
         target = target,
         noSwap = noSwap,
-        syncUnverified = isSyncFailed(matchedPub.pubKey) || (target != null && isSyncFailed(target.pub.pubKey)),
+        freshness = syncStateOf(listOfNotNull(matchedPub.pubKey, target?.pub?.pubKey)),
         lastGoodSync = collection.lastRefreshed,
     )
 }
@@ -202,7 +204,7 @@ internal fun reusedOwnAddressesFor(
     historyOf: (collectionId: String, pubKey: String) -> Set<String>,
     isLabelled: (String) -> Boolean,
     isRecentlyPaid: (String) -> Boolean,
-    isSyncFailed: (pubKey: String) -> Boolean,
+    syncStateOf: (pubKeys: Collection<String>) -> FreshnessState,
 ): Map<String, ReusedOwnAddress> {
     val out = LinkedHashMap<String, ReusedOwnAddress>()
     for ((key, destination) in destinations) {
@@ -210,7 +212,7 @@ internal fun reusedOwnAddressesFor(
         if (matches.isEmpty()) continue
         reusedOwnAddressFor(
             destination.first, destination.second, matches, collections, activeIsTestnet,
-            historyOf, isLabelled, isRecentlyPaid, isSyncFailed,
+            historyOf, isLabelled, isRecentlyPaid, syncStateOf,
         )?.let { out[key] = it }
     }
     return out

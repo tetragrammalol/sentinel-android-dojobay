@@ -113,6 +113,13 @@ internal data class TxDiagram(
      * review says so in amber; it never blocks.
      */
     val reusedAddresses: List<ReusedOwnAddress> = emptyList(),
+    /**
+     * #729: payments to an own address picked or swapped while Sentinel
+     * could not confirm it unused (sync running, failed, incomplete or
+     * not done since launch). A neutral line on the review; one entry
+     * per such output, in output order. Never blocks.
+     */
+    val unconfirmedFreshness: List<FreshnessNote> = emptyList(),
 )
 
 internal fun diagramFor(
@@ -125,6 +132,7 @@ internal fun diagramFor(
     ownOutputs: Map<String, List<OwnOutputMatch>> = emptyMap(),
     destinationFromPicker: Boolean = false,
     reusedOutputs: Map<String, ReusedOwnAddress> = emptyMap(),
+    ownFreshness: FreshnessNote? = null,
 ): TxDiagram {
     val destinationScript = scriptForAddress(destinationAddress, params)
     val rows = mutableListOf<TxDiagramRow>()
@@ -189,6 +197,7 @@ internal fun diagramFor(
             outputs[0].script.contentEquals(destinationScript),
         whirlpoolAdvisories = advisories,
         reusedAddresses = reused,
+        unconfirmedFreshness = listOfNotNull(ownFreshness),
     )
 }
 

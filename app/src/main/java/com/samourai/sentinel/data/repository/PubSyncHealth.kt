@@ -25,6 +25,18 @@ internal enum class SyncFailureKind {
 internal object PubSyncHealth {
     private val failed = ConcurrentHashMap<String, SyncFailureKind>()
 
+    /**
+     * #729: pubs whose Dojo answer was applied since this process
+     * started, with the time it was applied (in memory only, nothing
+     * is persisted). Together with [failed] this is what Send reads to
+     * say whether an address can be confirmed unused: a pub that has
+     * not synced since launch has only the last session's data.
+     */
+    private val syncedAt = ConcurrentHashMap<String, Long>()
+
+    /** #729: pubs whose last applied answer did not carry all of their history. */
+    private val incomplete: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     fun markFailed(pubKey: String, kind: SyncFailureKind) {
         if (pubKey.isEmpty()) return
         failed[pubKey] = kind
@@ -35,8 +47,28 @@ internal object PubSyncHealth {
         failed.remove(pubKey)
     }
 
+    /**
+     * #729: [pubKey]'s Dojo answer was applied at [atMillis]. [incompleteHistory]
+     * is true when the history walk lost a page or hit the row cap.
+     */
+    fun markSynced(pubKey: String, atMillis: Long, incompleteHistory: Boolean) {
+        if (pubKey.isEmpty()) return
+        syncedAt[pubKey] = atMillis
+        if (incompleteHistory) incomplete.add(pubKey) else incomplete.remove(pubKey)
+    }
+
+    /** #729: when [pubKey] last synced in this process, or null if it has not. */
+    fun syncedAtMillis(pubKey: String): Long? = syncedAt[pubKey]
+
+    /** #729: true when [pubKey]'s last applied answer was missing part of its history. */
+    fun hasIncompleteHistory(pubKey: String): Boolean = incomplete.contains(pubKey)
+
     fun clearAll() {
         failed.clear()
+        // A pairing change: what this process synced came from the Dojo
+        // that was just removed, so it confirms nothing about the new one.
+        syncedAt.clear()
+        incomplete.clear()
     }
 
     fun isHidden(pubKey: String): Boolean = pubKey.isNotEmpty() && failed.containsKey(pubKey)

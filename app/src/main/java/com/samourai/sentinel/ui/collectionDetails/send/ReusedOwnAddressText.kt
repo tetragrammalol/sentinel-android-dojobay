@@ -70,6 +70,7 @@ internal fun renderReuseCard(binding: FragmentSpendBinding, card: SendViewModel.
         return
     }
     val ctx = root.context
+    val appearing = root.visibility != View.VISIBLE
     val verdict = card.verdict
     val collection = reuseCollectionName(ctx, verdict.collectionLabel)
     binding.reusedAddressBody.text = reuseBodyText(ctx, verdict)
@@ -106,4 +107,11 @@ internal fun renderReuseCard(binding: FragmentSpendBinding, card: SendViewModel.
     binding.reusedAddressSyncNote.text = sync.orEmpty()
     binding.reusedAddressSyncNote.visibility = if (sync == null) View.GONE else View.VISIBLE
     root.visibility = View.VISIBLE
+    if (appearing) {
+        // TalkBack: a card that appears under the field is said out loud
+        // once. A refresh in place (a sync started or ended) is not.
+        root.announceForAccessibility(
+            ctx.getString(R.string.send_reuse_title) + ". " + binding.reusedAddressBody.text
+        )
+    }
 }

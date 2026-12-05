@@ -921,7 +921,13 @@ class SendFragment : Fragment() {
             viewModel.keepUsedAddress()
         }
         fragmentSpendBinding.reusedAddressSwapBtn.setOnClickListener {
-            viewModel.swapToFreshOwnAddress()
+            // the address on the card is the address the tap commits
+            val shown = viewModel.reusedAddress.value
+            val fresh = shown?.freshAddress
+            val freshIndex = shown?.freshIndex
+            if (fresh != null && freshIndex != null) {
+                viewModel.swapToFreshOwnAddress(fresh, freshIndex)
+            }
         }
         fragmentSpendBinding.destinationPickerBtn.setOnClickListener {
             if (childFragmentManager.findFragmentByTag(DestinationPickerBottomSheet.TAG) == null) {

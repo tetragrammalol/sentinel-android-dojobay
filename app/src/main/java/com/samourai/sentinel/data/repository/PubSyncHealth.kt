@@ -57,6 +57,18 @@ internal object PubSyncHealth {
         if (incompleteHistory) incomplete.add(pubKey) else incomplete.remove(pubKey)
     }
 
+    /**
+     * #729: a round applied [pubKey]'s answer but did not prove the
+     * collection's outcome (Indeterminate, or a save that threw). The
+     * stored history was not refreshed to match, so the key reads as
+     * incomplete until a proven round replaces the mark. Its last
+     * synced time is left as it was.
+     */
+    fun markUnconfirmed(pubKey: String) {
+        if (pubKey.isEmpty()) return
+        incomplete.add(pubKey)
+    }
+
     /** #729: when [pubKey] last synced in this process, or null if it has not. */
     fun syncedAtMillis(pubKey: String): Long? = syncedAt[pubKey]
 

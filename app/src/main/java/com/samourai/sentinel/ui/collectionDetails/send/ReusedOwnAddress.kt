@@ -104,6 +104,7 @@ internal fun reusedOwnAddressFor(
     isLabelled: (String) -> Boolean,
     isRecentlyPaid: (String) -> Boolean,
     syncStateOf: (pubKeys: Collection<String>) -> FreshnessState,
+    lastSyncOf: (pubKeys: Collection<String>, storedFallback: Long) -> Long = { _, stored -> stored },
 ): ReusedOwnAddress? {
     var primary: OwnOutputMatch? = null
     var funds = false
@@ -158,7 +159,10 @@ internal fun reusedOwnAddressFor(
         target = target,
         noSwap = noSwap,
         freshness = syncStateOf(listOfNotNull(matchedPub.pubKey, target?.pub?.pubKey)),
-        lastGoodSync = collection.lastRefreshed,
+        lastGoodSync = lastSyncOf(
+            listOfNotNull(matchedPub.pubKey, target?.pub?.pubKey),
+            collection.lastRefreshed,
+        ),
     )
 }
 
@@ -205,6 +209,7 @@ internal fun reusedOwnAddressesFor(
     isLabelled: (String) -> Boolean,
     isRecentlyPaid: (String) -> Boolean,
     syncStateOf: (pubKeys: Collection<String>) -> FreshnessState,
+    lastSyncOf: (pubKeys: Collection<String>, storedFallback: Long) -> Long = { _, stored -> stored },
 ): Map<String, ReusedOwnAddress> {
     val out = LinkedHashMap<String, ReusedOwnAddress>()
     for ((key, destination) in destinations) {
@@ -212,7 +217,7 @@ internal fun reusedOwnAddressesFor(
         if (matches.isEmpty()) continue
         reusedOwnAddressFor(
             destination.first, destination.second, matches, collections, activeIsTestnet,
-            historyOf, isLabelled, isRecentlyPaid, syncStateOf,
+            historyOf, isLabelled, isRecentlyPaid, syncStateOf, lastSyncOf,
         )?.let { out[key] = it }
     }
     return out

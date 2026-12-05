@@ -127,4 +127,29 @@ class SyncFreshnessTest {
         assertEquals(FreshnessState.FAILED, worseFreshness(FreshnessState.CONFIRMED, FreshnessState.FAILED))
         assertEquals(FreshnessState.NOT_SYNCED, worseFreshness(FreshnessState.NOT_SYNCED, FreshnessState.CONFIRMED))
     }
+
+    @Test
+    fun `the last good sync is the oldest proven time when every key has one, else the stored time`() {
+        PubSyncHealth.markSynced("a", 300L, incompleteHistory = false)
+        PubSyncHealth.markSynced("b", 200L, incompleteHistory = true)
+        assertEquals(200L, lastGoodSyncOf(listOf("a", "b"), storedFallback = 999L))
+        assertEquals("a key with no proven sync falls back to the stored time", 999L, lastGoodSyncOf(listOf("a", "c"), 999L))
+        assertEquals(999L, lastGoodSyncOf(emptyList(), 999L))
+    }
+
+    @Test
+    fun `an unproven round leaves the last good sync where it was`() {
+        PubSyncHealth.markSynced("a", 300L, incompleteHistory = false)
+        PubSyncHealth.markUnconfirmed("a")
+        assertEquals(300L, lastGoodSyncOf(listOf("a"), 999L))
+        assertTrue(PubSyncHealth.hasIncompleteHistory("a"))
+    }
+
+    @Test
+    fun `the first of two states wins unless it is confirmed`() {
+        assertEquals(FreshnessState.SYNCING, worseFreshness(FreshnessState.SYNCING, FreshnessState.CONFIRMED))
+        assertEquals(FreshnessState.FAILED, worseFreshness(FreshnessState.FAILED, FreshnessState.CHANGED))
+        assertEquals(FreshnessState.CHANGED, worseFreshness(FreshnessState.CONFIRMED, FreshnessState.CHANGED))
+        assertEquals(FreshnessState.CONFIRMED, worseFreshness(FreshnessState.CONFIRMED, FreshnessState.CONFIRMED))
+    }
 }

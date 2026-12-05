@@ -93,15 +93,31 @@ internal fun currentFreshnessState(pubKeys: Collection<String>): FreshnessState 
         hasSynced = { PubSyncHealth.syncedAtMillis(it) != null },
     )
 
-/** The most cautious of two states, in the priority above (CHANGED outranks all). */
+/**
+ * The last time a sync was PROVEN for [pubKeys] in this process (the
+ * oldest of them), else [storedFallback], the collection's stored
+ * refresh time from the previous session. A round that applied an
+ * answer but could not prove its outcome never moves this time.
+ */
+internal fun lastGoodSyncOf(pubKeys: Collection<String>, storedFallback: Long): Long {
+    val times = pubKeys.map { PubSyncHealth.syncedAtMillis(it) }
+    return if (times.isNotEmpty() && times.all { it != null }) times.minOf { it!! } else storedFallback
+}
+
+/**
+ * The more cautious of two states: [a] unless it is CONFIRMED, else [b].
+ * It is a first-wins pick, not a ranking: callers pass the state read
+ * before a walk as [a] and the one read after as [b], so a round that
+ * started or ended mid-walk still counts.
+ */
 internal fun worseFreshness(a: FreshnessState, b: FreshnessState): FreshnessState =
     if (a == FreshnessState.CONFIRMED) b else a
 
 /**
  * What the screen says: [state] (never CONFIRMED), the collection it
  * is about, and the last time that collection synced ([lastGoodSync],
- * 0 for never; the stored time, so after a restart it is the previous
- * session's).
+ * 0 for never; see [lastGoodSyncOf]: a time proven in this process, else
+ * the stored time, which after a restart is the previous session's).
  */
 internal data class FreshnessNote(
     val state: FreshnessState,

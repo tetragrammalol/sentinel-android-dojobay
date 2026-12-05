@@ -21,6 +21,8 @@ import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.data.Utxo
+import com.samourai.sentinel.data.Tx
+import com.samourai.sentinel.data.Out
 import com.samourai.sentinel.data.db.SentinelCollectionStore
 import com.samourai.sentinel.data.db.SentinelRoomDb
 import com.samourai.sentinel.data.db.dao.UtxoDao
@@ -34,8 +36,15 @@ import com.samourai.sentinel.databinding.FragmentSpendBinding
 import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.wallet.segwit.SegwitAddress
+import com.samourai.wallet.psbt.PSBT
 import com.samourai.wallet.util.XPUB
 import org.bitcoinj.core.ECKey
+import org.bitcoinj.core.TransactionOutput
+import org.bitcoinj.core.TransactionOutPoint
+import org.bitcoinj.core.TransactionInput
+import org.bitcoinj.core.Transaction
+import org.bitcoinj.core.Sha256Hash
+import org.bitcoinj.core.Coin
 import org.bitcoinj.crypto.ChildNumber
 import org.bitcoinj.crypto.HDKeyDerivation
 import org.junit.After
@@ -418,26 +427,18 @@ class SendReusedAddressCardTest {
         PubSyncHealth.clearAll()
         val fragment = launch()
         val b = binding(fragment)
+        fragment.viewModel.setOwnDestination("desktop", deposit)
+        waitUntil { b.destinationFreshnessNote.visibility == View.VISIBLE }
         val picked = receiveAt(deposit.pubKey, 12)
-        val script = scriptForAddress(picked, params)
-        val note = FreshnessNote(FreshnessState.NOT_SYNCED, "Desktop", 1_764_900_000_000L)
-        val diagram = diagramFor(
-            inputs = listOf(TxDiagramInput("ab".repeat(32) + ":0", 1_000_000L)),
-            outputs = listOf(TxDiagramOutput(script, 250_000L), TxDiagramOutput(scriptForAddress(outside, params), 749_000L)),
-            destinationAddress = picked,
-            params = params,
-            coinLabels = emptyMap(),
-            addressLabels = emptyMap(),
-            ownFreshness = note,
+        assertEquals(picked, b.btcAddress.text.toString())
+        // the production diagram builder, over a real PSBT: own outputs, the
+        // picker's collection, the note the form holds
+        val diagram = reviewWithBuilder(fragment, picked, outside)
+        assertEquals(
+            listOf(FreshnessNote(FreshnessState.NOT_SYNCED, "Desktop", 1_764_900_000_000L)),
+            diagram.unconfirmedFreshness,
         )
-        assertEquals(listOf(note), diagram.unconfirmedFreshness)
-        val field = SendViewModel::class.java.getDeclaredField("_txDiagram").apply { isAccessible = true }
-        @Suppress("UNCHECKED_CAST")
-        (field.get(fragment.viewModel) as MutableLiveData<TxDiagram?>).value = diagram
-        idle()
         val sheet = b.fragmentBroadcastTx
-        sheet.root.visibility = View.VISIBLE
-        idle()
         val footer = sheet.txDiagramFooter
         assertEquals(View.VISIBLE, footer.visibility)
         assertTrue(footer.text.toString(), footer.text.startsWith("Sentinel couldn't confirm this address is unused yet: Desktop has not synced since the app started."))
@@ -447,7 +448,57 @@ class SendReusedAddressCardTest {
             footer.currentTextColor,
         )
         assertTrue(sheet.txDiagramCard.contentDescription.contains("couldn't confirm"))
+        val payment = diagram.rows.first { it.kind == TxDiagramRow.Kind.DESTINATION }
+        assertEquals("the builder names the collection it pays", listOf("Desktop"), payment.collections)
+        assertTrue("and draws it as a self-transfer", payment.selfTransfer)
         shot(fragment, "review-unverified", sheet.txDiagramCard)
+    }
+
+    /**
+     * What the Review tap leaves in the view model (the snapshot of a real
+     * PSBT paying [destination] 250,000 sats and [other] the rest), then
+     * the production [SendViewModel.buildTxDiagram] on it, shown in the sheet.
+     */
+    private fun reviewWithBuilder(fragment: SendFragment, destination: String, other: String): TxDiagram {
+        val vm = fragment.viewModel
+        val prev = "ab".repeat(32)
+        val tx = Transaction(params)
+        tx.addInput(TransactionInput(params, tx, byteArrayOf(), TransactionOutPoint(params, 0L, Sha256Hash.wrap(prev))))
+        tx.addOutput(TransactionOutput(params, tx, Coin.valueOf(250_000L), scriptForAddress(destination, params)))
+        tx.addOutput(TransactionOutput(params, tx, Coin.valueOf(749_000L), scriptForAddress(other, params)))
+        val psbt = PSBT(tx)
+        // the unsigned-tx record, then one empty map per input and per output
+        psbt.addGlobalSeparator()
+        psbt.addInputSeparator()
+        psbt.addOutputSeparator()
+        psbt.addOutputSeparator()
+        val raw = psbt.toBytes()
+        val snapshotClass = Class.forName("com.samourai.sentinel.ui.collectionDetails.send.SendViewModel\$ReviewedPsbt")
+        val ctor = snapshotClass.declaredConstructors.first().apply { isAccessible = true }
+        val snapshot = ctor.newInstance(raw, setOf("$prev:0"), destination, null)
+        SendViewModel::class.java.getDeclaredField("reviewedPsbt").apply { isAccessible = true }.set(vm, snapshot)
+        SendViewModel::class.java.getDeclaredField("lastRawUtxos").apply { isAccessible = true }
+            .set(vm, listOf(Utxo(idx = "$prev:0", txHash = prev, txOutputN = 0, value = 1_000_000L)))
+        vm.buildTxDiagram()
+        waitUntil { vm.txDiagram.value != null }
+        val diagram = vm.txDiagram.value ?: throw AssertionError("the diagram must land")
+        val sheet = binding(fragment).fragmentBroadcastTx
+        sheet.root.visibility = View.VISIBLE
+        idle()
+        return diagram
+    }
+
+    private fun seedHistory(address: String) = kotlinx.coroutines.runBlocking {
+        db.txDao().insertAll(
+            listOf(
+                Tx(
+                    hash = "h-$address", time = 1L, associatedPubKey = deposit.pubKey,
+                    collectionId = "desktop", version = 1, locktime = 0, result = 1L,
+                    inputs = emptyList(), out = listOf(Out(0, 1000L, address, null)),
+                    block_height = 1L, confirmations = 1,
+                )
+            )
+        )
     }
 
     // --- the review line ---
@@ -457,37 +508,18 @@ class SendReusedAddressCardTest {
         val fragment = launch()
         val b = binding(fragment)
         val used = receiveAt(deposit.pubKey, 7)
-        val usedScript = scriptForAddress(used, params)
+        seedHistory(used)
+        typeTo(b, used)
+        waitUntil { cardShown(b) }
+        b.reusedAddressKeepBtn.performClick()
+        idle()
         val change = SegwitAddress(
             HD_Account(params, deposit.pubKey, "", 0).getChain(1).getAddressAt(3).ecKey.pubKey, params,
         ).bech32AsString
-        val collections = listOf(desktop())
-        val own = identifyOwnOutputs(listOf(usedScript), collections, params, false)
-        val verdict = reusedOwnAddressFor(
-            used, usedScript, own[ownScriptKey(usedScript)]!!, collections, false,
-            historyOf = { _, _ -> setOf(used) }, isLabelled = { false }, isRecentlyPaid = { false }, syncStateOf = { FreshnessState.CONFIRMED },
-        )!!
-        val diagram = diagramFor(
-            inputs = listOf(TxDiagramInput("ab".repeat(32) + ":0", 1_000_000L)),
-            outputs = listOf(
-                TxDiagramOutput(usedScript, 250_000L),
-                TxDiagramOutput(scriptForAddress(change, params), 749_000L),
-            ),
-            destinationAddress = used,
-            params = params,
-            coinLabels = emptyMap(),
-            addressLabels = emptyMap(),
-            ownOutputs = own,
-            reusedOutputs = mapOf(ownScriptKey(usedScript) to verdict),
-        )
-        assertEquals(listOf(verdict), diagram.reusedAddresses)
-        val field = SendViewModel::class.java.getDeclaredField("_txDiagram").apply { isAccessible = true }
-        @Suppress("UNCHECKED_CAST")
-        (field.get(fragment.viewModel) as MutableLiveData<TxDiagram?>).value = diagram
-        idle()
+        val diagram = reviewWithBuilder(fragment, used, change)
+        assertEquals(1, diagram.reusedAddresses.size)
+        assertEquals(7, diagram.reusedAddresses.single().index)
         val sheet = b.fragmentBroadcastTx
-        sheet.root.visibility = View.VISIBLE
-        idle()
         val footer = sheet.txDiagramFooter
         assertEquals(View.VISIBLE, footer.visibility)
         assertTrue(
@@ -498,4 +530,42 @@ class SendReusedAddressCardTest {
         assertTrue(sheet.txDiagramCard.contentDescription.contains("has received funds before"))
         shot(fragment, "B-review-line", sheet.txDiagramCard)
     }
+
+    // --- the card's own controls ---
+
+    @Test
+    fun `the card's buttons ignore touches while another window covers them`() {
+        val fragment = launch()
+        val b = binding(fragment)
+        assertTrue(b.reusedAddressKeepBtn.filterTouchesWhenObscured)
+        assertTrue(b.reusedAddressSwapBtn.filterTouchesWhenObscured)
+    }
+
+    @Test
+    fun `a card that appears is announced to TalkBack once, and a refresh in place is not`() {
+        val a11y = org.robolectric.Shadows.shadowOf(
+            fragmentContext().getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+        )
+        a11y.setEnabled(true)
+        val fragment = launch()
+        val b = binding(fragment)
+        val used = receiveAt(deposit.pubKey, 7)
+        seedHistory(used)
+        typeTo(b, used)
+        waitUntil { cardShown(b) }
+        fun announcements() = a11y.sentAccessibilityEvents.filter {
+            it.eventType == android.view.accessibility.AccessibilityEvent.TYPE_ANNOUNCEMENT
+        }
+        val first = announcements()
+        assertEquals(1, first.size)
+        assertTrue(first.single().text.toString(), first.single().text.toString().contains("received funds before"))
+        // a sync starts and ends under the open card: the same card, no second announcement
+        SyncStateBus.syncState.value = SyncState.Syncing(0, 1)
+        idle()
+        SyncStateBus.syncState.value = SyncState.Success(System.currentTimeMillis())
+        waitUntil { false }
+        assertEquals(1, announcements().size)
+    }
+
+    private fun fragmentContext(): android.content.Context = ApplicationProvider.getApplicationContext()
 }

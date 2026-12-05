@@ -8,7 +8,13 @@ import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.data.db.SentinelCollectionStore
+import com.samourai.sentinel.data.Tx
+import com.samourai.sentinel.data.Utxo
 import com.samourai.sentinel.data.db.SentinelRoomDb
+import com.samourai.sentinel.data.db.dao.TxDao
+import com.samourai.sentinel.data.db.dao.UtxoDao
+import com.samourai.sentinel.ui.collectionDetails.send.FreshnessState
+import com.samourai.sentinel.ui.collectionDetails.send.currentFreshnessState
 import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import java.io.File
@@ -58,6 +64,17 @@ class PubSyncFreshnessRecordTest {
     private lateinit var repo: TransactionsRepository
     private val seen = CopyOnWriteArrayList<String>()
 
+    /** Sees every SQL statement Room runs; a test hooks it to break a write. */
+    @Volatile
+    private var queryHook: (String) -> Unit = {}
+
+    /** Make the tx or the utxo reconcile throw, as a full disk would. */
+    @Volatile
+    private var failTxSave = false
+
+    @Volatile
+    private var failUtxoSave = false
+
     @Before
     fun setUp() {
         server = MockWebServer()
@@ -76,6 +93,7 @@ class PubSyncFreshnessRecordTest {
             .allowMainThreadQueries()
             .setQueryExecutor(direct)
             .setTransactionExecutor(direct)
+            .setQueryCallback({ sql, _ -> queryHook(sql) }, direct)
             .build()
         startKoin {
             androidContext(app)
@@ -87,8 +105,32 @@ class PubSyncFreshnessRecordTest {
                     single { DojoUtility() }
                     single { ApiService() }
                     single { db }
-                    single { db.txDao() }
-                    single { db.utxoDao() }
+                    single<TxDao> {
+                        val real = db.txDao()
+                        object : TxDao by real {
+                            override suspend fun upsertCollectionTx(
+                                collectionID: String,
+                                txs: List<Tx>,
+                                keepHashes: Collection<String>,
+                            ) {
+                                if (failTxSave) throw IllegalStateException("disk full")
+                                real.upsertCollectionTx(collectionID, txs, keepHashes)
+                            }
+                        }
+                    }
+                    single<UtxoDao> {
+                        val real = db.utxoDao()
+                        object : UtxoDao by real {
+                            override suspend fun upsertCollectionUtxos(
+                                collectionId: String,
+                                utxos: List<Utxo>,
+                                keepIdxs: Collection<String>,
+                            ) {
+                                if (failUtxoSave) throw IllegalStateException("disk full")
+                                real.upsertCollectionUtxos(collectionId, utxos, keepIdxs)
+                            }
+                        }
+                    }
                     single { db.utxoLabelDao() }
                     single { db.labelEntryDao() }
                     single { db.txEntropyDao() }
@@ -104,6 +146,9 @@ class PubSyncFreshnessRecordTest {
         prefs.apiEndPoint = server.url("/").toString().trimEnd('/')
         prefs.apiEndPointTor = null
         seen.clear()
+        queryHook = {}
+        failTxSave = false
+        failUtxoSave = false
     }
 
     /** Per-test unwind: the server, the Room instance, and Koin's graph. */
@@ -171,6 +216,142 @@ class PubSyncFreshnessRecordTest {
         assertFalse(PubSyncHealth.hasIncompleteHistory("xpub-a"))
     }
 
+    // ---- M1: a key is synced only when the whole round is proven ----
+
+    @Test(timeout = 60_000)
+    fun `a proven empty round (fee table, no txs) marks the pub synced`() {
+        val collection = seedCollection("empty", "xpub-a")
+        server.dispatcher = dojo(wallet = { provenEmptyRound() })
+        round(collection.id)
+        assertEquals(FreshnessState.CONFIRMED, state("xpub-a"))
+        assertTrue(PubSyncHealth.syncedAtMillis("xpub-a") != null)
+    }
+
+    @Test(timeout = 60_000)
+    fun `a 200 round with no txs and no fee table never confirms a pub that never synced`() {
+        // x's PoC: Indeterminate(kind=DOJO) used to read CONFIRMED
+        val collection = seedCollection("poc", "xpub-a")
+        server.dispatcher = dojo(wallet = { notAWalletRound() })
+        round(collection.id)
+        assertEquals(FreshnessState.INCOMPLETE, state("xpub-a"))
+        assertEquals(null, PubSyncHealth.syncedAtMillis("xpub-a"))
+    }
+
+    @Test(timeout = 60_000)
+    fun `a 200 round with no txs and no fee table demotes a pub that had synced`() {
+        val collection = seedCollection("poc2", "xpub-a")
+        assertDemotedBy(
+            collection, listOf("xpub-a"),
+            healthyDispatcher = dojo(wallet = { healthy() }),
+            badDispatcher = dojo(wallet = { notAWalletRound() }),
+        )
+    }
+
+    @Test(timeout = 60_000)
+    fun `a partial round (one pub failed, fee table) demotes the healthy pub`() {
+        val collection = seedTwo()
+        var bDown = false
+        val d = dojo(wallet = { path ->
+            val pub = pubOf(path)
+            if (pub == "xpub-b" && bDown) null else healthy(pub = pub, fees = true)
+        })
+        server.dispatcher = d
+        round(collection.id)
+        assertEquals(FreshnessState.CONFIRMED, state("xpub-a", "xpub-b"))
+        bDown = true
+        round(collection.id)
+        assertEquals(FreshnessState.INCOMPLETE, state("xpub-a"))
+        assertEquals(FreshnessState.FAILED, state("xpub-b"))
+    }
+
+    @Test(timeout = 60_000)
+    fun `a partial round with no fee table also demotes the healthy pub`() {
+        val collection = seedTwo()
+        var bDown = false
+        server.dispatcher = dojo(wallet = { path ->
+            val pub = pubOf(path)
+            if (pub == "xpub-b" && bDown) null else if (bDown) notAWalletRound(pub) else healthy(pub = pub)
+        })
+        round(collection.id)
+        assertEquals(FreshnessState.CONFIRMED, state("xpub-a", "xpub-b"))
+        bDown = true
+        round(collection.id)
+        assertEquals(FreshnessState.INCOMPLETE, state("xpub-a"))
+    }
+
+    @Test(timeout = 60_000)
+    fun `a collection that leaves the snapshot mid-round does not confirm its pub`() {
+        val collection = seedCollection("gone", "xpub-a")
+        var dropIt = false
+        val repos = org.koin.java.KoinJavaComponent.get(CollectionRepository::class.java)
+        server.dispatcher = dojo(wallet = {
+            if (dropIt) runBlocking { repos.remove(collection.id) }
+            healthy()
+        })
+        round(collection.id)
+        assertEquals(FreshnessState.CONFIRMED, state("xpub-a"))
+        val provenAt = PubSyncHealth.syncedAtMillis("xpub-a")
+        // the collection is deleted while the next round is in flight
+        dropIt = true
+        round(collection.id)
+        assertEquals(FreshnessState.INCOMPLETE, state("xpub-a"))
+        assertEquals(provenAt, PubSyncHealth.syncedAtMillis("xpub-a"))
+    }
+
+    @Test(timeout = 60_000)
+    fun `a tx save that finds no collection does not confirm the healthy pub`() {
+        val collection = seedTwo()
+        var bDown = false
+        val repos = org.koin.java.KoinJavaComponent.get(CollectionRepository::class.java)
+        server.dispatcher = dojo(wallet = { path ->
+            val pub = pubOf(path)
+            if (pub == "xpub-b" && bDown) null else healthy(pub = pub, fees = true)
+        })
+        round(collection.id)
+        assertEquals(FreshnessState.CONFIRMED, state("xpub-a", "xpub-b"))
+        bDown = true
+        // a partial round reads the stored utxos right before saveTx: the
+        // collection is deleted there, after the snapshot check passed
+        queryHook = { sql -> if (sql.contains("FROM utxos")) runBlocking { repos.remove(collection.id) } }
+        round(collection.id)
+        assertEquals(FreshnessState.INCOMPLETE, state("xpub-a"))
+    }
+
+    @Test(timeout = 60_000)
+    fun `a tx save that throws leaves the pub unconfirmed`() {
+        val collection = seedCollection("txthrow", "xpub-a")
+        server.dispatcher = dojo(wallet = { healthy(fees = true) })
+        round(collection.id)
+        assertEquals(FreshnessState.CONFIRMED, state("xpub-a"))
+        val provenAt = PubSyncHealth.syncedAtMillis("xpub-a")
+        failTxSave = true
+        round(collection.id)
+        assertEquals(FreshnessState.INCOMPLETE, state("xpub-a"))
+        assertEquals(provenAt, PubSyncHealth.syncedAtMillis("xpub-a"))
+    }
+
+    @Test(timeout = 60_000)
+    fun `a utxo save that throws after the tx save leaves the pub unconfirmed`() {
+        val collection = seedCollection("utxothrow", "xpub-a")
+        server.dispatcher = dojo(wallet = { healthy(fees = true) })
+        round(collection.id)
+        assertEquals(FreshnessState.CONFIRMED, state("xpub-a"))
+        failUtxoSave = true
+        round(collection.id)
+        assertEquals(FreshnessState.INCOMPLETE, state("xpub-a"))
+    }
+
+    @Test(timeout = 60_000)
+    fun `an unproven round hides nothing and a later proven round confirms again`() {
+        val collection = seedCollection("recover", "xpub-a")
+        server.dispatcher = dojo(wallet = { notAWalletRound() })
+        round(collection.id)
+        assertFalse("unproven is a note, not a spend block", PubSyncHealth.isHidden("xpub-a"))
+        server.dispatcher = dojo(wallet = { healthy() })
+        round(collection.id)
+        assertEquals(FreshnessState.CONFIRMED, state("xpub-a"))
+    }
+
     private fun seedCollection(label: String, pubKey: String): PubKeyCollection {
         val collection = PubKeyCollection(
             collectionLabel = label,
@@ -183,13 +364,13 @@ class PubSyncFreshnessRecordTest {
     }
 
     /** [wallet] and [txs] return a body, or null for a 500. */
-    private fun dojo(wallet: () -> String?, txs: () -> String? = { null }): Dispatcher =
+    private fun dojo(wallet: (String) -> String?, txs: () -> String? = { null }): Dispatcher =
         object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
                 seen.add(path)
                 val body = when {
-                    path.startsWith("/wallet") -> wallet()
+                    path.startsWith("/wallet") -> wallet(path)
                     path.startsWith("/txs") -> txs()
                     else -> """{"status":"ok"}"""
                 }
@@ -198,12 +379,74 @@ class PubSyncFreshnessRecordTest {
             }
         }
 
-    private fun healthy(nTx: Int = 1): String = """
+    private fun healthy(nTx: Int = 1, pub: String = "xpub-a", fees: Boolean = false): String = """
         {"info":{"latest_block":{"hash":"tip","height":100,"time":1700000000},
-        "fees":null},
-        "addresses":[{"address":"xpub-a","n_tx":$nTx,"account_index":0,"change_index":0,"final_balance":123}],
-        "txs":[{"hash":"tx-a-1","time":1700000000,"version":1,"locktime":0,
+        "fees":${if (fees) """{"2":5}""" else "null"}},
+        "addresses":[{"address":"$pub","n_tx":$nTx,"account_index":0,"change_index":0,"final_balance":123}],
+        "txs":[{"hash":"tx-$pub-1","time":1700000000,"version":1,"locktime":0,
         "result":100,"inputs":[],"out":[],"block_height":90,"confirmations":11}],
         "wallet":{"final_balance":123},"unspent_outputs":null}
     """.trimIndent()
+
+    /** x's PoC shape: a 200 /wallet with no txs and no fee table. */
+    private fun notAWalletRound(pub: String = "xpub-a"): String = """
+        {"info":{"latest_block":{"hash":"tip","height":100,"time":1700000000},"fees":null},
+        "addresses":[{"address":"$pub","n_tx":0,"account_index":0,"change_index":0,"final_balance":0}],
+        "txs":[],"wallet":{"final_balance":0},"unspent_outputs":null}
+    """.trimIndent()
+
+    private fun provenEmptyRound(pub: String = "xpub-a"): String = """
+        {"info":{"latest_block":{"hash":"tip","height":100,"time":1700000000},"fees":{"2":5}},
+        "addresses":[{"address":"$pub","n_tx":0,"account_index":0,"change_index":0,"final_balance":0}],
+        "txs":[],"wallet":{"final_balance":0},"unspent_outputs":null}
+    """.trimIndent()
+
+    private fun state(vararg pubs: String): FreshnessState = currentFreshnessState(pubs.toList())
+
+    private fun round(id: String) {
+        try {
+            runBlocking { repo.fetchFromServer(id) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // a round that throws is one of the exits under test
+        }
+    }
+
+    private fun pubOf(path: String): String =
+        if ("xpub-b" in path) "xpub-b" else "xpub-a"
+
+    private fun seedTwo(): PubKeyCollection {
+        val collection = PubKeyCollection(
+            collectionLabel = "two",
+            pubs = arrayListOf(
+                PubKeyModel(pubKey = "xpub-a", label = "a", type = AddressTypes.BIP84),
+                PubKeyModel(pubKey = "xpub-b", label = "b", type = AddressTypes.BIP84),
+            ),
+        )
+        org.koin.java.KoinJavaComponent.get(CollectionRepository::class.java).addNew(collection)
+        return collection
+    }
+
+    /**
+     * A healthy proven round first, so the key reads CONFIRMED. Then the
+     * round under test must take it off CONFIRMED (to INCOMPLETE), and the
+     * last proven time must not move.
+     */
+    private fun assertDemotedBy(
+        collection: PubKeyCollection,
+        pubs: List<String>,
+        healthyDispatcher: Dispatcher,
+        badDispatcher: Dispatcher,
+    ) {
+        server.dispatcher = healthyDispatcher
+        round(collection.id)
+        assertEquals(FreshnessState.CONFIRMED, state(*pubs.toTypedArray()))
+        val provenAt = PubSyncHealth.syncedAtMillis(pubs.first())
+        assertTrue(provenAt != null)
+        server.dispatcher = badDispatcher
+        round(collection.id)
+        assertEquals(FreshnessState.INCOMPLETE, state(pubs.first()))
+        assertEquals("the proven time is not moved by an unproven round", provenAt, PubSyncHealth.syncedAtMillis(pubs.first()))
+    }
 }

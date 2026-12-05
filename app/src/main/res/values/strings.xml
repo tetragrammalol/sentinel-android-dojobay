@@ -810,6 +810,7 @@
     <string name="send_freshness_changed">A sync of %1$s finished after this address was picked, and it may have been used since. Pick again for a fresh one. Last synced: %2$s.</string>
     <string name="send_destination_fresh_unconfirmed_index">Fresh address found - receive index %1$d, no known use, not confirmed</string>
     <string name="send_reuse_fresh_caption_unconfirmed">Fresh in %1$s (receive #%2$d, no known use)</string>
+    <string name="send_reuse_swap_changed">The fresh address changed since it was shown. Check the new one, then tap again.</string>
     <string name="send_reuse_keep">Keep this one</string>
     <string name="send_reuse_swap">Use fresh address</string>
     <string name="send_tx_diagram_reuse_received">This pays an address in %1$s that has received funds before (%2$s). Reusing an address links payments together on chain.</string>

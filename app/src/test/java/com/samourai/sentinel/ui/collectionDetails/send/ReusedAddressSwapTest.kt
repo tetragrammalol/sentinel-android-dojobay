@@ -11,6 +11,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.samourai.sentinel.api.ApiService
 import com.samourai.sentinel.core.SentinelState
 import com.samourai.sentinel.core.hd.HD_Account
+import com.samourai.sentinel.R
 import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.Out
 import com.samourai.sentinel.data.PubKeyModel
@@ -259,6 +260,12 @@ class ReusedAddressSwapTest {
         return vm.reusedAddress.value
     }
 
+    /** The swap button: commits the fresh address the card shows. */
+    private fun swap(vm: SendViewModel) {
+        val card = vm.reusedAddress.value!!
+        vm.swapToFreshOwnAddress(card.freshAddress!!, card.freshIndex!!)
+    }
+
     /** Pick [spending] as "Desktop" through the picker's door, with its stored last refresh. */
     private fun pickDesktop(vm: SendViewModel): String {
         vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
@@ -309,7 +316,7 @@ class ReusedAddressSwapTest {
         assertEquals(5, card.freshIndex)
         assertEquals(FreshnessState.CONFIRMED, card.verdict.freshness)
 
-        vm.swapToFreshOwnAddress()
+        swap(vm)
         waitUntil { vm.destinationWalkIndex() != null }
         assertEquals(5, vm.destinationWalkIndex())
         assertEquals(card.freshAddress, vm.destinationAddress())
@@ -342,7 +349,7 @@ class ReusedAddressSwapTest {
             assertEquals(FreshnessState.FAILED, card.verdict.freshness)
             assertEquals(1_764_000_000_000L, card.verdict.lastGoodSync)
             assertEquals(spending.receiveAt(2), card.freshAddress)
-            vm.swapToFreshOwnAddress()
+            swap(vm)
             waitUntil { vm.destinationWalkIndex() != null }
             assertEquals(2, vm.destinationWalkIndex())
         } finally {
@@ -355,11 +362,12 @@ class ReusedAddressSwapTest {
         val vm = sendViewModel()
         val card = paste(vm, spending.receiveAt(0))!!
         assertEquals(spending.receiveAt(2), card.freshAddress)
-        // #722: a second output already pays index 2
+        // #722: a second output already pays index 2, so the card the batch shows
+        // previews index 3 and the swap must walk past index 2 to land on it
         @Suppress("UNCHECKED_CAST")
         (vm.getField("_reusedAddress") as MutableLiveData<SendViewModel.ReuseCard?>).value =
-            SendViewModel.ReuseCard(card.verdict, card.freshAddress, card.freshIndex, exclude = setOf(spending.receiveAt(2)))
-        vm.swapToFreshOwnAddress()
+            SendViewModel.ReuseCard(card.verdict, spending.receiveAt(3), 3, exclude = setOf(spending.receiveAt(2)))
+        vm.swapToFreshOwnAddress(spending.receiveAt(3), 3)
         waitUntil { vm.destinationWalkIndex() != null }
         assertEquals(3, vm.destinationWalkIndex())
     }
@@ -372,7 +380,7 @@ class ReusedAddressSwapTest {
         val live = vm.getField("_reusedAddress") as MutableLiveData<SendViewModel.ReuseCard?>
         vm.setField("destination", Destination.External(outside))
         live.value = card
-        vm.swapToFreshOwnAddress()
+        vm.swapToFreshOwnAddress(card.freshAddress!!, card.freshIndex!!)
         waitFor(400)
         assertNull(vm.destinationWalkIndex())
         assertEquals(Destination.External(outside), vm.getField("destination"))
@@ -515,7 +523,7 @@ class ReusedAddressSwapTest {
         val vm = sendViewModel()
         val card = paste(vm, spending.receiveAt(0))!!
         assertEquals(FreshnessState.INCOMPLETE, card.verdict.freshness)
-        vm.swapToFreshOwnAddress()
+        swap(vm)
         waitUntil { vm.destinationWalkIndex() != null }
         assertEquals(FreshnessState.INCOMPLETE, vm.destinationFreshness.value!!.state)
     }
@@ -543,6 +551,127 @@ class ReusedAddressSwapTest {
         vm.keepUsedAddress()
         syncRound()
         assertNull(vm.reusedAddress.value)
+    }
+
+    // --- L1: the swap commits what the card showed ---
+
+    @Test
+    fun `a swap whose preview went stale aborts, keeps the typed address, says so and re-previews`() {
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        val vm = sendViewModel()
+        val card = paste(vm, used)!!
+        assertEquals(2, card.freshIndex)
+        // index 2 is handed out after the card was shown; the card has not re-read yet
+        runBlocking { labels.setAddrLabel(spending.receiveAt(2), "Given to Bob") }
+        vm.swapToFreshOwnAddress(card.freshAddress!!, card.freshIndex!!)
+        waitUntil { vm.reusedAddress.value?.freshIndex == 3 }
+        assertEquals("To keeps the typed address", Destination.External(used), vm.getField("destination"))
+        assertNull("nothing was walked into To", vm.destinationWalkIndex())
+        assertEquals(R.string.send_reuse_swap_changed, vm.destinationNotice.value)
+        assertEquals("the card re-previews the new address", spending.receiveAt(3), vm.reusedAddress.value?.freshAddress)
+        // the next tap commits what the card now shows
+        swap(vm)
+        waitUntil { vm.destinationWalkIndex() != null }
+        assertEquals(3, vm.destinationWalkIndex())
+        assertEquals(spending.receiveAt(3), vm.destinationAddress())
+    }
+
+    @Test
+    fun `a swap that carries an address other than the card's aborts without walking`() {
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        val vm = sendViewModel()
+        val card = paste(vm, used)!!
+        vm.swapToFreshOwnAddress(spending.receiveAt(7), 7)
+        waitFor(400)
+        assertEquals(Destination.External(used), vm.getField("destination"))
+        assertNull(vm.destinationWalkIndex())
+        assertEquals(R.string.send_reuse_swap_changed, vm.destinationNotice.value)
+        assertEquals("the card is still the same preview", card.freshAddress, vm.reusedAddress.value?.freshAddress)
+    }
+
+    @Test
+    fun `a swap that carries the right address at the wrong index aborts`() {
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        val vm = sendViewModel()
+        val card = paste(vm, used)!!
+        vm.swapToFreshOwnAddress(card.freshAddress!!, card.freshIndex!! + 1)
+        waitFor(400)
+        assertEquals(Destination.External(used), vm.getField("destination"))
+        assertNull(vm.destinationWalkIndex())
+    }
+
+    // --- L2: stale-card guard, pre-walk freshness ---
+
+    @Test
+    fun `a card computed for an address that left To is dropped on the main thread`() {
+        // X2: the scan finishes while To changes, before its card is posted
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        vm.setDestinationAddress(used)
+        // the main looper stays paused: the card's post is queued, not run
+        Thread.sleep(700)
+        vm.setField("destination", Destination.External(outside))
+        shadowOf(Looper.getMainLooper()).idle()
+        waitFor(300)
+        assertNull("a card for a destination that is gone must not show", vm.reusedAddress.value)
+    }
+
+    @Test
+    fun `an account switch while the card is being worked out leaves no card on the empty To`() {
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        vm.setDestinationAddress(used)
+        Thread.sleep(700)
+        val owner = object : androidx.lifecycle.LifecycleOwner {
+            val registry = androidx.lifecycle.LifecycleRegistry.createUnsafe(this)
+            override val lifecycle: androidx.lifecycle.Lifecycle get() = registry
+        }
+        vm.setPublicKey(spending.pub, owner, desktop())
+        shadowOf(Looper.getMainLooper()).idle()
+        waitFor(300)
+        assertNull(vm.reusedAddress.value)
+        assertEquals(Destination.External(""), vm.getField("destination"))
+    }
+
+    @Test
+    fun `a round that was running when the walk began still counts after it ended`() {
+        // X5: before = syncing, after = confirmed (the round ended mid-walk)
+        var reads = 0
+        val vm = sendViewModel()
+        vm.walkFreshnessState = { if (reads++ == 0) FreshnessState.SYNCING else FreshnessState.CONFIRMED }
+        pickDesktop(vm)
+        waitUntil { vm.destinationFreshness.value != null }
+        assertEquals(FreshnessState.SYNCING, vm.destinationFreshness.value?.state)
+    }
+
+    @Test
+    fun `a round that started during the walk counts too`() {
+        var reads = 0
+        val vm = sendViewModel()
+        vm.walkFreshnessState = { if (reads++ == 0) FreshnessState.CONFIRMED else FreshnessState.SYNCING }
+        pickDesktop(vm)
+        waitUntil { vm.destinationFreshness.value != null }
+        assertEquals(FreshnessState.SYNCING, vm.destinationFreshness.value?.state)
+    }
+
+    @Test
+    fun `the note's last synced time is the last proven sync, not a stored time an unproven round moved`() {
+        // the round applied the key (lastRefreshed moved) but could not prove it
+        PubSyncHealth.markUnconfirmed(spending.pub.pubKey)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_765_500_000_000L)) }
+        vm.setDestinationAddress(spending.receiveAt(0))
+        waitUntil { vm.reusedAddress.value != null }
+        val card = vm.reusedAddress.value!!
+        assertEquals(FreshnessState.INCOMPLETE, card.verdict.freshness)
+        assertEquals(1_764_000_000_000L, card.verdict.lastGoodSync)
     }
 
     // --- harness ---

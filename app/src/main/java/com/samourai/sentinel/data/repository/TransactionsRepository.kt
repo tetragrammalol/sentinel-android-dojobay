@@ -178,6 +178,13 @@ class TransactionsRepository {
         // Indeterminate until the tx reconcile below proves better;
         // every early return and the ApiNotConfigured arm keep it.
         var txOutcome: CollectionTxSyncResult = CollectionTxSyncResult.Indeterminate()
+        // #729: the pubs whose wallet answer was applied in this round, and
+        // whether their history walk was complete. They count as synced for
+        // Send's freshness notes only once the whole round is proven (the
+        // tx reconcile and the utxo save both done, outcome Fetched or
+        // ProvenEmpty); on every other exit they are marked unconfirmed.
+        val appliedPubs = ArrayList<Pair<String, Boolean>>()
+        var roundProven = false
         try {
             logThreadInfo("fetchFromServer")
             val collection = collectionRepository.findById(collectionId)
@@ -384,13 +391,10 @@ class TransactionsRepository {
                         collection.pubs[index].balance = response.wallet.final_balance
                         // This pub's wallet applied. Its kept coins may be spent again.
                         PubSyncHealth.clear(pubKeyAssociated.pubKey)
-                        // #729: Send's freshness note reads this - the pub
-                        // synced in this process, and whether its history
-                        // walk lost a page or hit the row cap.
-                        PubSyncHealth.markSynced(
-                            pubKeyAssociated.pubKey,
-                            System.currentTimeMillis(),
-                            incompleteHistory = history.pagingFailed || history.hitPageCap,
+                        // #729: not marked synced yet. The round is not proven
+                        // until the reconcile below lands (see appliedPubs).
+                        appliedPubs.add(
+                            pubKeyAssociated.pubKey to (history.pagingFailed || history.hitPageCap)
                         )
                         if (collection.pubs[index].type != AddressTypes.ADDRESS) {
                             val address =
@@ -732,6 +736,13 @@ class TransactionsRepository {
                     )
                 }
             }
+            // #729: proven only when the history reconcile and the utxo
+            // save both completed and the outcome is Fetched or
+            // ProvenEmpty. Indeterminate (a partial round, a dropped
+            // collection, a save that found none, a body that was not a
+            // wallet round) never confirms anything.
+            roundProven = txOutcome is CollectionTxSyncResult.Fetched ||
+                txOutcome is CollectionTxSyncResult.ProvenEmpty
             // #475: the try's value - the round's proof.
             txOutcome
         } catch (e: ApiNotConfigured) {
@@ -746,6 +757,20 @@ class TransactionsRepository {
         } catch (e: Exception) {
             Timber.e(e)
             throw e
+        } finally {
+            // #729: runs on every exit, a return, a throw or a
+            // cancellation alike. A proven round marks its pubs synced.
+            // Any other exit leaves each applied pub unconfirmed, so a
+            // pub that synced earlier cannot keep reading as current
+            // over history this round did not refresh.
+            val settledAt = System.currentTimeMillis()
+            for ((pubKey, incompleteHistory) in appliedPubs) {
+                if (roundProven) {
+                    PubSyncHealth.markSynced(pubKey, settledAt, incompleteHistory)
+                } else {
+                    PubSyncHealth.markUnconfirmed(pubKey)
+                }
+            }
         }
     }
 

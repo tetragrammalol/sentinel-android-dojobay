@@ -1,0 +1,535 @@
+package com.samourai.sentinel.ui.collectionDetails.send
+
+import android.app.Application
+import android.os.Looper
+import androidx.lifecycle.MutableLiveData
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.samourai.sentinel.api.ApiService
+import com.samourai.sentinel.core.SentinelState
+import com.samourai.sentinel.core.hd.HD_Account
+import com.samourai.sentinel.data.AddressTypes
+import com.samourai.sentinel.data.Out
+import com.samourai.sentinel.data.PubKeyModel
+import com.samourai.sentinel.data.Tx
+import com.samourai.sentinel.data.Utxo
+import com.samourai.sentinel.data.PubKeyCollection
+import com.samourai.sentinel.data.repository.PubSyncHealth
+import com.samourai.sentinel.data.repository.SyncFailureKind
+import com.samourai.sentinel.data.db.SentinelCollectionStore
+import com.samourai.sentinel.data.db.SentinelRoomDb
+import com.samourai.sentinel.data.db.entity.LabelEntry
+import com.samourai.sentinel.data.db.entity.LabelType
+import com.samourai.sentinel.data.repository.CollectionRepository
+import com.samourai.sentinel.data.repository.LabelRepository
+import com.samourai.sentinel.send.FeeUtil
+import com.samourai.sentinel.send.SuggestedFee
+import com.samourai.sentinel.ui.dojo.DojoUtility
+import com.samourai.sentinel.ui.utils.PrefsUtil
+import com.samourai.wallet.psbt.PSBT
+import com.samourai.wallet.segwit.SegwitAddress
+import com.samourai.wallet.segwit.bech32.Bech32UtilGeneric
+import com.samourai.wallet.util.XPUB
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.bitcoinj.core.Coin
+import org.bitcoinj.core.ECKey
+import org.bitcoinj.core.NetworkParameters
+import org.bitcoinj.core.Transaction
+import org.bitcoinj.core.TransactionInput
+import org.bitcoinj.core.TransactionOutput
+import org.bitcoinj.crypto.ChildNumber
+import org.bitcoinj.crypto.HDKeyDerivation
+import org.bouncycastle.util.encoders.Hex
+import org.junit.After
+import org.junit.AfterClass
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.BeforeClass
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.koin.android.ext.koin.androidContext
+import org.koin.core.context.GlobalContext
+import org.koin.core.context.startKoin
+import org.koin.core.context.stopKoin
+import org.koin.dsl.module
+import org.koin.java.KoinJavaComponent
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import java.math.BigInteger
+import java.net.InetAddress
+
+/**
+ * #729 item 3, end to end on the device's own code paths: a typed or
+ * pasted destination that is one of our used addresses raises the card
+ * with the fresh address previewed by the same walk the swap runs
+ * ([SendViewModel.swapToFreshOwnAddress] reuses the picker's walk and
+ * its verification); the swap lands on exactly the previewed address,
+ * past history, handed-out labels, the counter and the recently-paid
+ * list; a kept address shows on the review; nothing ever blocks.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class ReusedAddressSwapTest {
+
+    private lateinit var params: NetworkParameters
+    private lateinit var spending: Account
+    private lateinit var labels: LabelRepository
+    private val db: SentinelRoomDb get() = roomDb!!
+
+    /**
+     * Every ViewModel here is cleared after its test: SendViewModel
+     * observes the process-wide sync bus until onCleared, so an
+     * uncleared one (and everything it holds) outlives the test.
+     */
+    private var viewModels = ViewModelStore()
+    private var viewModelCount = 0
+
+    private fun sendViewModel(): SendViewModel =
+        ViewModelProvider(
+            viewModels,
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = SendViewModel() as T
+            },
+        )["send-${viewModelCount++}", SendViewModel::class.java]
+
+    @Before
+    fun setUp() {
+        ensureRuntime(server.url("/").toString())
+        PendingDestinationLabel.reset()
+        RecentlyPaidOwnAddresses.reset()
+        val suggested = SuggestedFee()
+        suggested.defaultPerKB = BigInteger.valueOf(1000L)
+        FeeUtil.getInstance().suggestedFee = suggested
+        params = SentinelState.getNetworkParam()!!
+        spending = Account(params, seedByte = 31, receive = 2, change = 3)
+        labels = KoinJavaComponent.get(LabelRepository::class.java)
+        runBlocking { db.labelEntryDao().deleteAll(labels.currentNetwork()) }
+        // every test seeds its own history for the same key
+        runBlocking { db.txDao().delete() }
+        PubSyncHealth.clearAll()
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @After
+    fun tearDown() {
+        viewModels.clear()
+        PendingDestinationLabel.reset()
+        RecentlyPaidOwnAddresses.reset()
+    }
+
+    private val outside: String
+        get() = SegwitAddress(ECKey.fromPrivate(ByteArray(32) { 0x29 }).pubKey, params).bech32AsString
+
+    // --- the store, as a test sees it ---
+
+    private fun storeRows(): List<LabelEntry> = runBlocking {
+        db.labelEntryDao().getAll(labels.currentNetwork())
+    }
+
+    private fun rowFor(address: String): LabelEntry? = runBlocking {
+        db.labelEntryDao().find(labels.currentNetwork(), LabelType.ADDR.wire, address)
+    }
+
+    /** The scripts a broadcast of the reviewed (then signed) transaction would pay. */
+    private fun broadcastScripts(vm: SendViewModel): List<ByteArray> {
+        val psbt = PSBT.fromBytes(vm.getPsbtBytes()!!, params)
+        return psbt.transaction!!.outputs.map { it.scriptBytes }
+    }
+
+    /** What the Broadcast screen does after the node accepted [scripts]; waits for the write. */
+    private fun broadcastAccepted(scripts: List<ByteArray>): Boolean {
+        RecentlyPaidOwnAddresses.recordBroadcast(scripts)
+        val scope = CoroutineScope(Dispatchers.IO)
+        val job = PendingDestinationLabel.commitOnBroadcast(scripts, scope, labels) ?: return false
+        runBlocking { job.join() }
+        return true
+    }
+
+    // --- the review, composed for real ---
+
+    /** Pick [account]'s receive chain through the own-collection door and wait for the verified walk. */
+    private fun pickOwn(vm: SendViewModel, account: Account): String {
+        vm.ownOutputCollections = { emptyList() }
+        vm.setOwnDestination("desktop", account.pub)
+        waitUntil { vm.destinationWalkIndex() != null }
+        assertNotNull("the walk must verify a fresh address", vm.destinationWalkIndex())
+        return vm.destinationAddress()!!
+    }
+
+    /** Compose a real spend paying [destination] on [vm] and take its review snapshot. */
+    private fun compose(vm: SendViewModel, destination: String, labelText: String, expectReview: Boolean = true): Boolean {
+        val coin = spending.funded(1_000_000L, 0)
+        val composer = TransactionComposer().apply { setPubKey(listOf(spending.pub)) }
+        runBlocking {
+            withTimeout(20_000) {
+                val fee = async { composer.getMinerFee().receive() }
+                assertTrue(
+                    composer.compose(
+                        inputUtxos = arrayListOf(coin),
+                        inputAddress = destination,
+                        inputFee = 1000L,
+                        inputAmountSats = 50_000L,
+                        explicitSelection = true,
+                    )
+                )
+                fee.await()
+            }
+        }
+        vm.setField("transactionComposer", composer)
+        @Suppress("UNCHECKED_CAST")
+        (vm.getField("_validSpend") as MutableLiveData<Boolean>).value = true
+        vm.setField("address", destination)
+        vm.setDestinationLabel(labelText)
+        val opened = vm.makeTx()
+        assertEquals(expectReview, opened)
+        return opened
+    }
+
+    private fun externalReview(vm: SendViewModel, labelText: String): String {
+        val address = outside
+        vm.ownOutputCollections = { emptyList() }
+        vm.setField("destination", Destination.External(address))
+        compose(vm, address, labelText)
+        return address
+    }
+
+    private fun build(vm: SendViewModel): TxDiagram {
+        vm.buildTxDiagram()
+        var diagram: TxDiagram? = null
+        waitUntil {
+            diagram = vm.txDiagram.value
+            diagram != null
+        }
+        assertNotNull("the diagram must land", diagram)
+        return diagram!!
+    }
+
+// --- the card ---
+
+    private fun scriptOf(address: String): ByteArray =
+        Bech32UtilGeneric.getInstance().computeScriptPubKey(address, params)
+
+    /** The collection the matcher and the walk see: [spending]'s key as "Desktop". */
+    private fun desktop(lastRefreshed: Long = 0L) =
+        PubKeyCollection(collectionLabel = "Desktop", id = "desktop", pubs = arrayListOf(spending.pub)).also {
+            it.lastRefreshed = lastRefreshed
+        }
+
+    private fun seedHistory(vararg addresses: String) = runBlocking {
+        db.txDao().insertAll(
+            addresses.mapIndexed { i, addr ->
+                Tx(
+                    hash = "h-$i-$addr", time = 1L, associatedPubKey = spending.pub.pubKey,
+                    collectionId = "desktop", version = 1, locktime = 0, result = 1L,
+                    inputs = emptyList(), out = listOf(Out(0, 1000L, addr, null)),
+                    block_height = 1L, confirmations = 1,
+                )
+            }
+        )
+    }
+
+    /** Type [address] into To the way the screen does, and wait for the warm scan's card. */
+    private fun paste(vm: SendViewModel, address: String, expectCard: Boolean = true): SendViewModel.ReuseCard? {
+        vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        vm.setDestinationAddress(address)
+        if (expectCard) waitUntil { vm.reusedAddress.value != null } else waitFor(600)
+        return vm.reusedAddress.value
+    }
+
+    private fun waitFor(ms: Long) {
+        val until = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < until) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(25)
+        }
+    }
+
+    @Test
+    fun `a pasted address with history raises the card with the previewed fresh address, and the swap lands on it`() {
+        // counter 2: index 2 is in the history, 3 carries a handed-out
+        // label, 4 was just paid by a broadcast; 5 is the first fresh one.
+        val used = spending.receiveAt(0)
+        seedHistory(used, spending.receiveAt(2))
+        runBlocking { labels.setAddrLabel(spending.receiveAt(3), "Given to Bob") }
+        RecentlyPaidOwnAddresses.recordBroadcast(listOf(scriptOf(spending.receiveAt(4))))
+        val vm = sendViewModel()
+        val card = paste(vm, used)!!
+        assertEquals(ReuseReason.RECEIVED_FUNDS, card.verdict.reason)
+        assertEquals(0, card.verdict.chain)
+        assertEquals(0, card.verdict.index)
+        assertEquals("Desktop", card.verdict.collectionLabel)
+        assertEquals(spending.receiveAt(5), card.freshAddress)
+        assertEquals(5, card.freshIndex)
+        assertFalse(card.verdict.syncUnverified)
+
+        vm.swapToFreshOwnAddress()
+        waitUntil { vm.destinationWalkIndex() != null }
+        assertEquals(5, vm.destinationWalkIndex())
+        assertEquals(card.freshAddress, vm.destinationAddress())
+        assertTrue(vm.lastConfirmedWasSwap())
+        waitFor(300)
+        assertNull("a swapped destination is fresh by construction", vm.reusedAddress.value)
+    }
+
+    @Test
+    fun `below the counter with no history the card says already handed out`() {
+        val vm = sendViewModel()
+        val card = paste(vm, spending.receiveAt(1))!!
+        assertEquals(ReuseReason.HANDED_OUT, card.verdict.reason)
+        assertEquals(spending.receiveAt(2), card.freshAddress)
+    }
+
+    @Test
+    fun `a fresh own address or an outside address raises no card`() {
+        val vm = sendViewModel()
+        assertNull(paste(vm, spending.receiveAt(2), expectCard = false))
+        assertNull(paste(vm, outside, expectCard = false))
+    }
+
+    @Test
+    fun `a failed last sync keeps the swap available and says so`() {
+        PubSyncHealth.markFailed(spending.pub.pubKey, SyncFailureKind.TRANSPORT)
+        try {
+            val vm = sendViewModel()
+            val card = paste(vm, spending.receiveAt(0))!!
+            assertTrue(card.verdict.syncUnverified)
+            assertEquals(1_764_000_000_000L, card.verdict.lastGoodSync)
+            assertEquals(spending.receiveAt(2), card.freshAddress)
+            vm.swapToFreshOwnAddress()
+            waitUntil { vm.destinationWalkIndex() != null }
+            assertEquals(2, vm.destinationWalkIndex())
+        } finally {
+            PubSyncHealth.clear(spending.pub.pubKey)
+        }
+    }
+
+    @Test
+    fun `the swap also skips a batch's other outputs`() {
+        val vm = sendViewModel()
+        val card = paste(vm, spending.receiveAt(0))!!
+        assertEquals(spending.receiveAt(2), card.freshAddress)
+        // #722: a second output already pays index 2
+        @Suppress("UNCHECKED_CAST")
+        (vm.getField("_reusedAddress") as MutableLiveData<SendViewModel.ReuseCard?>).value =
+            SendViewModel.ReuseCard(card.verdict, card.freshAddress, card.freshIndex, exclude = setOf(spending.receiveAt(2)))
+        vm.swapToFreshOwnAddress()
+        waitUntil { vm.destinationWalkIndex() != null }
+        assertEquals(3, vm.destinationWalkIndex())
+    }
+
+    @Test
+    fun `a stale card never swaps once To moved on`() {
+        val vm = sendViewModel()
+        val card = paste(vm, spending.receiveAt(0))!!
+        @Suppress("UNCHECKED_CAST")
+        val live = vm.getField("_reusedAddress") as MutableLiveData<SendViewModel.ReuseCard?>
+        vm.setField("destination", Destination.External(outside))
+        live.value = card
+        vm.swapToFreshOwnAddress()
+        waitFor(400)
+        assertNull(vm.destinationWalkIndex())
+        assertEquals(Destination.External(outside), vm.getField("destination"))
+    }
+
+    @Test
+    fun `keeping the address clears the card for good, and the review says it pays a used address`() {
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        val vm = sendViewModel()
+        assertNotNull(paste(vm, used))
+        vm.keepUsedAddress()
+        assertNull(vm.reusedAddress.value)
+        assertNull("no second nag for the same address", paste(vm, used, expectCard = false))
+        compose(vm, used, "")
+        val diagram = build(vm)
+        val line = diagram.reusedAddresses.single()
+        assertEquals(used, line.address)
+        assertEquals(ReuseReason.RECEIVED_FUNDS, line.reason)
+        assertEquals("Desktop", line.collectionLabel)
+    }
+
+    @Test
+    fun `a picked own destination raises no card and no review line`() {
+        val vm = sendViewModel()
+        val picked = pickOwn(vm, spending)
+        vm.ownOutputCollections = { listOf(desktop()) }
+        waitFor(400)
+        assertNull(vm.reusedAddress.value)
+        compose(vm, picked, "")
+        assertTrue(build(vm).reusedAddresses.isEmpty())
+    }
+
+    @Test
+    fun `an outside destination has no review line`() {
+        val vm = sendViewModel()
+        externalReview(vm, "")
+        assertTrue(build(vm).reusedAddresses.isEmpty())
+    }
+
+    // --- harness ---
+
+    private fun waitUntil(condition: () -> Boolean) {
+        for (attempt in 0 until 400) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (condition()) return
+            Thread.sleep(25)
+        }
+    }
+
+    private fun SendViewModel.setField(name: String, value: Any?) {
+        val field = SendViewModel::class.java.getDeclaredField(name)
+        field.isAccessible = true
+        field.set(this, value)
+    }
+
+    private fun SendViewModel.getField(name: String): Any? {
+        val field = SendViewModel::class.java.getDeclaredField(name)
+        field.isAccessible = true
+        return field.get(this)
+    }
+
+    /** A BIP84 account built from a seed, with the app's own derivation for its addresses. */
+    private class Account(
+        val params: NetworkParameters,
+        seedByte: Int,
+        receive: Int,
+        change: Int,
+        account: Int = 0,
+    ) {
+        val pub: PubKeyModel
+
+        init {
+            val master = HDKeyDerivation.createMasterPrivateKey(ByteArray(32) { (it + seedByte).toByte() })
+            val key = HDKeyDerivation.deriveChildKey(
+                HDKeyDerivation.deriveChildKey(
+                    HDKeyDerivation.deriveChildKey(master, ChildNumber(84, true)),
+                    ChildNumber(0, true),
+                ),
+                ChildNumber(account, true),
+            )
+            val zpub = XPUB.makeXPUB(
+                XPUB.MAGIC_ZPUB, key.depth.toByte(), key.parentFingerprint,
+                key.childNumber.i(), key.chainCode, key.pubKey,
+            )
+            pub = PubKeyModel(
+                pubKey = zpub,
+                label = "Deposit",
+                type = AddressTypes.BIP84,
+                account_index = receive,
+                change_index = change,
+                fingerPrint = "0badf00d",
+            )
+        }
+
+        private fun at(chain: Int, index: Int): String {
+            val key = HD_Account(params, pub.pubKey, "", 0).getChain(chain).getAddressAt(index).ecKey
+            return SegwitAddress(key.pubKey, params).bech32AsString
+        }
+
+        fun receiveAt(index: Int) = at(0, index)
+
+        fun changeAt(index: Int) = at(1, index)
+
+        fun funded(value: Long, index: Int): Utxo {
+            val address = receiveAt(index)
+            val script = Bech32UtilGeneric.getInstance().computeScriptPubKey(address, params)
+            val funding = Transaction(params)
+            // One dummy OP_TRUE input keeps the legacy serialization unambiguous.
+            funding.addInput(TransactionInput(params, funding, byteArrayOf(0x51)))
+            funding.addOutput(TransactionOutput(params, funding, Coin.valueOf(value), script))
+            val txid = funding.hash.toString()
+            served[txid] = Hex.toHexString(funding.bitcoinSerialize())
+            return Utxo(
+                idx = txid,
+                addr = address,
+                confirmations = 1,
+                script = Hex.toHexString(script),
+                txHash = txid,
+                txOutputN = 0,
+                value = value,
+                path = "m/0/$index",
+                pubKey = pub.pubKey,
+            )
+        }
+    }
+
+    companion object {
+        private lateinit var server: MockWebServer
+        private val served = HashMap<String, String>()
+        private var roomDb: SentinelRoomDb? = null
+
+        private fun ensureRuntime(baseUrl: String) {
+            GlobalContext.getOrNull()?.let { stopKoin() }
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val prefs = PrefsUtil(app)
+            prefs.testnet = false
+            prefs.apiEndPoint = baseUrl
+            val db = Room.inMemoryDatabaseBuilder(app, SentinelRoomDb::class.java)
+                .allowMainThreadQueries()
+                .build()
+            roomDb = db
+            startKoin {
+                androidContext(app)
+                modules(
+                    module {
+                        single { prefs }
+                        single { db }
+                        single { db.txDao() }
+                        single { db.utxoDao() }
+                        single { db.utxoLabelDao() }
+                        single { db.labelEntryDao() }
+                        single { db.txEntropyDao() }
+                        single { LabelRepository() }
+                        single { CollectionRepository() }
+                        single { ApiService() }
+                        single { SentinelCollectionStore() }
+                        single { DojoUtility() }
+                    }
+                )
+            }
+            check(!SentinelState.isTestNet()) { "fixture is mainnet" }
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+
+        @JvmStatic
+        @BeforeClass
+        fun setUpClass() {
+            server = MockWebServer()
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val txid = request.path!!.substringAfter("/tx/").removeSuffix("/HEX")
+                    val hex = served[txid]
+                        ?: return MockResponse().setResponseCode(404).setBody("""{"status":"error"}""")
+                    return MockResponse().setBody("""{"status":"ok","data":"$hex"}""")
+                }
+            }
+        }
+
+        @JvmStatic
+        @AfterClass
+        fun tearDownClass() {
+            GlobalContext.getOrNull()?.let { stopKoin() }
+            roomDb?.close()
+            server.shutdown()
+            served.clear()
+        }
+    }
+}

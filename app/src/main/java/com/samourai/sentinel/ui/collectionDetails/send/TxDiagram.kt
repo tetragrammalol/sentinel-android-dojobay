@@ -107,6 +107,12 @@ internal data class TxDiagram(
      * empty for a destination the own-collection picker chose.
      */
     val whirlpoolAdvisories: List<WhirlpoolAdvisory> = emptyList(),
+    /**
+     * #729 item 3: payment outputs that still pay a used own address,
+     * in output order (one per output, ready for batching #722). The
+     * review says so in amber; it never blocks.
+     */
+    val reusedAddresses: List<ReusedOwnAddress> = emptyList(),
 )
 
 internal fun diagramFor(
@@ -118,10 +124,12 @@ internal fun diagramFor(
     addressLabels: Map<String, String>,
     ownOutputs: Map<String, List<OwnOutputMatch>> = emptyMap(),
     destinationFromPicker: Boolean = false,
+    reusedOutputs: Map<String, ReusedOwnAddress> = emptyMap(),
 ): TxDiagram {
     val destinationScript = scriptForAddress(destinationAddress, params)
     val rows = mutableListOf<TxDiagramRow>()
     var advisories: List<WhirlpoolAdvisory> = emptyList()
+    val reused = mutableListOf<ReusedOwnAddress>()
     inputs.forEachIndexed { index, input ->
         rows.add(
             TxDiagramRow(
@@ -155,6 +163,7 @@ internal fun diagramFor(
         val matches = if (isDestination) ownOutputs[ownScriptKey(output.script)] else null
         if (isDestination) {
             advisories = whirlpoolAdvisoriesFor(matches, destinationFromPicker)
+            reusedOutputs[ownScriptKey(output.script)]?.let { reused += it }
         }
         rows.add(
             TxDiagramRow(
@@ -179,6 +188,7 @@ internal fun diagramFor(
         spendsEntirely = outputs.size == 1 &&
             outputs[0].script.contentEquals(destinationScript),
         whirlpoolAdvisories = advisories,
+        reusedAddresses = reused,
     )
 }
 

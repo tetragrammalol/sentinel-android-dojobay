@@ -73,4 +73,29 @@ class DestinationPickerTest {
             )
         )
     }
+
+    @Test
+    fun `a manual collection skips whirlpool accounts and walks a plain one`() {
+        // #762 note I4: a Premix, Postmix or Bad Bank key imported by hand
+        // was offered as a destination.
+        val idx = resolveDestinationPubIndex(
+            isImportFromWallet = false,
+            labels = listOf("my postmix", "my premix", "savings"),
+            types = listOf(AddressTypes.BIP84, AddressTypes.BIP84, AddressTypes.BIP84),
+            accounts = listOf(2147483646, 2147483645, 0),
+        )
+        assertEquals(2, idx)
+    }
+
+    @Test
+    fun `a whirlpool-only manual collection fails closed`() {
+        assertNull(
+            resolveDestinationPubIndex(
+                isImportFromWallet = false,
+                labels = listOf("my postmix", "my bad bank"),
+                types = listOf(AddressTypes.BIP84, AddressTypes.BIP84),
+                accounts = listOf(2147483646, 2147483644),
+            )
+        )
+    }
 }

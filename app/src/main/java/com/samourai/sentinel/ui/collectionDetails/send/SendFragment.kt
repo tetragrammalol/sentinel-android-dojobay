@@ -327,11 +327,21 @@ class SendFragment : Fragment() {
             // address in the To field; the watcher guard keeps the
             // replay from filing it as a typed external destination.
             if (resId == R.string.send_destination_fresh_confirmed) {
+                // #729 item 3: a swap is the one To change the label
+                // the user typed survives - read it now (the latest
+                // text, not a copy from the tap) and put it back below.
+                val keptLabel = fragmentSpendBinding.destinationLabelEditText.text?.toString()
+                    .takeIf { viewModel.lastConfirmedWasSwap() }
                 applyingOwnDestination = true
                 fragmentSpendBinding.btcAddress.setText(
                     viewModel.destinationAddress()
                 )
                 applyingOwnDestination = false
+                // The To change above cleared the label; any other To
+                // change still does.
+                if (keptLabel != null) {
+                    fragmentSpendBinding.destinationLabelEditText.setText(keptLabel)
+                }
             }
             // #646 leg 4: a confirmed verdict names the index the walk
             // landed on, so a counter/walk divergence can never hide
@@ -886,6 +896,18 @@ class SendFragment : Fragment() {
      * picker. One sheet per tag, the coin picker's guard.
      */
     private fun setUpDestinationPicker() {
+        // #729 item 3: the used own address card - keep, or swap to the
+        // fresh Deposit address it already shows. Advisory only.
+        viewModel.reusedAddress.observe(viewLifecycleOwner) { card ->
+            if (_fragmentSpendBinding == null) return@observe
+            renderReuseCard(fragmentSpendBinding, card)
+        }
+        fragmentSpendBinding.reusedAddressKeepBtn.setOnClickListener {
+            viewModel.keepUsedAddress()
+        }
+        fragmentSpendBinding.reusedAddressSwapBtn.setOnClickListener {
+            viewModel.swapToFreshOwnAddress()
+        }
         fragmentSpendBinding.destinationPickerBtn.setOnClickListener {
             if (childFragmentManager.findFragmentByTag(DestinationPickerBottomSheet.TAG) == null) {
                 DestinationPickerBottomSheet()
@@ -1696,13 +1718,18 @@ class SendFragment : Fragment() {
             footerLines += ctx.getString(R.string.send_tx_diagram_fee_high)
         }
         diagram.whirlpoolAdvisories.forEach { footerLines += whirlpoolAdvisoryText(ctx, it) }
+        // #729 item 3: the payment still goes to a used own address
+        // (the user kept it). Amber, no swap from here: the form is
+        // the place to change the destination.
+        diagram.reusedAddresses.forEach { footerLines += reuseReviewLineText(ctx, it) }
         if (page.spendsEntirely) {
             footerLines += ctx.getString(R.string.send_tx_diagram_no_change)
         }
         footerLines.forEach { spoken += it }
         if (footerLines.isNotEmpty()) {
             footer.text = footerLines.joinToString("\n")
-            val warning = page.feeIsHigh || diagram.whirlpoolAdvisories.isNotEmpty()
+            val warning = page.feeIsHigh || diagram.whirlpoolAdvisories.isNotEmpty() ||
+                diagram.reusedAddresses.isNotEmpty()
             footer.setTextColor(if (warning) amber else zebra)
             footer.visibility = View.VISIBLE
         }

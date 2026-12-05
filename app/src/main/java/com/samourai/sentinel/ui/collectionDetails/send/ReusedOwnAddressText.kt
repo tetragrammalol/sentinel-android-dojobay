@@ -67,9 +67,8 @@ internal fun renderReuseCard(binding: FragmentSpendBinding, card: SendViewModel.
     val root = binding.reusedAddressCard
     if (card == null) {
         // Drop any in-flight appear announcement so a later show starts clean.
-        root.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_NONE
-        root.contentDescription = null
-        root.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        cancelPendingReuseAnnounceClear(root)
+        dropReuseLiveRegion(root)
         root.visibility = View.GONE
         return
     }
@@ -114,25 +113,75 @@ internal fun renderReuseCard(binding: FragmentSpendBinding, card: SendViewModel.
     if (appearing) {
         // TalkBack: the card itself is a polite live region only for
         // this appearance. View.notifyViewAccessibilityStateChangedIfNeeded
-        // sends TYPE_WINDOW_CONTENT_CHANGED from a live region as soon
-        // as the content description changes, so the title and body are
-        // spoken once. The live region and description are then dropped
-        // (after that event has been dispatched) so the card is a plain
-        // container again: a view with a live region is always
-        // important for accessibility (View.isImportantForAccessibility),
-        // and a non-empty content description both upgrades AUTO to YES
+        // sends TYPE_WINDOW_CONTENT_CHANGED from a live region when the
+        // content description changes. ViewRootImpl may delay and merge
+        // TYPE_WINDOW_CONTENT_CHANGED by
+        // ViewConfiguration.getSendRecurringAccessibilityEventsInterval()
+        // (100 ms in AOSP ViewConfiguration; the getter is @hide, so
+        // the delay below uses that value plus a margin). A same-loop
+        // post {} can clear the live region and description before the
+        // event is delivered, and TalkBack may say nothing. The live
+        // region and description are dropped after that interval plus a
+        // margin so the card is a plain container again: a view with a
+        // live region is always important for accessibility
+        // (View.isImportantForAccessibility), and a non-empty content
+        // description both upgrades AUTO to YES
         // (View.setContentDescription) and can replace the subtree a
         // service would otherwise compute. importantForAccessibility=no
         // is not used: that mode returns false immediately and can
         // suppress the announcement. A refresh in place does not set
-        // the description again, so it is not spoken twice.
+        // the description again, so it is not spoken twice. A hide or
+        // a later appearance cancels a pending clear so it cannot wipe
+        // a new announcement, and a detach drops the callback so the
+        // view is not held past its window.
+        cancelPendingReuseAnnounceClear(root)
         root.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         root.contentDescription =
             ctx.getString(R.string.send_reuse_title) + ". " + binding.reusedAddressBody.text
-        root.post {
-            root.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_NONE
-            root.contentDescription = null
-            root.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        scheduleReuseAnnounceClear(root)
+    }
+}
+
+/**
+ * ViewConfiguration.getSendRecurringAccessibilityEventsInterval() is
+ * 100 ms (AOSP SEND_RECURRING_ACCESSIBILITY_EVENTS_INTERVAL_MILLIS)
+ * but is @hide, so the public SDK cannot call it. 500 ms is that
+ * interval plus a safe margin, covering ViewRootImpl's delay and
+ * merge of TYPE_WINDOW_CONTENT_CHANGED.
+ */
+internal const val REUSE_ANNOUNCE_CLEAR_DELAY_MS = 500L
+
+private fun dropReuseLiveRegion(root: View) {
+    root.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_NONE
+    root.contentDescription = null
+    root.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+}
+
+private fun cancelPendingReuseAnnounceClear(root: View) {
+    val pending = root.getTag(R.id.reuse_announce_clear) as? Runnable ?: return
+    root.removeCallbacks(pending)
+    root.setTag(R.id.reuse_announce_clear, null)
+}
+
+private fun scheduleReuseAnnounceClear(root: View) {
+    cancelPendingReuseAnnounceClear(root)
+    ensureReuseAnnounceDetachCancel(root)
+    val clear = Runnable {
+        root.setTag(R.id.reuse_announce_clear, null)
+        dropReuseLiveRegion(root)
+    }
+    root.setTag(R.id.reuse_announce_clear, clear)
+    root.postDelayed(clear, REUSE_ANNOUNCE_CLEAR_DELAY_MS)
+}
+
+private fun ensureReuseAnnounceDetachCancel(root: View) {
+    if (root.getTag(R.id.reuse_announce_detach_listener) != null) return
+    val listener = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) {}
+        override fun onViewDetachedFromWindow(v: View) {
+            cancelPendingReuseAnnounceClear(v)
         }
     }
+    root.addOnAttachStateChangeListener(listener)
+    root.setTag(R.id.reuse_announce_detach_listener, listener)
 }

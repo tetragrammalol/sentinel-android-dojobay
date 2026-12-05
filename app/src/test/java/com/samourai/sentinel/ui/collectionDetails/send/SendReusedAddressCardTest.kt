@@ -67,6 +67,7 @@ import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import java.time.Duration
 
 /**
  * #729 item 3 on the real [SendFragment] and `fragment_spend.xml`: the
@@ -556,6 +557,7 @@ class SendReusedAddressCardTest {
         seedHistory(used)
         typeTo(b, used)
         waitUntil { cardShown(b) }
+        idle()
         fun announcements() = a11y.sentAccessibilityEvents.filter { event ->
             // the live-region event carries the card's content description
             event.eventType == android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
@@ -566,12 +568,20 @@ class SendReusedAddressCardTest {
             announcements().isNotEmpty(),
         )
         val first = announcements().size
-        // a sync starts and ends under the open card: no second announcement
+        // a sync starts and ends under the open card, still inside the
+        // clear delay: no second announcement
         SyncStateBus.syncState.value = SyncState.Syncing(0, 1)
         idle()
         SyncStateBus.syncState.value = SyncState.Success(System.currentTimeMillis())
-        waitUntil { false }
+        idle()
         assertEquals("a refresh in place is not spoken again", first, announcements().size)
+        advanceAnnounceClear()
+        val afterClear = announcements().size
+        SyncStateBus.syncState.value = SyncState.Syncing(0, 1)
+        idle()
+        SyncStateBus.syncState.value = SyncState.Success(System.currentTimeMillis())
+        idle()
+        assertEquals("a refresh after the clear is not spoken again", afterClear, announcements().size)
     }
 
     @Test
@@ -587,8 +597,8 @@ class SendReusedAddressCardTest {
         typeTo(b, used)
         waitUntil { cardShown(b) }
         idle()
-        // the helper view is gone; the temporary live region and description
-        // have been dropped, so the card is a plain container again
+        // the helper view is gone; before the clear delay the card is
+        // still the polite live region with the appearance description
         assertEquals(
             "the announcement helper is no longer in the layout",
             0,
@@ -596,6 +606,13 @@ class SendReusedAddressCardTest {
                 "reusedAddressAnnouncement", "id", fragment.requireView().context.packageName,
             ),
         )
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, b.reusedAddressCard.accessibilityLiveRegion)
+        assertTrue(
+            b.reusedAddressCard.contentDescription.toString(),
+            b.reusedAddressCard.contentDescription.toString().contains("received funds before"),
+        )
+        advanceAnnounceClear()
+        // after the delay the card is a plain container again
         assertEquals(View.ACCESSIBILITY_LIVE_REGION_NONE, b.reusedAddressCard.accessibilityLiveRegion)
         assertTrue(b.reusedAddressCard.contentDescription.isNullOrEmpty())
         assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, b.reusedAddressCard.importantForAccessibility)
@@ -606,6 +623,59 @@ class SendReusedAddressCardTest {
         assertTrue(b.reusedAddressKeepBtn.isImportantForAccessibility)
         assertTrue(b.reusedAddressSwapBtn.isImportantForAccessibility)
     }
+
+    @Test
+    fun `hiding the card during the announcement delay cancels the pending clear`() {
+        val a11y = org.robolectric.Shadows.shadowOf(
+            fragmentContext().getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+        )
+        a11y.setEnabled(true)
+        val fragment = launch()
+        val b = binding(fragment)
+        val used = receiveAt(deposit.pubKey, 7)
+        seedHistory(used)
+        typeTo(b, used)
+        waitUntil { cardShown(b) }
+        idle()
+        val card = b.reusedAddressCard
+        val handler = card.handler
+        val first = card.getTag(R.id.reuse_announce_clear) as Runnable
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, card.accessibilityLiveRegion)
+        assertTrue(
+            card.contentDescription.toString(),
+            card.contentDescription.toString().contains("received funds before"),
+        )
+        assertTrue("the appearance clear is queued", handler.hasCallbacks(first))
+        typeTo(b, outside)
+        waitUntil { !cardShown(b) }
+        assertFalse("hide removes the pending clear", handler.hasCallbacks(first))
+        assertNull(card.getTag(R.id.reuse_announce_clear))
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_NONE, card.accessibilityLiveRegion)
+        assertTrue(card.contentDescription.isNullOrEmpty())
+        assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, card.importantForAccessibility)
+        typeTo(b, used)
+        waitUntil { cardShown(b) }
+        idle()
+        val second = card.getTag(R.id.reuse_announce_clear) as Runnable
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, card.accessibilityLiveRegion)
+        assertTrue(
+            card.contentDescription.toString(),
+            card.contentDescription.toString().contains("received funds before"),
+        )
+        assertTrue(second !== first)
+        assertTrue(handler.hasCallbacks(second))
+        assertFalse("the first clear must not still be queued", handler.hasCallbacks(first))
+        advanceAnnounceClear()
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_NONE, card.accessibilityLiveRegion)
+        assertTrue(card.contentDescription.isNullOrEmpty())
+        assertFalse(card.isImportantForAccessibility)
+        assertFalse(handler.hasCallbacks(second))
+    }
+
+    private fun advanceAnnounceClear() {
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(REUSE_ANNOUNCE_CLEAR_DELAY_MS))
+    }
+
 
     private fun fragmentContext(): android.content.Context = ApplicationProvider.getApplicationContext()
 }

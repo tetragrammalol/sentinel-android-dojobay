@@ -132,8 +132,9 @@ internal fun renderReuseCard(binding: FragmentSpendBinding, card: SendViewModel.
         // suppress the announcement. A refresh in place does not set
         // the description again, so it is not spoken twice. A hide or
         // a later appearance cancels a pending clear so it cannot wipe
-        // a new announcement, and a detach drops the callback so the
-        // view is not held past its window.
+        // a new announcement. A detach cancels the callback and drops
+        // the live region and description, so a later re-attach is a
+        // plain container and the view is not held past its window.
         cancelPendingReuseAnnounceClear(root)
         root.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         root.contentDescription =
@@ -180,6 +181,7 @@ private fun ensureReuseAnnounceDetachCancel(root: View) {
         override fun onViewAttachedToWindow(v: View) {}
         override fun onViewDetachedFromWindow(v: View) {
             cancelPendingReuseAnnounceClear(v)
+            dropReuseLiveRegion(v)
         }
     }
     root.addOnAttachStateChangeListener(listener)

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
 import android.view.View
+import android.view.ViewGroup
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
@@ -670,6 +671,50 @@ class SendReusedAddressCardTest {
         assertTrue(card.contentDescription.isNullOrEmpty())
         assertFalse(card.isImportantForAccessibility)
         assertFalse(handler.hasCallbacks(second))
+    }
+
+    @Test
+    fun `detaching the card during the announcement delay leaves a plain container after re-attach`() {
+        val a11y = org.robolectric.Shadows.shadowOf(
+            fragmentContext().getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+        )
+        a11y.setEnabled(true)
+        val fragment = launch()
+        val b = binding(fragment)
+        val used = receiveAt(deposit.pubKey, 7)
+        seedHistory(used)
+        typeTo(b, used)
+        waitUntil { cardShown(b) }
+        idle()
+        val card = b.reusedAddressCard
+        val handler = card.handler
+        val pending = card.getTag(R.id.reuse_announce_clear) as Runnable
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, card.accessibilityLiveRegion)
+        assertTrue(
+            card.contentDescription.toString(),
+            card.contentDescription.toString().contains("received funds before"),
+        )
+        assertTrue(handler.hasCallbacks(pending))
+        val parent = card.parent as ViewGroup
+        val index = parent.indexOfChild(card)
+        val params = card.layoutParams
+        parent.removeView(card)
+        idle()
+        assertFalse("detach cancels the pending clear", handler.hasCallbacks(pending))
+        assertNull(card.getTag(R.id.reuse_announce_clear))
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_NONE, card.accessibilityLiveRegion)
+        assertTrue(card.contentDescription.isNullOrEmpty())
+        assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, card.importantForAccessibility)
+        parent.addView(card, index, params)
+        idle()
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_NONE, card.accessibilityLiveRegion)
+        assertTrue(card.contentDescription.isNullOrEmpty())
+        assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, card.importantForAccessibility)
+        assertFalse("a re-attached card is not a swipe stop of its own", card.isImportantForAccessibility)
+        advanceAnnounceClear()
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_NONE, card.accessibilityLiveRegion)
+        assertTrue(card.contentDescription.isNullOrEmpty())
+        assertFalse(card.isImportantForAccessibility)
     }
 
     private fun advanceAnnounceClear() {

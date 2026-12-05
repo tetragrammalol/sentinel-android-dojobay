@@ -6,7 +6,8 @@ import org.bitcoinj.core.NetworkParameters
 
 /**
  * The addresses a transaction broadcast from this app just paid, held
- * in memory until the next sync records them in the synced history.
+ * in memory until a picker walk sees them in that collection's synced
+ * history, or until the process dies.
  *
  * The gap it closes. The fresh-address walk (the "Send to my wallet"
  * picker, #635) treats an address as used when the synced history
@@ -18,7 +19,9 @@ import org.bitcoinj.core.NetworkParameters
  * picker offered the very same address again.
  *
  * What it holds. Only the output scripts of a transaction the node
- * accepted, filled by the Broadcast screen's success branch and by
+ * accepted or may already have (a confirmed success, an "already
+ * known" reply, or a timed-out push), filled by
+ * [com.samourai.sentinel.ui.broadcast.BroadcastCompletion] and by
  * nothing else. Every output is recorded, not only the ones the
  * wallet recognises: a recorded script is only ever consulted for an
  * address the walk derived from the wallet's own keys, so a script
@@ -29,21 +32,25 @@ import org.bitcoinj.core.NetworkParameters
  * What it is not. Not persisted: it dies with the process, by which
  * time the app has started and synced (and a wallet that was closed or
  * locked keeps nothing the chain does not already show: these are
- * public output scripts, no keys, labels or amounts). It never
- * advances a stored counter and never writes a label, so the stored
- * receive index and the own-compose label origin are untouched.
+ * public output scripts, no keys, labels or amounts). A wallet wipe
+ * and a network switch clear it in this process; a lock does not. It
+ * never advances a stored counter and never writes a label, so the
+ * stored receive index and the own-compose label origin are untouched.
  *
  * Network. Entries are keyed by network (mainnet or testnet, the same
  * names the label store uses), so a switch never lets a script from
  * one network mark an address on the other.
  *
- * Redundant entries. After a sync the history pays the address and the
- * entry says nothing new. That is harmless (the walk skips such an
- * address anyway, history first). The walk also prunes entries it sees
- * in the history it just read ([pruneSeen]), and the set is bounded
- * ([MAX_ENTRIES], oldest first), so it cannot grow without limit.
- * Dropping an entry early can only re-open the old gap for that
- * address, never mark an unused one as used for good.
+ * Redundant entries. A walk prunes an entry once that collection's
+ * synced history shows the script ([pruneSeen]). There is no hook at
+ * sync completion; pruning happens during the picker walk that reads
+ * the history. That is harmless (the walk skips such an address
+ * anyway, history first). Scripts that pay an outside address are
+ * never seen in that history and leave only when the set hits
+ * [MAX_ENTRIES] (oldest first) or the process restarts (or a wipe
+ * or network switch clears it). Dropping an entry early can only
+ * re-open the old gap for that address, never mark an unused one as
+ * used for good.
  *
  * Reuse. Callers ask per script ([contains]) or per address
  * ([containsAddress]), so a swap to a fresh address (#729 item 3) and
@@ -67,8 +74,9 @@ internal object RecentlyPaidOwnAddresses {
     fun networkName(isTestnet: Boolean): String = if (isTestnet) "testnet" else "mainnet"
 
     /**
-     * The Broadcast screen's hook, called only after the node accepted
-     * a transaction paying [outputScripts] on the active network.
+     * The Broadcast screen's hook, called after a push the node
+     * accepted, already has, or may have accepted (a timeout), paying
+     * [outputScripts] on the active network.
      */
     fun recordBroadcast(outputScripts: Collection<ByteArray>) {
         record(activeNetwork(), outputScripts)
@@ -124,7 +132,7 @@ internal object RecentlyPaidOwnAddresses {
     @Synchronized
     fun size(): Int = entries.size
 
-    /** Test hook: forget everything, as a process restart does. */
+    /** Forget everything, as a process restart, a wallet wipe, or a network switch does. */
     @Synchronized
     fun reset() {
         entries.clear()

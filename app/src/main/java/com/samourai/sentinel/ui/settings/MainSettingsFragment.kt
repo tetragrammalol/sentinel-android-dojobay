@@ -38,6 +38,7 @@ import com.samourai.sentinel.ui.dojo.CommunityDojoCache
 import com.samourai.sentinel.ui.dojo.PayNymCache
 import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.dojo.PubKeyRescanner
+import com.samourai.sentinel.ui.collectionDetails.send.RecentlyPaidOwnAddresses
 import com.samourai.sentinel.ui.home.HomeActivity
 import com.samourai.sentinel.ui.home.fiatDisabledPreference
 import com.samourai.sentinel.ui.utils.PrefsUtil
@@ -541,6 +542,10 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                         val noBackupDir = requireContext().noBackupFilesDir
                         settingsScope.launch {
                             try {
+                                // Public output scripts only, but a wipe
+                                // must not leave the next wallet in this
+                                // process inheriting the previous skips.
+                                RecentlyPaidOwnAddresses.reset()
                                 SentinelTorManager.stop()
                                 withContext(Dispatchers.IO) {
                                     // The saved Community Dojos list goes

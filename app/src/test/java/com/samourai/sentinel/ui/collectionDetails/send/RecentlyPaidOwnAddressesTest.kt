@@ -12,11 +12,15 @@ import java.io.File
 /**
  * The in-memory list of addresses a broadcast just paid
  * ([RecentlyPaidOwnAddresses]) on its own, the walk's use of it
- * ([firstFresh] / [freshnessOf], pure), and the two places the
- * behavioural tests cannot reach: the Broadcast screen is an activity,
- * so that its hook sits in the success branch only, and that the list
- * persists nothing, are read from the source (the same way
- * ComposeLabelCommitPointTest pins the label hook).
+ * ([firstFresh] / [freshnessOf], pure), and the places the
+ * behavioural tests cannot reach on the activity itself: that the
+ * Broadcast screen fills the list only through BroadcastCompletion
+ * (so a record() slipped into the failure toast branch is refused),
+ * that wipe and a network switch clear the list and a lock does not,
+ * and that the list persists nothing, are read from the source (the
+ * same way ComposeLabelCommitPointTest pins the label hook). The
+ * failed-broadcast "records nothing" behaviour is tested on
+ * BroadcastCompletion.onFinished, the function the screen calls.
  */
 class RecentlyPaidOwnAddressesTest {
 
@@ -165,23 +169,46 @@ class RecentlyPaidOwnAddressesTest {
     private fun source(relative: String): String =
         File(root(), relative).also { check(it.isFile) { "missing $relative" } }.readText()
 
+    private fun functionBody(text: String, name: String): String {
+        val sig = text.indexOf("fun $name")
+        check(sig >= 0) { "missing fun $name" }
+        val start = text.indexOf('{', sig)
+        check(start >= 0) { "missing body for $name" }
+        var depth = 0
+        for (i in start until text.length) {
+            when (text[i]) {
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return text.substring(start, i + 1)
+                }
+            }
+        }
+        error("unclosed $name")
+    }
+
     @Test
-    fun `the Broadcast screen records the paid outputs once, only on the success branch`() {
+    fun `the Broadcast screen fills the list only through BroadcastCompletion`() {
         val text = source("com/samourai/sentinel/ui/broadcast/BroadcastTx.kt")
-        val call = "RecentlyPaidOwnAddresses.recordBroadcast("
+        val call = "BroadcastCompletion.onFinished("
         assertEquals("one hook", 1, Regex(Regex.escape(call)).findAll(text).count())
-        val success = text.indexOf("if (it == null) {")
-        val failure = text.indexOf("} else if (it is CancellationException)")
-        val hook = text.indexOf(call)
-        assertTrue("success branch present", success >= 0 && failure > success)
-        assertTrue("hook sits inside the success branch", hook in (success + 1) until failure)
+        assertEquals(
+            "no direct record in the activity (including the failure branch)",
+            0,
+            Regex(Regex.escape("RecentlyPaidOwnAddresses.record")).findAll(text).count(),
+        )
+        assertEquals(
+            "no direct recordBroadcast in the activity",
+            0,
+            Regex(Regex.escape("RecentlyPaidOwnAddresses.recordBroadcast")).findAll(text).count(),
+        )
     }
 
     @Test
     fun `nothing else fills the list`() {
         val allowed = setOf(
             "com/samourai/sentinel/ui/collectionDetails/send/RecentlyPaidOwnAddresses.kt",
-            "com/samourai/sentinel/ui/broadcast/BroadcastTx.kt",
+            "com/samourai/sentinel/ui/broadcast/BroadcastCompletion.kt",
         )
         val offenders = root().walkTopDown()
             .filter { it.isFile && it.extension == "kt" }
@@ -193,6 +220,34 @@ class RecentlyPaidOwnAddressesTest {
             .filter { it !in allowed }
             .toList()
         assertEquals(emptyList<String>(), offenders)
+    }
+
+    @Test
+    fun `the list is cleared on wipe and network switch, and not on lock`() {
+        val wipe = functionBody(
+            source("com/samourai/sentinel/ui/settings/MainSettingsFragment.kt"),
+            "clearWallet",
+        )
+        assertTrue("clearWallet calls reset()", "RecentlyPaidOwnAddresses.reset()" in wipe)
+
+        val switch = functionBody(
+            source("com/samourai/sentinel/ui/settings/NetworkActivity.kt"),
+            "performNetworkSwitch",
+        )
+        assertTrue("performNetworkSwitch calls reset()", "RecentlyPaidOwnAddresses.reset()" in switch)
+
+        val allowed = setOf(
+            "com/samourai/sentinel/ui/collectionDetails/send/RecentlyPaidOwnAddresses.kt",
+            "com/samourai/sentinel/ui/settings/MainSettingsFragment.kt",
+            "com/samourai/sentinel/ui/settings/NetworkActivity.kt",
+        )
+        val offenders = root().walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .filter { file -> file.readText().contains("RecentlyPaidOwnAddresses.reset(") }
+            .map { it.relativeTo(root()).invariantSeparatorsPath }
+            .filter { it !in allowed }
+            .toList()
+        assertEquals("only wipe and network switch clear the list in production", emptyList<String>(), offenders)
     }
 
     @Test

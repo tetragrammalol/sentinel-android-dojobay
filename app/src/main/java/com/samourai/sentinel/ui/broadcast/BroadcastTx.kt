@@ -30,7 +30,6 @@ import com.samourai.sentinel.data.repository.LabelRepository
 import com.samourai.sentinel.databinding.LayoutBroadcastBottomSheetBinding
 import com.samourai.sentinel.ui.SentinelActivity
 import com.samourai.sentinel.ui.collectionDetails.send.PendingDestinationLabel
-import com.samourai.sentinel.ui.collectionDetails.send.RecentlyPaidOwnAddresses
 import com.samourai.sentinel.ui.utils.AndroidUtil
 import com.samourai.sentinel.ui.utils.PermissionResult
 import com.samourai.sentinel.ui.utils.permissionResultOf
@@ -218,16 +217,17 @@ class BroadcastTx : SentinelActivity() {
             model.broadCast().invokeOnCompletion {
                 model.viewModelScope.launch(Dispatchers.Main) {
                     showLoading(false)
-                    if (it == null) {
+                    // The list update lives in BroadcastCompletion so a
+                    // failed push cannot record, and so an already-known
+                    // or timed-out push can record without committing a
+                    // label or showing the success sheet.
+                    val outcome = BroadcastCompletion.onFinished(it, outputScripts)
+                    if (outcome.commitLabelAndShowSuccess) {
                         onBroadcastSuccess?.invoke(hash)
                         // #729 (#644 follow-up): the node accepted the
                         // transaction - the one point a compose label is
                         // finalized. Written only when this transaction
                         // pays the address the open review labelled.
-                        // The paid addresses count as used for the
-                        // fresh-address walk until the next sync shows
-                        // them (nothing stored).
-                        RecentlyPaidOwnAddresses.recordBroadcast(outputScripts)
                         PendingDestinationLabel.commitOnBroadcast(
                             outputScripts, dataBaseScope, labelRepository,
                         )
@@ -239,7 +239,7 @@ class BroadcastTx : SentinelActivity() {
                         // #129: genuine scope teardown, not a broadcast failure -
                         // nothing to report. Pre-de-laundering this arrived as the
                         // laundered cause and toasted "Unable to broadcast".
-                    } else {
+                    } else if (it != null) {
                         Toast.makeText(
                                 applicationContext,
                                 "Unable to broadcast ${it.message}",

@@ -23,15 +23,17 @@ class ComposeLabelCommitPointTest {
         File(root(), relative).also { check(it.isFile) { "missing $relative" } }.readText()
 
     @Test
-    fun `the Broadcast screen commits the label once, only on the success branch`() {
+    fun `the Broadcast screen commits the label once, only on the visible-success branch`() {
         val text = source("com/samourai/sentinel/ui/broadcast/BroadcastTx.kt")
         val call = "PendingDestinationLabel.commitOnBroadcast("
         assertEquals("one hook", 1, Regex(Regex.escape(call)).findAll(text).count())
-        val success = text.indexOf("if (it == null) {")
+        val success = text.indexOf("if (outcome.commitLabelAndShowSuccess) {")
         val failure = text.indexOf("} else if (it is CancellationException)")
         val hook = text.indexOf(call)
-        assertTrue("success branch present", success >= 0 && failure > success)
-        assertTrue("hook sits inside the success branch", hook in (success + 1) until failure)
+        val finished = text.indexOf("BroadcastCompletion.onFinished(")
+        assertTrue("visible-success branch present", success >= 0 && failure > success)
+        assertTrue("completion is classified before the label commit", finished >= 0 && finished < success)
+        assertTrue("hook sits inside the visible-success branch", hook in (success + 1) until failure)
     }
 
     @Test

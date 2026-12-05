@@ -242,7 +242,7 @@ class BroadcastTx : SentinelActivity() {
                     } else if (it != null) {
                         Toast.makeText(
                                 applicationContext,
-                                "Unable to broadcast ${it.message}",
+                                BroadcastCompletion.failureToastMessage(outcome, it),
                                 Toast.LENGTH_LONG
                         ).show()
                     }

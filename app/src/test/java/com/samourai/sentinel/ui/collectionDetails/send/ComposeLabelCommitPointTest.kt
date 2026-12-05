@@ -37,6 +37,22 @@ class ComposeLabelCommitPointTest {
     }
 
     @Test
+    fun `the already-on-the-network toast is only used on the failure branch`() {
+        val text = source("com/samourai/sentinel/ui/broadcast/BroadcastTx.kt")
+        val call = "BroadcastCompletion.failureToastMessage("
+        assertEquals("one toast helper", 1, Regex(Regex.escape(call)).findAll(text).count())
+        val success = text.indexOf("if (outcome.commitLabelAndShowSuccess) {")
+        val failure = text.indexOf("} else if (it != null) {")
+        val hook = text.indexOf(call)
+        assertTrue("failure branch present", success >= 0 && failure > success)
+        assertTrue("toast helper sits in the failure branch", hook in (failure + 1) until text.length)
+        assertTrue(
+            "the old generic toast is not hardcoded on the failure path",
+            "Unable to broadcast \${it.message}" !in text,
+        )
+    }
+
+    @Test
     fun `no address label is written by the compose path`() {
         val doors = listOf("setAddrLabel(", "setOwnComposeAddrLabel(")
         val allowed = setOf(

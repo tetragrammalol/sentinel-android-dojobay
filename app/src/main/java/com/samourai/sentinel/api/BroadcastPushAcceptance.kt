@@ -6,11 +6,14 @@ package com.samourai.sentinel.api
  * recently-paid list is always safe: the worst case is skipping an
  * address the chain already shows as used.
  *
- * Matching is tight on purpose. Reject reasons are matched as whole
- * tokens (for example txn-already-in-mempool). Known Core and Dojo
- * phrases are matched with word boundaries. A loose substring such as
- * "already known" is not used, so a fee or conflict message that
- * happens to contain those words is not treated as a duplicate.
+ * Matching is tight on purpose and is limited to the documented
+ * Bitcoin Core 25-28 sendrawtransaction replies: the reject-reason
+ * tokens txn-already-in-mempool and txn-already-known (whole tokens)
+ * and the human-readable phrases "Transaction already in block chain"
+ * (and close wording variants) and Core 28+ RPC -27 "Transaction
+ * outputs already in utxo set" (word boundaries). A sentence that
+ * merely contains "already in mempool" or "already known" is not
+ * treated as a duplicate.
  */
 internal fun isAlreadyKnownBroadcastMessage(message: String?): Boolean {
     if (message.isNullOrBlank()) return false
@@ -26,7 +29,7 @@ private val ALREADY_KNOWN_TOKENS = listOf(
 )
 
 /**
- * Human-readable replies, including Bitcoin Core's pre-28
+ * Human-readable Core replies, including pre-28
  * "Transaction already in block chain" and Core 28+ RPC -27
  * "Transaction outputs already in utxo set".
  */
@@ -36,9 +39,6 @@ private val ALREADY_KNOWN_PHRASES = listOf(
     "already in blockchain",
     "already in the blockchain",
     "already in utxo set",
-    "already in the mempool",
-    "already in mempool",
-    "transaction already known",
 )
 
 private fun isTokenChar(c: Char): Boolean = c.isLetterOrDigit() || c == '-'

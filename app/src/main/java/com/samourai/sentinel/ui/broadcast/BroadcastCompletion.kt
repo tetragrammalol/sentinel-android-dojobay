@@ -17,12 +17,18 @@ import java.net.SocketTimeoutException
  * request was sent can also mean the node accepted it, so the outputs
  * are recorded (over-skipping an address is always safe). Those two
  * still surface as a failure: a compose label is not committed and
- * the success sheet is not shown. Any other error, and a genuine
- * cancellation, leave the list alone.
+ * the success sheet is not shown. The failure toast for those two
+ * cases tells the user the transaction may already be on the
+ * network. Any other error, and a genuine cancellation, leave the
+ * list alone.
  */
+internal const val BROADCAST_MAY_ALREADY_BE_ON_THE_NETWORK =
+    "The transaction may already be on the network"
+
 internal data class BroadcastCompletionOutcome(
     val recordRecentlyPaid: Boolean,
     val commitLabelAndShowSuccess: Boolean,
+    val mayAlreadyBeOnTheNetwork: Boolean,
 )
 
 internal object BroadcastCompletion {
@@ -32,20 +38,36 @@ internal object BroadcastCompletion {
             return BroadcastCompletionOutcome(
                 recordRecentlyPaid = true,
                 commitLabelAndShowSuccess = true,
+                mayAlreadyBeOnTheNetwork = false,
             )
         }
         if (error is CancellationException) {
             return BroadcastCompletionOutcome(
                 recordRecentlyPaid = false,
                 commitLabelAndShowSuccess = false,
+                mayAlreadyBeOnTheNetwork = false,
             )
         }
-        val record = isAlreadyKnownBroadcastError(error) || isPossiblyAcceptedTimeout(error)
+        val alreadyOrTimedOut =
+            isAlreadyKnownBroadcastError(error) || isPossiblyAcceptedTimeout(error)
         return BroadcastCompletionOutcome(
-            recordRecentlyPaid = record,
+            recordRecentlyPaid = alreadyOrTimedOut,
             commitLabelAndShowSuccess = false,
+            mayAlreadyBeOnTheNetwork = alreadyOrTimedOut,
         )
     }
+
+    /**
+     * The Broadcast screen's failure toast. An already-known or
+     * timed-out push is not a visible success, but the node may
+     * already hold the transaction.
+     */
+    fun failureToastMessage(outcome: BroadcastCompletionOutcome, error: Throwable): String =
+        if (outcome.mayAlreadyBeOnTheNetwork) {
+            BROADCAST_MAY_ALREADY_BE_ON_THE_NETWORK
+        } else {
+            "Unable to broadcast ${error.message}"
+        }
 
     /**
      * Applies the recently-paid list update the Broadcast screen uses

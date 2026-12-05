@@ -44,6 +44,7 @@ class BroadcastCompletionTest {
         val outcome = BroadcastCompletion.onFinished(null, scripts)
         assertTrue(outcome.recordRecentlyPaid)
         assertTrue(outcome.commitLabelAndShowSuccess)
+        assertFalse(outcome.mayAlreadyBeOnTheNetwork)
         assertTrue(held())
         assertEquals(1, RecentlyPaidOwnAddresses.size())
     }
@@ -53,6 +54,11 @@ class BroadcastCompletionTest {
         val outcome = BroadcastCompletion.onFinished(Exception("min relay fee not met"), scripts)
         assertFalse(outcome.recordRecentlyPaid)
         assertFalse(outcome.commitLabelAndShowSuccess)
+        assertFalse(outcome.mayAlreadyBeOnTheNetwork)
+        assertEquals(
+            "Unable to broadcast min relay fee not met",
+            BroadcastCompletion.failureToastMessage(outcome, Exception("min relay fee not met")),
+        )
         assertFalse(held())
         assertEquals(0, RecentlyPaidOwnAddresses.size())
     }
@@ -62,6 +68,7 @@ class BroadcastCompletionTest {
         val outcome = BroadcastCompletion.onFinished(CancellationException("scope closed"), scripts)
         assertFalse(outcome.recordRecentlyPaid)
         assertFalse(outcome.commitLabelAndShowSuccess)
+        assertFalse(outcome.mayAlreadyBeOnTheNetwork)
         assertEquals(0, RecentlyPaidOwnAddresses.size())
     }
 
@@ -71,14 +78,25 @@ class BroadcastCompletionTest {
         val outcome = BroadcastCompletion.onFinished(error, scripts)
         assertTrue(outcome.recordRecentlyPaid)
         assertFalse(outcome.commitLabelAndShowSuccess)
+        assertTrue(outcome.mayAlreadyBeOnTheNetwork)
+        assertEquals(
+            BROADCAST_MAY_ALREADY_BE_ON_THE_NETWORK,
+            BroadcastCompletion.failureToastMessage(outcome, error),
+        )
         assertTrue(held())
     }
 
     @Test
     fun `an already-known message on a plain Exception still records and does not commit a label`() {
-        val outcome = BroadcastCompletion.onFinished(Exception("txn-already-in-mempool"), scripts)
+        val error = Exception("txn-already-in-mempool")
+        val outcome = BroadcastCompletion.onFinished(error, scripts)
         assertTrue(outcome.recordRecentlyPaid)
         assertFalse(outcome.commitLabelAndShowSuccess)
+        assertTrue(outcome.mayAlreadyBeOnTheNetwork)
+        assertEquals(
+            BROADCAST_MAY_ALREADY_BE_ON_THE_NETWORK,
+            BroadcastCompletion.failureToastMessage(outcome, error),
+        )
         assertTrue(held())
     }
 
@@ -91,6 +109,7 @@ class BroadcastCompletionTest {
         val outcome = BroadcastCompletion.onFinished(wrapped, scripts)
         assertTrue(outcome.recordRecentlyPaid)
         assertFalse(outcome.commitLabelAndShowSuccess)
+        assertTrue(outcome.mayAlreadyBeOnTheNetwork)
         assertTrue(held())
     }
 
@@ -101,14 +120,21 @@ class BroadcastCompletionTest {
         val outcome = BroadcastCompletion.onFinished(cancelled, scripts)
         assertFalse(outcome.recordRecentlyPaid)
         assertFalse(outcome.commitLabelAndShowSuccess)
+        assertFalse(outcome.mayAlreadyBeOnTheNetwork)
         assertEquals(0, RecentlyPaidOwnAddresses.size())
     }
 
     @Test
     fun `a timed-out broadcast records the outputs but is not a visible success`() {
-        val outcome = BroadcastCompletion.onFinished(SocketTimeoutException("timeout"), scripts)
+        val timedOut = SocketTimeoutException("timeout")
+        val outcome = BroadcastCompletion.onFinished(timedOut, scripts)
         assertTrue(outcome.recordRecentlyPaid)
         assertFalse(outcome.commitLabelAndShowSuccess)
+        assertTrue(outcome.mayAlreadyBeOnTheNetwork)
+        assertEquals(
+            BROADCAST_MAY_ALREADY_BE_ON_THE_NETWORK,
+            BroadcastCompletion.failureToastMessage(outcome, timedOut),
+        )
         assertTrue(held())
     }
 
@@ -118,6 +144,7 @@ class BroadcastCompletionTest {
         val outcome = BroadcastCompletion.onFinished(wrapped, scripts)
         assertTrue(outcome.recordRecentlyPaid)
         assertFalse(outcome.commitLabelAndShowSuccess)
+        assertTrue(outcome.mayAlreadyBeOnTheNetwork)
         assertTrue(held())
     }
 
@@ -126,12 +153,14 @@ class BroadcastCompletionTest {
         val timed = BroadcastCompletion.onFinished(InterruptedIOException("timeout"), scripts)
         assertTrue(timed.recordRecentlyPaid)
         assertFalse(timed.commitLabelAndShowSuccess)
+        assertTrue(timed.mayAlreadyBeOnTheNetwork)
         assertTrue(held())
 
         RecentlyPaidOwnAddresses.reset()
         val bare = BroadcastCompletion.onFinished(InterruptedIOException("sleep interrupted"), scripts)
         assertFalse(bare.recordRecentlyPaid)
         assertFalse(bare.commitLabelAndShowSuccess)
+        assertFalse(bare.mayAlreadyBeOnTheNetwork)
         assertEquals(0, RecentlyPaidOwnAddresses.size())
     }
 
@@ -148,7 +177,12 @@ class BroadcastCompletionTest {
             val outcome = BroadcastCompletion.onFinished(error, scripts)
             assertFalse(error.toString(), outcome.recordRecentlyPaid)
             assertFalse(error.toString(), outcome.commitLabelAndShowSuccess)
+            assertFalse(error.toString(), outcome.mayAlreadyBeOnTheNetwork)
             assertEquals(error.toString(), 0, RecentlyPaidOwnAddresses.size())
+            assertTrue(
+                error.toString(),
+                BroadcastCompletion.failureToastMessage(outcome, error).startsWith("Unable to broadcast "),
+            )
         }
     }
 }

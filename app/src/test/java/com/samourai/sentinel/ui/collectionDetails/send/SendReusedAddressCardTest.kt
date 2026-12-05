@@ -366,7 +366,7 @@ class SendReusedAddressCardTest {
         assertEquals(View.VISIBLE, b.destinationFreshnessNote.visibility)
         val text = b.destinationFreshnessNote.text.toString()
         assertTrue(text, text.startsWith("Sentinel couldn't confirm this address is unused yet: Desktop has not synced since the app started. Last synced: "))
-        assertTrue(text, !text.contains("never"))
+        assertTrue("nothing was proven in this process, so the time is never", text.endsWith("Last synced: never."))
         assertEquals("the pick still lands, advice only", receiveAt(deposit.pubKey, 12), b.btcAddress.text.toString())
         // the toast never says "confirmed, unused" next to a note that says it could not be
         assertEquals(
@@ -435,7 +435,7 @@ class SendReusedAddressCardTest {
         // picker's collection, the note the form holds
         val diagram = reviewWithBuilder(fragment, picked, outside)
         assertEquals(
-            listOf(FreshnessNote(FreshnessState.NOT_SYNCED, "Desktop", 1_764_900_000_000L)),
+            listOf(FreshnessNote(FreshnessState.NOT_SYNCED, "Desktop", 0L)),
             diagram.unconfirmedFreshness,
         )
         val sheet = b.fragmentBroadcastTx
@@ -553,18 +553,16 @@ class SendReusedAddressCardTest {
         seedHistory(used)
         typeTo(b, used)
         waitUntil { cardShown(b) }
-        fun announcements() = a11y.sentAccessibilityEvents.filter {
-            it.eventType == android.view.accessibility.AccessibilityEvent.TYPE_ANNOUNCEMENT
-        }
-        val first = announcements()
-        assertEquals(1, first.size)
-        assertTrue(first.single().text.toString(), first.single().text.toString().contains("received funds before"))
-        // a sync starts and ends under the open card: the same card, no second announcement
+        val announcement = b.reusedAddressAnnouncement
+        assertEquals(android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE, announcement.accessibilityLiveRegion)
+        val firstText = announcement.text.toString()
+        assertTrue(firstText, firstText.contains("received funds before"))
+        // a sync starts and ends under the open card: the announcement is not rewritten
         SyncStateBus.syncState.value = SyncState.Syncing(0, 1)
         idle()
         SyncStateBus.syncState.value = SyncState.Success(System.currentTimeMillis())
         waitUntil { false }
-        assertEquals(1, announcements().size)
+        assertEquals("a refresh in place does not rewrite the announcement", firstText, announcement.text.toString())
     }
 
     private fun fragmentContext(): android.content.Context = ApplicationProvider.getApplicationContext()

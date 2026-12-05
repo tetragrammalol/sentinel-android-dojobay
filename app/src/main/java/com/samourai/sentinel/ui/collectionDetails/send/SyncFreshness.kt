@@ -95,13 +95,15 @@ internal fun currentFreshnessState(pubKeys: Collection<String>): FreshnessState 
 
 /**
  * The last time a sync was PROVEN for [pubKeys] in this process (the
- * oldest of them), else [storedFallback], the collection's stored
- * refresh time from the previous session. A round that applied an
- * answer but could not prove its outcome never moves this time.
+ * oldest of them), or 0 when any key has not been proven in this
+ * process (including after an unproven first round, or after a
+ * restart). The collection's stored refresh time is never used: an
+ * unproven round writes that time, and the note would then show it
+ * as the last sync. 0 is shown as "never".
  */
-internal fun lastGoodSyncOf(pubKeys: Collection<String>, storedFallback: Long): Long {
+internal fun lastGoodSyncOf(pubKeys: Collection<String>): Long {
     val times = pubKeys.map { PubSyncHealth.syncedAtMillis(it) }
-    return if (times.isNotEmpty() && times.all { it != null }) times.minOf { it!! } else storedFallback
+    return if (times.isNotEmpty() && times.all { it != null }) times.minOf { it!! } else 0L
 }
 
 /**
@@ -116,8 +118,8 @@ internal fun worseFreshness(a: FreshnessState, b: FreshnessState): FreshnessStat
 /**
  * What the screen says: [state] (never CONFIRMED), the collection it
  * is about, and the last time that collection synced ([lastGoodSync],
- * 0 for never; see [lastGoodSyncOf]: a time proven in this process, else
- * the stored time, which after a restart is the previous session's).
+ * 0 for never; see [lastGoodSyncOf]: a time proven in this process,
+ * otherwise never, never a stored time an unproven round may have written).
  */
 internal data class FreshnessNote(
     val state: FreshnessState,

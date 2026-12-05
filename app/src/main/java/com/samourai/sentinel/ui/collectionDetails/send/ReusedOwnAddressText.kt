@@ -108,10 +108,11 @@ internal fun renderReuseCard(binding: FragmentSpendBinding, card: SendViewModel.
     binding.reusedAddressSyncNote.visibility = if (sync == null) View.GONE else View.VISIBLE
     root.visibility = View.VISIBLE
     if (appearing) {
-        // TalkBack: a card that appears under the field is said out loud
-        // once. A refresh in place (a sync started or ended) is not.
-        root.announceForAccessibility(
+        // TalkBack: the announcement view is a polite live region.
+        // Its text is set only when the card appears, so a refresh in
+        // place (a sync started or ended) is not spoken again. This
+        // replaces announceForAccessibility, which is deprecated.
+        binding.reusedAddressAnnouncement.text =
             ctx.getString(R.string.send_reuse_title) + ". " + binding.reusedAddressBody.text
-        )
     }
 }

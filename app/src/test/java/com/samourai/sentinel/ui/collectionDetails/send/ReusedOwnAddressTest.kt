@@ -77,6 +77,7 @@ class ReusedOwnAddressTest {
         incomplete: Set<String> = emptySet(),
         unsynced: Set<String> = emptySet(),
         syncing: Boolean = false,
+        lastSyncOf: (Collection<String>) -> Long = { 0L },
     ): ReusedOwnAddress? {
         val script = scriptForAddress(address, main)
         val matches = identifyOwnOutputs(listOf(script), collections, main, false)[ownScriptKey(script)].orEmpty()
@@ -93,6 +94,7 @@ class ReusedOwnAddressTest {
                     hasSynced = { it !in unsynced },
                 )
             },
+            lastSyncOf = lastSyncOf,
         )
     }
 
@@ -248,7 +250,7 @@ class ReusedOwnAddressTest {
     @Test
     fun `a failed last sync keeps the swap and carries the last good sync time`() {
         val c = collection("s", "Savings", pub(deposit84, AddressTypes.BIP84, receive = 10), lastRefreshed = 1_764_000_000_000L)
-        val v = verdict(bip84(deposit84, 0, 2), listOf(c), failed = setOf(deposit84))!!
+        val v = verdict(bip84(deposit84, 0, 2), listOf(c), failed = setOf(deposit84), lastSyncOf = { 1_764_000_000_000L })!!
         assertEquals(FreshnessState.FAILED, v.freshness)
         assertEquals(1_764_000_000_000L, v.lastGoodSync)
         assertNotNull("the swap stays available", v.target)

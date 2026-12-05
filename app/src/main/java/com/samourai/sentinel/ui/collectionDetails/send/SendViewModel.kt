@@ -1435,7 +1435,7 @@ class SendViewModel : ViewModel() {
             isLabelled = { it in labelled },
             isRecentlyPaid = { RecentlyPaidOwnAddresses.containsAddress(network, it, params) },
             syncStateOf = { currentFreshnessState(it) },
-            lastSyncOf = { keys, stored -> lastGoodSyncOf(keys, stored) },
+            lastSyncOf = { lastGoodSyncOf(it) },
         )
     }
 
@@ -1676,7 +1676,7 @@ class SendViewModel : ViewModel() {
         // L5: the walk's address must pay the script an independent
         // derivation puts at the same index - bytes, not strings.
         val verified = walk is FreshWalk.Found &&
-            walkAddressMatches(walk.address, pub.pubKey, pub.type, walk.index)
+            walkAddressVerified(walk.address, pub, walk.index)
         return walk to verified
     }
 
@@ -1767,7 +1767,7 @@ class SendViewModel : ViewModel() {
                             )
                             _destinationFreshness.value = freshnessNoteFor(
                                 state, collection?.collectionLabel.orEmpty(),
-                                lastGoodSyncOf(pubKeys, collection?.lastRefreshed ?: 0L),
+                                lastGoodSyncOf(pubKeys),
                             )
                         }
                         warmOwnOutputScan(found.address)
@@ -1778,18 +1778,34 @@ class SendViewModel : ViewModel() {
                         // The walk found an address the re-derivation does
                         // not reproduce. Refuse - never hand out an
                         // unmatched pair.
-                        destination = Destination.Own(collectionId, pub.pubKey, walk.address, false)
-                        _reusedAddress.value = null
-                        _destinationNotice.value = R.string.send_destination_unverified
+                        if (expected != null) {
+                            // A swap must leave the typed address untouched
+                            // and re-preview the card, the same as a preview
+                            // that moved on.
+                            _destinationNotice.value = R.string.send_destination_unverified
+                            refreshReuseCard()
+                        } else {
+                            destination = Destination.Own(collectionId, pub.pubKey, walk.address, false)
+                            _reusedAddress.value = null
+                            _destinationNotice.value = R.string.send_destination_unverified
+                        }
                     }
                     else -> {
                         destinationWalkedIndex = null
-                        destination = Destination.External("")
-                        // #635: the walk refused - the stale typed address must not
-                        // survive as the compose destination behind a cleared field.
-                        address = ""
-                        _reusedAddress.value = null
-                        _destinationNotice.value = R.string.send_destination_none_fresh
+                        if (expected != null) {
+                            // A swap that finds no fresh address keeps To
+                            // as typed; the card re-reads and shows its
+                            // no-fresh-address state.
+                            _destinationNotice.value = R.string.send_destination_none_fresh
+                            refreshReuseCard()
+                        } else {
+                            destination = Destination.External("")
+                            // #635: the walk refused - the stale typed address must not
+                            // survive as the compose destination behind a cleared field.
+                            address = ""
+                            _reusedAddress.value = null
+                            _destinationNotice.value = R.string.send_destination_none_fresh
+                        }
                     }
                 }
                 prepareSpend()
@@ -1805,6 +1821,15 @@ class SendViewModel : ViewModel() {
     @VisibleForTesting
     internal var walkFreshnessState: (Collection<String>) -> FreshnessState =
         { currentFreshnessState(it) }
+
+    /**
+     * Whether a walk's address matches an independent derivation at
+     * the same index. A seam so a test can play a derivation that
+     * does not reproduce the walk's address.
+     */
+    @VisibleForTesting
+    internal var walkAddressVerified: (String, PubKeyModel, Int) -> Boolean =
+        { address, pub, index -> walkAddressMatches(address, pub.pubKey, pub.type, index) }
 
     private fun clearOwnFreshness() {
         ownWalkRecord = null
@@ -1829,7 +1854,7 @@ class SendViewModel : ViewModel() {
         }
         val collection = readOwnOutputCollections().firstOrNull { it.id == record.collectionId }
         val label = collection?.collectionLabel.orEmpty()
-        val lastSync = lastGoodSyncOf(record.pubKeys, collection?.lastRefreshed ?: 0L)
+        val lastSync = lastGoodSyncOf(record.pubKeys)
         val state = currentFreshnessState(record.pubKeys)
         if (state != FreshnessState.CONFIRMED) {
             _destinationFreshness.value = freshnessNoteFor(state, label, lastSync)

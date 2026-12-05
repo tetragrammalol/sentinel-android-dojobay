@@ -131,19 +131,19 @@ class SyncFreshnessTest {
     }
 
     @Test
-    fun `the last good sync is the oldest proven time when every key has one, else the stored time`() {
+    fun `the last good sync is the oldest proven time when every key has one, else never`() {
         PubSyncHealth.markSynced("a", 300L, incompleteHistory = false)
         PubSyncHealth.markSynced("b", 200L, incompleteHistory = true)
-        assertEquals(200L, lastGoodSyncOf(listOf("a", "b"), storedFallback = 999L))
-        assertEquals("a key with no proven sync falls back to the stored time", 999L, lastGoodSyncOf(listOf("a", "c"), 999L))
-        assertEquals(999L, lastGoodSyncOf(emptyList(), 999L))
+        assertEquals(200L, lastGoodSyncOf(listOf("a", "b")))
+        assertEquals("a key with no proven sync is never, not a stored time", 0L, lastGoodSyncOf(listOf("a", "c")))
+        assertEquals(0L, lastGoodSyncOf(emptyList()))
     }
 
     @Test
     fun `an unproven round leaves the last good sync where it was`() {
         PubSyncHealth.markSynced("a", 300L, incompleteHistory = false)
         PubSyncHealth.markUnconfirmed("a")
-        assertEquals(300L, lastGoodSyncOf(listOf("a"), 999L))
+        assertEquals(300L, lastGoodSyncOf(listOf("a")))
         assertTrue(PubSyncHealth.hasIncompleteHistory("a"))
     }
 

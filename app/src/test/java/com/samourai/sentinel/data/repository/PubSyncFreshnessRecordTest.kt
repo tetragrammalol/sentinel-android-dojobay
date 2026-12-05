@@ -21,7 +21,10 @@ import java.io.File
 import java.net.InetAddress
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executor
+import com.samourai.sentinel.ui.collectionDetails.send.lastGoodSyncOf
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -75,6 +78,10 @@ class PubSyncFreshnessRecordTest {
     @Volatile
     private var failUtxoSave = false
 
+    /** Cancel the round as the tx reconcile starts. */
+    @Volatile
+    private var cancelOnTxSave = false
+
     @Before
     fun setUp() {
         server = MockWebServer()
@@ -113,6 +120,7 @@ class PubSyncFreshnessRecordTest {
                                 txs: List<Tx>,
                                 keepHashes: Collection<String>,
                             ) {
+                                if (cancelOnTxSave) throw CancellationException("round cancelled")
                                 if (failTxSave) throw IllegalStateException("disk full")
                                 real.upsertCollectionTx(collectionID, txs, keepHashes)
                             }
@@ -149,6 +157,7 @@ class PubSyncFreshnessRecordTest {
         queryHook = {}
         failTxSave = false
         failUtxoSave = false
+        cancelOnTxSave = false
     }
 
     /** Per-test unwind: the server, the Room instance, and Koin's graph. */
@@ -369,6 +378,46 @@ class PubSyncFreshnessRecordTest {
         assertEquals(FreshnessState.NOT_SYNCED, state("xpub-a"))
         testnet = false
         assertEquals(FreshnessState.CONFIRMED, state("xpub-a"))
+    }
+
+
+    @Test(timeout = 60_000)
+    fun `an unproven first round does not show its own time as the last sync`() {
+        // x's PoC: first round after launch is 200 with no txs and no fee table.
+        // lastRefreshed may move (that write is pre-existing), but the note's
+        // time must not: movedToNow is false, and the shown time is never.
+        val collection = seedCollection("first", "xpub-a")
+        val before = System.currentTimeMillis()
+        server.dispatcher = dojo(wallet = { notAWalletRound() })
+        round(collection.id)
+        assertEquals(FreshnessState.INCOMPLETE, state("xpub-a"))
+        assertEquals(null, PubSyncHealth.syncedAtMillis("xpub-a"))
+        val shown = lastGoodSyncOf(listOf("xpub-a"))
+        val movedToNow = shown >= before
+        assertTrue("movedToNow must be false (shown=$shown)", !movedToNow)
+        assertEquals(0L, shown)
+    }
+
+    @Test(timeout = 60_000)
+    fun `a cancelled round leaves the pubs unconfirmed and still cancels`() {
+        val collection = seedTwo()
+        server.dispatcher = dojo(wallet = { path -> healthy(pub = pubOf(path), fees = true) })
+        round(collection.id)
+        assertEquals(FreshnessState.CONFIRMED, state("xpub-a", "xpub-b"))
+        val provenA = PubSyncHealth.syncedAtMillis("xpub-a")
+        val provenB = PubSyncHealth.syncedAtMillis("xpub-b")
+        assertTrue(provenA != null && provenB != null)
+        cancelOnTxSave = true
+        val thrown = runBlocking {
+            val job = launch(Dispatchers.IO) { repo.fetchFromServer(collection.id) }
+            job.join()
+            job
+        }
+        assertTrue("the cancellation still propagates", thrown.isCancelled)
+        assertEquals(FreshnessState.INCOMPLETE, state("xpub-a"))
+        assertEquals(FreshnessState.INCOMPLETE, state("xpub-b"))
+        assertEquals(provenA, PubSyncHealth.syncedAtMillis("xpub-a"))
+        assertEquals(provenB, PubSyncHealth.syncedAtMillis("xpub-b"))
     }
 
     private fun seedCollection(label: String, pubKey: String): PubKeyCollection {

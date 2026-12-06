@@ -2,6 +2,7 @@ package com.samourai.sentinel.tor
 
 import android.app.Application
 import com.samourai.sentinel.BuildConfig
+import com.samourai.sentinel.core.DojoContact
 import com.samourai.sentinel.core.DojoReachability
 import android.os.Handler
 import android.os.Looper
@@ -104,12 +105,31 @@ object SentinelTorManager {
 
     init {
         // A transport failure after Renew's settle asks for one cheap restart.
-        DojoReachability.subscribe { contact ->
-            if (renewEscalation.onContact(contact)) {
-                debugLiveness("renew escalation: transport failure after settle, cheap restart")
-                restartForRecovery("renew-stale-onion")
-            }
+        // The dispatched snapshot can lag behind current when notifySeq is
+        // not atomic with the callback (#779). Always read current, so a
+        // stale Unreachable cannot start a cheap restart after a newer
+        // Reachable has already landed.
+        DojoReachability.subscribe(::onDojoReachability)
+    }
+
+    /**
+     * [snapshot] is ignored: [DojoReachability.current] is authoritative.
+     * Tests hand a stale snapshot to pin that this path still reads current.
+     */
+    internal fun onDojoReachability(@Suppress("UNUSED_PARAMETER") snapshot: DojoContact) {
+        if (renewEscalation.onContact(DojoReachability.current)) {
+            debugLiveness("renew escalation: transport failure after settle, cheap restart")
+            restartForRecovery("renew-stale-onion")
         }
+    }
+
+    /** Tests arm the post-Renew watch without a real NEWNYM. */
+    internal fun armRenewEscalation() {
+        renewEscalation.arm()
+    }
+
+    internal fun disarmRenewEscalation() {
+        renewEscalation.disarm()
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

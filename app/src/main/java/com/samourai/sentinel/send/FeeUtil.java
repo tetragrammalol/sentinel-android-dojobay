@@ -25,17 +25,18 @@ public class FeeUtil extends com.samourai.wallet.util.FeeUtil {
     private static final int ESTIMATED_INPUT_LEN_P2SH_P2WPKH = 108; // p2sh, includes segwit discount (ex: 146)
     private static final int ESTIMATED_INPUT_LEN_P2WPKH = 85;       // bech32, p2wpkh
     /**
-     * #722: the flat size every output was counted at, and still is for
-     * P2WPKH, P2SH and P2PKH so those estimates do not move. The serialized
-     * sizes are 31, 32 and 34 vB (8 value + 1 length + 22, 23 or 25 script).
+     * The size of an output whose type is not known (the count-based
+     * estimators below, which no send path uses any more): the largest
+     * non-witness output, P2PKH. #722: the send and sweep paths size each
+     * output by its own script with [estimatedOutputLen] instead.
      */
-    private static final int ESTIMATED_OUTPUT_LEN = 33;
+    private static final int ESTIMATED_OUTPUT_LEN = 34;
 
     /**
-     * #722: a 32-byte witness program (P2WSH, P2TR) serializes as
-     * 8 value + 1 script length + 34 script = 43 vB.
+     * #722: the size counted for an output with no script to read, the
+     * largest standard output (P2WSH, P2TR), so it can never undershoot.
      */
-    public static final int ESTIMATED_OUTPUT_LEN_WITNESS_32 = 43;
+    private static final int ESTIMATED_OUTPUT_LEN_UNKNOWN = 43;
 
     private static SuggestedFee suggestedFee = null;
     private static SuggestedFee highFee = null;
@@ -180,25 +181,22 @@ public class FeeUtil extends com.samourai.wallet.util.FeeUtil {
         for (final byte[] script : outputScripts) {
             outputsLen += estimatedOutputLen(script);
         }
-        return outputsLen + estimatedSizeByOutputKind(inputsP2PKH, inputsP2SHP2WPKH, inputsP2WPKH, 0, 0);
+        return outputsLen + inputsAndOverhead(inputsP2PKH, inputsP2SHP2WPKH, inputsP2WPKH);
     }
 
     /**
-     * #722: whether [script] is a 32-byte witness program: OP_0 (P2WSH),
-     * OP_1 (P2TR) or any later version, then a 32-byte push.
+     * #722: the serialized size of one output with this [script], in vB:
+     * 8 (value) + the script length as a compact size + the script. That is
+     * P2WPKH 31, P2SH 32, P2PKH 34 and the 32-byte witness programs
+     * (P2WSH, P2TR) 43. A null or empty script counts as 43.
      */
-    public static boolean isWitness32Script(final byte[] script) {
-        if (script == null || script.length != 34) {
-            return false;
-        }
-        final int version = script[0] & 0xff;
-        final boolean versionOpcode = version == 0x00 || (version >= 0x51 && version <= 0x60);
-        return versionOpcode && script[1] == 0x20;
-    }
-
-    /** #722: the size of one output with this [script], in vB. */
     public static int estimatedOutputLen(final byte[] script) {
-        return isWitness32Script(script) ? ESTIMATED_OUTPUT_LEN_WITNESS_32 : ESTIMATED_OUTPUT_LEN;
+        if (script == null || script.length == 0) {
+            return ESTIMATED_OUTPUT_LEN_UNKNOWN;
+        }
+        final int length = script.length;
+        final int lengthPrefix = length < 0xfd ? 1 : (length <= 0xffff ? 3 : 5);
+        return 8 + lengthPrefix + length;
     }
 
     public int estimatedSize(int inputs, int outputs)   {
@@ -210,15 +208,12 @@ public class FeeUtil extends com.samourai.wallet.util.FeeUtil {
     }
 
     public int estimatedSizeSegwit(int inputsP2PKH, int inputsP2SHP2WPKH, int inputsP2WPKH, int outputs)   {
-        return estimatedSizeByOutputKind(inputsP2PKH, inputsP2SHP2WPKH, inputsP2WPKH, outputs, 0);
+        return (outputs * ESTIMATED_OUTPUT_LEN) + inputsAndOverhead(inputsP2PKH, inputsP2SHP2WPKH, inputsP2WPKH);
     }
 
-    /**
-     * #722: [outputsStandard] are counted at the flat 33 vB, [outputsWitness32]
-     * (P2WSH, P2TR) at 43 vB. The input terms are unchanged.
-     */
-    public int estimatedSizeByOutputKind(int inputsP2PKH, int inputsP2SHP2WPKH, int inputsP2WPKH, int outputsStandard, int outputsWitness32)   {
-        return (outputsStandard * ESTIMATED_OUTPUT_LEN) + (outputsWitness32 * ESTIMATED_OUTPUT_LEN_WITNESS_32) + (inputsP2PKH * ESTIMATED_INPUT_LEN_P2PKH) + (inputsP2SHP2WPKH * ESTIMATED_INPUT_LEN_P2SH_P2WPKH) + (inputsP2WPKH * ESTIMATED_INPUT_LEN_P2WPKH) + inputsP2PKH + inputsP2SHP2WPKH + inputsP2WPKH + 8 + 1 + 1;
+    /** The inputs and the 10 vB of fixed transaction overhead. Input sizes are padded and unchanged. */
+    private int inputsAndOverhead(int inputsP2PKH, int inputsP2SHP2WPKH, int inputsP2WPKH)   {
+        return (inputsP2PKH * ESTIMATED_INPUT_LEN_P2PKH) + (inputsP2SHP2WPKH * ESTIMATED_INPUT_LEN_P2SH_P2WPKH) + (inputsP2WPKH * ESTIMATED_INPUT_LEN_P2WPKH) + inputsP2PKH + inputsP2SHP2WPKH + inputsP2WPKH + 8 + 1 + 1;
     }
 
     public BigInteger estimatedFee(int inputs, int outputs, BigInteger feePerKb)   {
@@ -226,14 +221,21 @@ public class FeeUtil extends com.samourai.wallet.util.FeeUtil {
         return calculateFee(size, feePerKb);
     }
 
+    /**
+     * The fee for [txSize] vB at [feePerKb] sat per 1000 vB, rounded up so
+     * it is never below size x rate (#722: it used to truncate a double
+     * and could land a sat under). A rate under 1 sat/vB is raised to
+     * the size plus 5%, as before.
+     */
     public BigInteger calculateFee(int txSize, BigInteger feePerKb)   {
-        double fee = ((double)txSize / 1000.0 ) * feePerKb.doubleValue();
-        if(Math.ceil(fee) < (double)txSize)    {
+        final BigInteger size = BigInteger.valueOf(txSize);
+        final BigInteger fee = feePerKb.multiply(size).add(BigInteger.valueOf(999L)).divide(BigInteger.valueOf(1000L));
+        if(fee.compareTo(size) < 0)    {
             Timber.d("adjusted fee:" + BigInteger.valueOf((long)(txSize + (txSize / 20))).longValue());
             return BigInteger.valueOf((long)(txSize + (txSize / 20)));
         }
         else    {
-            return BigInteger.valueOf((long)fee);
+            return fee;
         }
     }
 

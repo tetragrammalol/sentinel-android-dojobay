@@ -56,9 +56,9 @@ import java.math.BigInteger
 import java.net.InetAddress
 
 /**
- * #722: the fee counts every output by its own script type. A P2TR or P2WSH
- * output serializes at 43 vB, the other types stay at the flat 33 vB they
- * always had. These tests go through [TransactionComposer.compose], the same
+ * #722: the fee counts every output by its own script type, at its serialized
+ * size: P2WPKH 31, P2SH 32, P2PKH 34, P2TR and P2WSH 43 vB. These tests go
+ * through [TransactionComposer.compose], the same
  * path the Send screen uses, with a funded P2WPKH coin at 1 sat/vB, so the
  * reported fee in sats is the estimated size in vB:
  * one P2WPKH input (85 + 1) + 10 overhead = 96, plus the outputs.
@@ -82,42 +82,40 @@ class OutputTypeFeeTest {
     }
 
     @Test
-    fun aP2wpkhPaymentKeepsTheEstimateItAlwaysHad() {
-        // 96 + 33 payment + 33 change: the figure before #722, so existing
-        // sends do not move.
+    fun aP2wpkhPaymentIsCountedAt31vB() {
+        // 96 + 31 payment + 31 change
         val done = composeTo(P2WPKH, 50_000L)
-        assertEquals(162L, done.fee)
+        assertEquals(158L, done.fee)
         assertShape(done, P2WPKH_SCRIPT_LEN)
     }
 
     @Test
     fun aTaprootPaymentIsCountedAt43vB() {
         val done = composeTo(P2TR, 50_000L)
-        assertEquals("96 + 43 + 33", 172L, done.fee)
+        assertEquals("96 + 43 + 31", 170L, done.fee)
         assertShape(done, 34)
-        assertTrue(FeeUtil.isWitness32Script(done.paymentScript()))
         assertEquals(0x51, done.paymentScript()[0].toInt() and 0xff)
     }
 
     @Test
     fun aP2wshPaymentIsCountedAt43vB() {
         val done = composeTo(P2WSH, 50_000L)
-        assertEquals("96 + 43 + 33", 172L, done.fee)
+        assertEquals("96 + 43 + 31", 170L, done.fee)
         assertShape(done, 34)
         assertEquals(0x00, done.paymentScript()[0].toInt() and 0xff)
     }
 
     @Test
-    fun aP2shPaymentKeepsTheFlatSize() {
+    fun aP2shPaymentIsCountedAt32vB() {
         val done = composeTo(P2SH, 50_000L)
-        assertEquals(162L, done.fee)
+        assertEquals("96 + 32 + 31", 159L, done.fee)
         assertShape(done, 23)
     }
 
     @Test
-    fun aP2pkhPaymentKeepsTheFlatSize() {
+    fun aP2pkhPaymentIsCountedAt34vB() {
         val done = composeTo(P2PKH, 50_000L)
-        assertEquals(162L, done.fee)
+        assertEquals("96 + 34 + 31", 161L, done.fee)
         assertShape(done, 25)
     }
 
@@ -125,10 +123,13 @@ class OutputTypeFeeTest {
     fun aSpendAllCountsOnlyThePaymentOutput() {
         // No change output: 96 + the one payment.
         val coin = wallet.funded(value = 1_000_000L, index = 0)
-        assertEquals(129L, composeTo(P2WPKH, coin.utxo.value!!, listOf(coin)).fee)
-        assertEquals(139L, composeTo(P2TR, coin.utxo.value!!, listOf(coin)).fee)
-        assertEquals(139L, composeTo(P2WSH, coin.utxo.value!!, listOf(coin)).fee)
-        val taproot = composeTo(P2TR, coin.utxo.value!!, listOf(coin))
+        val sats = coin.utxo.value!!
+        assertEquals(127L, composeTo(P2WPKH, sats, listOf(coin)).fee)
+        assertEquals(128L, composeTo(P2SH, sats, listOf(coin)).fee)
+        assertEquals(130L, composeTo(P2PKH, sats, listOf(coin)).fee)
+        assertEquals(139L, composeTo(P2TR, sats, listOf(coin)).fee)
+        assertEquals(139L, composeTo(P2WSH, sats, listOf(coin)).fee)
+        val taproot = composeTo(P2TR, sats, listOf(coin))
         assertEquals(1, taproot.tx.outputs.size)
         assertEquals(1_000_000L - 139L, taproot.tx.getOutput(0).value.value)
     }
@@ -143,41 +144,42 @@ class OutputTypeFeeTest {
     }
 
     @Test
-    fun theFeeScalesWithTheRateOnTheWiderOutput() {
+    fun theFeeIsExactlyTheSizeTimesTheRate() {
         val suggested = SuggestedFee()
         suggested.defaultPerKB = BigInteger.valueOf(5000L)
         FeeUtil.getInstance().suggestedFee = suggested
-        // calculateFee truncates a double, so a figure can land one sat
-        // under size * rate (existing behaviour); compare within that sat.
-        assertEquals(162.0 * 5, composeTo(P2WPKH, 50_000L).fee.toDouble(), 1.0)
-        assertEquals(172.0 * 5, composeTo(P2TR, 50_000L).fee.toDouble(), 1.0)
+        assertEquals(158L * 5, composeTo(P2WPKH, 50_000L).fee)
+        assertEquals(170L * 5, composeTo(P2TR, 50_000L).fee)
+        // a fractional rate rounds up to the sat: 1.06 sat/vB on 170 vB is 180.2
+        suggested.defaultPerKB = BigInteger.valueOf(1060L)
+        assertEquals(181L, composeTo(P2TR, 50_000L).fee)
     }
 
     @Test
     fun coinSelectionUsesTheWiderFeeToo() {
-        // A coin that covers amount + dust + the 162 vB fee but not the 172 vB
+        // A coin that covers amount + dust + the 158 vB fee but not the 170 vB
         // one. For a Taproot payment it used to be picked, then failed with
-        // "Change is dust 2" once the real fee came out 10 sats higher.
+        // "Change is dust 2" once the real fee came out higher.
         val amount = 50_000L
-        val tight = wallet.funded(value = amount + 546L + 162L, index = 0)
+        val tight = wallet.funded(value = amount + 546L + 158L, index = 0)
         val roomy = wallet.funded(value = 1_000_000L, index = 1)
         val pool = listOf(tight, roomy)
 
         val standard = composeTo(P2WPKH, amount, pool)
         assertEquals(1, standard.tx.inputs.size)
-        assertEquals(162L, standard.fee)
+        assertEquals(158L, standard.fee)
         assertEquals(
             "the tight coin pays the standard output",
-            tight.utxo.value!! - amount - 162L,
+            tight.utxo.value!! - amount - 158L,
             standard.tx.outputs.first { !it.scriptBytes.contentEquals(scriptOf(P2WPKH)) }.value.value
         )
 
         val taproot = composeTo(P2TR, amount, pool)
         assertEquals(1, taproot.tx.inputs.size)
-        assertEquals(172L, taproot.fee)
+        assertEquals(170L, taproot.fee)
         assertEquals(
             "the Taproot send takes the roomy coin",
-            roomy.utxo.value!! - amount - 172L,
+            roomy.utxo.value!! - amount - 170L,
             taproot.tx.outputs.first { !it.scriptBytes.contentEquals(scriptOf(P2TR)) }.value.value
         )
     }

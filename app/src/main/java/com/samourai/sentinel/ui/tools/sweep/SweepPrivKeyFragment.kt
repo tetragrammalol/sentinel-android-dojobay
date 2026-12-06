@@ -77,7 +77,6 @@ import com.samourai.wallet.segwit.SegwitAddress
 import com.samourai.wallet.send.MyTransactionOutPoint
 import com.samourai.wallet.send.SendFactoryGeneric
 import com.samourai.wallet.send.beans.SweepPreview
-import com.samourai.wallet.util.FeeUtil
 import com.samourai.wallet.util.PrivKeyReader
 import com.samourai.wallet.util.TxUtil
 import com.samourai.wallet.util.XPUB
@@ -1236,21 +1235,26 @@ class PreviewBottomSheet : GenericBottomSheet() {
         }
     }
 
-    private fun computeFee(bipFormat: BipFormat, unspentOutputs: Collection<UnspentOutput?>, feePerB: Long): Long {
-        var inputsP2PKH = 0
-        var inputsP2WPKH = 0
-        var inputsP2SH_P2WPKH = 0
-        if (bipFormat === BIP_FORMAT.SEGWIT_COMPAT) {
-            inputsP2SH_P2WPKH = unspentOutputs.size
-        } else if (bipFormat === BIP_FORMAT.SEGWIT_NATIVE) {
-            inputsP2WPKH = unspentOutputs.size
-        } else if (bipFormat === BIP_FORMAT.TAPROOT) {
-            inputsP2WPKH = unspentOutputs.size
-        } else {
-            inputsP2PKH = unspentOutputs.size
-        }
+    private fun computeFee(bipFormat: BipFormat, unspentOutputs: Collection<UnspentOutput?>, feePerB: Long): Long =
+        SweepFee.fee(
+            bipFormat, unspentOutputs.size, sweepDestinationScript(), feePerB,
+            uncompressedKey = !privKeyReader.key.isCompressed,
+        )
 
-        return FeeUtil.getInstance().estimatedFeeSegwit(inputsP2PKH, inputsP2SH_P2WPKH, inputsP2WPKH, 1, 0, feePerB)
+    /**
+     * #722: the script the sweep pays, so the fee counts that output by its
+     * type. Read once per chosen collection address; null until one is chosen.
+     */
+    private var destinationScriptCache: Pair<PubKeyModel, ByteArray?>? = null
+
+    private fun sweepDestinationScript(): ByteArray? {
+        val pub = selectedPubKey ?: return null
+        destinationScriptCache?.let { (cachedFor, script) ->
+            if (cachedFor === pub) return script
+        }
+        val script = SweepFee.destinationScript(getAddress(pub))
+        destinationScriptCache = pub to script
+        return script
     }
 
     private fun getBipFormatSupplier(bipFormat: BipFormat?): BipFormatSupplier {

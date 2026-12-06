@@ -7,7 +7,6 @@ import org.bitcoinj.core.TransactionOutput
 import org.bitcoinj.params.MainNetParams
 import org.bitcoinj.script.ScriptBuilder
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -20,9 +19,9 @@ import java.math.BigInteger
  *
  * Serialized output size is 8 (value) + compact-size script length + script:
  * P2WPKH 8+1+22 = 31, P2SH 8+1+23 = 32, P2PKH 8+1+25 = 34, and the two
- * 32-byte witness programs P2WSH and P2TR 8+1+34 = 43. The estimator keeps
- * its flat 33 for the first three (their estimates must not move) and counts
- * the wider ones at 43.
+ * 32-byte witness programs P2WSH and P2TR 8+1+34 = 43. The estimator counts
+ * exactly those sizes. Whether the whole estimate still covers a real signed
+ * transaction is checked in RealVsizeEstimateTest.
  */
 class FeeUtilOutputTypesTest {
 
@@ -52,64 +51,52 @@ class FeeUtilOutputTypesTest {
         TransactionOutput(params, null, Coin.valueOf(1000L), script).unsafeBitcoinSerialize().size
 
     @Test
-    fun `the serialized output sizes are the BIP141 figures per type`() {
-        assertEquals(31, wireSize(p2wpkh))
-        assertEquals(32, wireSize(p2sh))
-        assertEquals(34, wireSize(p2pkh))
-        assertEquals(43, wireSize(p2wsh))
-        assertEquals(43, wireSize(p2tr))
-    }
-
-    @Test
-    fun `the 32-byte witness programs count at their real size, the rest keep the flat 33`() {
-        assertEquals(43, FeeUtil.estimatedOutputLen(p2tr))
+    fun `every output is counted at its serialized size`() {
+        assertEquals(31, FeeUtil.estimatedOutputLen(p2wpkh))
+        assertEquals(32, FeeUtil.estimatedOutputLen(p2sh))
+        assertEquals(34, FeeUtil.estimatedOutputLen(p2pkh))
         assertEquals(43, FeeUtil.estimatedOutputLen(p2wsh))
-        assertEquals(33, FeeUtil.estimatedOutputLen(p2wpkh))
-        assertEquals(33, FeeUtil.estimatedOutputLen(p2sh))
-        assertEquals(33, FeeUtil.estimatedOutputLen(p2pkh))
-        // the wide figure is exactly the serialized size
-        assertEquals(wireSize(p2tr), FeeUtil.ESTIMATED_OUTPUT_LEN_WITNESS_32)
+        assertEquals(43, FeeUtil.estimatedOutputLen(p2tr))
+        // and each figure is what bitcoinj puts on the wire
+        for (script in listOf(p2wpkh, p2sh, p2pkh, p2wsh, p2tr)) {
+            assertEquals(wireSize(script), FeeUtil.estimatedOutputLen(script))
+        }
     }
 
     @Test
-    fun `only a 34-byte version byte plus 32-byte push script is wide`() {
-        assertTrue(FeeUtil.isWitness32Script(p2tr))
-        assertTrue(FeeUtil.isWitness32Script(p2wsh))
-        // a later witness version with a 32-byte program is the same size
-        assertTrue(FeeUtil.isWitness32Script(byteArrayOf(0x52, 0x20) + ByteArray(32)))
-        assertFalse(FeeUtil.isWitness32Script(p2wpkh))
-        assertFalse(FeeUtil.isWitness32Script(p2sh))
-        assertFalse(FeeUtil.isWitness32Script(p2pkh))
-        assertFalse(FeeUtil.isWitness32Script(ByteArray(0)))
-        assertFalse(FeeUtil.isWitness32Script(null))
-        // wrong push length, wrong length overall, not a version opcode
-        assertFalse(FeeUtil.isWitness32Script(byteArrayOf(0x51, 0x1f) + ByteArray(32)))
-        assertFalse(FeeUtil.isWitness32Script(byteArrayOf(0x51, 0x20) + ByteArray(31)))
-        assertFalse(FeeUtil.isWitness32Script(byteArrayOf(0x6a, 0x20) + ByteArray(32)))
+    fun `any script is counted by its length, including a long one and a missing one`() {
+        // OP_RETURN with an 80 byte push: 8 + 1 + 83
+        val opReturn = byteArrayOf(0x6a, 0x4c, 80) + ByteArray(80)
+        assertEquals(wireSize(opReturn), FeeUtil.estimatedOutputLen(opReturn))
+        // a script long enough to need a 3 byte length prefix
+        val long = ByteArray(300) { 0x51 }
+        assertEquals(wireSize(long), FeeUtil.estimatedOutputLen(long))
+        // nothing to read: the largest standard output, so it cannot undershoot
+        assertEquals(43, FeeUtil.estimatedOutputLen(ByteArray(0)))
+        assertEquals(43, FeeUtil.estimatedOutputLen(null))
     }
 
     @Test
-    fun `the old outputs-count overload is unchanged`() {
-        // 85 + 1 input, 10 overhead, two flat outputs: the figure every
-        // existing estimate rests on.
-        assertEquals(162, fees.estimatedSizeSegwit(0, 0, 1, 2))
-        assertEquals(129, fees.estimatedSizeSegwit(0, 0, 1, 1))
-        assertEquals(235, fees.estimatedSizeSegwit(1, 0, 0, 2))
-        assertEquals(185, fees.estimatedSizeSegwit(0, 1, 0, 2))
-        assertEquals(162, fees.estimatedSizeByOutputKind(0, 0, 1, 2, 0))
+    fun `the count-based overload counts an unknown output at the largest non-witness size`() {
+        // 85 + 1 input, 10 overhead, two outputs of 34
+        assertEquals(96 + 68, fees.estimatedSizeSegwit(0, 0, 1, 2))
+        assertEquals(96 + 34, fees.estimatedSizeSegwit(0, 0, 1, 1))
+        // the input terms are the padded ones they always were
+        assertEquals((158 + 1) + 10 + 68, fees.estimatedSizeSegwit(1, 0, 0, 2))
+        assertEquals((108 + 1) + 10 + 68, fees.estimatedSizeSegwit(0, 1, 0, 2))
     }
 
     @Test
     fun `a mix of every type is counted by type, inputs untouched`() {
         // 96 for one P2WPKH input plus overhead.
         val inputs = 96
-        assertEquals(inputs + 33 + 33, size(listOf(p2wpkh, p2wpkh)))
-        assertEquals(inputs + 43 + 33, size(listOf(p2tr, p2wpkh)))
+        assertEquals(inputs + 31 + 31, size(listOf(p2wpkh, p2wpkh)))
+        assertEquals(inputs + 43 + 31, size(listOf(p2tr, p2wpkh)))
         assertEquals(inputs + 43 + 43, size(listOf(p2tr, p2wsh)))
-        assertEquals(inputs + 33 + 33, size(listOf(p2sh, p2pkh)))
+        assertEquals(inputs + 32 + 34, size(listOf(p2sh, p2pkh)))
         // a batch: five payments of every type plus a Taproot change
         assertEquals(
-            inputs + 33 + 43 + 43 + 33 + 33 + 43,
+            inputs + 31 + 43 + 43 + 32 + 34 + 43,
             size(listOf(p2wpkh, p2tr, p2wsh, p2sh, p2pkh, p2tr))
         )
         // order does not matter
@@ -123,7 +110,7 @@ class FeeUtilOutputTypesTest {
     fun `the change output type counts like any other`() {
         // Taproot change is not produced yet (change follows the sending
         // account), but the count must follow the script when it is.
-        assertEquals(96 + 33 + 43, size(listOf(p2wpkh, p2tr)))
+        assertEquals(96 + 31 + 43, size(listOf(p2wpkh, p2tr)))
         assertEquals(96 + 43 + 43, size(listOf(p2tr, p2tr)))
     }
 
@@ -131,15 +118,14 @@ class FeeUtilOutputTypesTest {
     fun `input types still weigh what they did`() {
         // P2PKH 158 + 1, P2SH-P2WPKH 108 + 1, P2WPKH 85 + 1, overhead 10.
         assertEquals(
-            (158 + 1) + (108 + 1) + (85 + 1) + 10 + 43 + 33,
+            (158 + 1) + (108 + 1) + (85 + 1) + 10 + 43 + 31,
             fees.estimatedSizeForOutputs(1, 1, 1, listOf(p2tr, p2wpkh))
         )
     }
 
     @Test
-    fun `an output with no known script counts as a standard output`() {
-        assertEquals(96 + 33 + 33, size(listOf(p2wpkh, ByteArray(0))))
-        assertEquals(96 + 43 + 33, size(listOf(p2tr, ByteArray(0))))
+    fun `an output with no known script counts as the largest standard output`() {
+        assertEquals(96 + 31 + 43, size(listOf(p2wpkh, ByteArray(0))))
     }
 
     @Test
@@ -148,17 +134,52 @@ class FeeUtilOutputTypesTest {
     }
 
     @Test
-    fun `the fee follows the size at the suggested rate`() {
-        assertEquals(172L, fees.estimatedFeeForOutputs(0, 0, 1, listOf(p2tr, p2wpkh)).toLong())
+    fun `the fee is the size times the rate, rounded up, never below it`() {
+        // exact whole-sat figures need no rounding
+        assertEquals(172L, fee(172, 1000))
+        assertEquals(860L, fee(172, 5000))
+        assertEquals(1_720L, fee(172, 10_000))
+        // the doubles used to land figures like these one sat low
+        assertEquals(129L * 7, fee(129, 7000))
+        // a fractional rate rounds up to the next sat
+        assertEquals(150L, fee(141, 1060)) // 149.46
+        assertEquals(2L, fee(1, 1060)) // 1.06
+        assertEquals(1_001L, fee(1_000, 1001)) // 1000.999999 would have truncated to 1000 sat
+    }
+
+    @Test
+    fun `the fee is never below size times rate over a sweep of sizes and rates`() {
+        for (rate in listOf(1000L, 1001L, 1060L, 1500L, 2999L, 5000L, 12_345L, 100_000L)) {
+            for (size in 1..2000) {
+                val fee = fee(size, rate)
+                val exact = BigInteger.valueOf(size.toLong() * rate)
+                assertTrue("size $size rate $rate fee $fee", BigInteger.valueOf(fee * 1000L) >= exact)
+                // and by less than one sat
+                assertTrue("size $size rate $rate fee $fee", BigInteger.valueOf(fee * 1000L) < exact + BigInteger.valueOf(1000L))
+            }
+        }
+    }
+
+    @Test
+    fun `a rate under 1 sat per vB is still raised to the size plus 5 percent`() {
+        assertEquals(105L, fee(100, 500))
+        assertEquals(168L, fee(160, 990)) // 158.4 rounds to 159, under the size
+        // at exactly the size no raise is needed
+        assertEquals(160L, fee(160, 999)) // 159.84 rounds to 160
+    }
+
+    @Test
+    fun `the fee follows the script-based size at the suggested rate`() {
+        assertEquals(170L, fees.estimatedFeeForOutputs(0, 0, 1, listOf(p2tr, p2wpkh)).toLong())
         val suggested = SuggestedFee()
         suggested.defaultPerKB = BigInteger.valueOf(10_000L)
         fees.suggestedFee = suggested
-        // calculateFee works in doubles and truncates, so a figure can land
-        // one sat under the exact size * rate (existing behaviour, not part
-        // of #722); compare within that one sat.
-        assertEquals(1_620.0, fees.estimatedFeeForOutputs(0, 0, 1, listOf(p2wpkh, p2sh)).toDouble(), 1.0)
-        assertEquals(1_720.0, fees.estimatedFeeForOutputs(0, 0, 1, listOf(p2wsh, p2wpkh)).toDouble(), 1.0)
+        assertEquals(1_590L, fees.estimatedFeeForOutputs(0, 0, 1, listOf(p2wpkh, p2sh)).toLong())
+        assertEquals(1_700L, fees.estimatedFeeForOutputs(0, 0, 1, listOf(p2wsh, p2wpkh)).toLong())
     }
+
+    private fun fee(size: Int, perKb: Long): Long =
+        fees.calculateFee(size, BigInteger.valueOf(perKb)).toLong()
 
     private fun size(outputs: List<ByteArray>): Int =
         fees.estimatedSizeForOutputs(0, 0, 1, outputs)

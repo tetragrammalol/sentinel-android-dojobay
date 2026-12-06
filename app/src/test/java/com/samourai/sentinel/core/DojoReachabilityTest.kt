@@ -10,6 +10,9 @@ import java.io.File
 import java.io.IOException
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.TimeUnit
 
 /**
  * An HTTP response from the Dojo is contact. A socket failure is not.
@@ -138,6 +141,74 @@ class DojoReachabilityTest {
         DojoReachability.confirmReachable(now = 20L)
         DojoReachability.recordHttp(500, errorEnvelope = false, now = 41L)
         assertEquals(DojoContact.DojoError(41L, 500, "http"), DojoReachability.current)
+    }
+
+    @Test(timeout = 30_000)
+    fun aConfirmRacingAFailureFromThePreviousGenerationAlwaysEndsReachable() {
+        // The stale check and the confirm's generation bump+publish
+        // must be one critical section. A late failure that already
+        // passed the check must not land after the confirm.
+        repeat(10_000) { i ->
+            DojoReachability.reset()
+            val startedAt = DojoReachability.generation
+            val start = CyclicBarrier(2)
+            val done = CountDownLatch(2)
+            val confirm = Thread({
+                try {
+                    start.await()
+                    DojoReachability.confirmReachable(now = 20L)
+                } finally {
+                    done.countDown()
+                }
+            }, "confirm-$i")
+            val failure = Thread({
+                try {
+                    start.await()
+                    DojoReachability.recordHttp(
+                        400,
+                        errorEnvelope = true,
+                        now = 30L,
+                        startedGeneration = startedAt,
+                    )
+                } finally {
+                    done.countDown()
+                }
+            }, "failure-$i")
+            confirm.start()
+            failure.start()
+            assertTrue("iteration $i did not finish", done.await(5, TimeUnit.SECONDS))
+            confirm.join()
+            failure.join()
+            assertEquals(
+                "iteration $i: a failure from generation $startedAt overwrote the confirm",
+                DojoContact.Reachable(20L),
+                DojoReachability.current,
+            )
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun concurrentResetsDoNotLoseAGenerationBump() {
+        DojoReachability.reset()
+        val base = DojoReachability.generation
+        val n = 100
+        val start = CyclicBarrier(n)
+        val done = CountDownLatch(n)
+        val threads = (1..n).map { i ->
+            Thread({
+                try {
+                    start.await()
+                    DojoReachability.reset()
+                } finally {
+                    done.countDown()
+                }
+            }, "reset-$i")
+        }
+        threads.forEach { it.start() }
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+        threads.forEach { it.join() }
+        assertEquals(base + n, DojoReachability.generation)
+        assertEquals(DojoContact.Unknown, DojoReachability.current)
     }
 
     private fun source(relative: String): String {

@@ -53,14 +53,35 @@ internal object DojoReachability {
      * Bumped by [reset] and [confirmReachable]. A failure from a call
      * that captured an older value is dropped, the same way
      * [startedEpoch] drops a failure from before a Tor liveness check.
+     *
+     * Increment and the matching state publish share one lock, as do
+     * a failure's stale check and publish, so a late old-generation
+     * failure cannot pass the check, then land after a confirm. The
+     * field stays volatile so [ApiService] can read it at send time
+     * without taking the lock.
      */
     @Volatile
     var generation: Int = 0
         private set
 
+    /**
+     * Covers increment+publish in [confirmReachable] and [reset], and
+     * stale-check+publish on a failure. Listeners are notified outside
+     * this lock so a callback cannot deadlock (same idea as
+     * [com.samourai.sentinel.tor.TorLivenessGate] holding its epoch
+     * update on one monitor, without holding that monitor across
+     * observer work).
+     */
+    private val lock = Any()
+
+    @Volatile
+    private var notifySeq = 0
+
     fun reset() {
-        generation++
-        publish(DojoContact.Unknown)
+        commitAndDispatch {
+            generation++
+            DojoContact.Unknown
+        }
     }
 
     /**
@@ -72,8 +93,10 @@ internal object DojoReachability {
      * arrive after the burst has already finished.
      */
     fun confirmReachable(now: Long = System.currentTimeMillis()) {
-        generation++
-        publish(DojoContact.Reachable(now))
+        commitAndDispatch {
+            generation++
+            DojoContact.Reachable(now)
+        }
     }
 
     /**
@@ -97,7 +120,6 @@ internal object DojoReachability {
         val contact = if (code in 200..299 && !errorEnvelope && !authFailure) {
             DojoContact.Reachable(now)
         } else {
-            if (dropStaleFailure(startedEpoch, startedGeneration)) return
             val kind = when {
                 authFailure -> "auth"
                 errorEnvelope -> "envelope"
@@ -105,7 +127,15 @@ internal object DojoReachability {
             }
             DojoContact.DojoError(now, code, kind)
         }
-        publish(contact)
+        commitAndDispatch {
+            if (contact !is DojoContact.Reachable &&
+                dropStaleFailure(startedEpoch, startedGeneration)
+            ) {
+                null
+            } else {
+                contact
+            }
+        }
     }
 
     fun recordTransport(
@@ -115,8 +145,13 @@ internal object DojoReachability {
         startedGeneration: Int? = null,
     ) {
         if (isCanceledTransport(error)) return
-        if (dropStaleFailure(startedEpoch, startedGeneration)) return
-        publish(DojoContact.Unreachable(now, transportKind(error)))
+        commitAndDispatch {
+            if (dropStaleFailure(startedEpoch, startedGeneration)) {
+                null
+            } else {
+                DojoContact.Unreachable(now, transportKind(error))
+            }
+        }
     }
 
     private fun dropStaleFailure(startedEpoch: Int?, startedGeneration: Int?): Boolean {
@@ -125,9 +160,28 @@ internal object DojoReachability {
         return false
     }
 
-    private fun publish(next: DojoContact) {
-        current = next
-        listeners.forEach { listener -> listener(next) }
+    /**
+     * [block] runs under [lock] and returns the contact to publish, or
+     * null to leave state unchanged. Listeners are notified after the
+     * lock is released, and only while this publish is still the latest,
+     * so a stale callback cannot overwrite a newer one.
+     */
+    private inline fun commitAndDispatch(block: () -> DojoContact?) {
+        val committed = synchronized(lock) {
+            val next = block() ?: return@synchronized null
+            current = next
+            notifySeq++
+            next to notifySeq
+        } ?: return
+        dispatch(committed.first, committed.second)
+    }
+
+    private fun dispatch(snapshot: DojoContact, seq: Int) {
+        if (seq != notifySeq) return
+        listeners.forEach { listener ->
+            if (seq != notifySeq) return
+            listener(snapshot)
+        }
     }
 }
 

@@ -258,11 +258,16 @@ class NetworkActivityDojoRowWiringTest {
     }
 
     private fun setTor(state: EnumTorState, progress: Int, proxy: Boolean) {
-        val live = SentinelTorManager::class.java.getDeclaredField("torStateLiveDataPrivate").apply { isAccessible = true }
+        // setValue on the main thread delivers the snapshot at once, so a
+        // mid-activity change is visible to getTorState() and observers
+        // without a postValue flush. getTorStateLiveData() is the public
+        // handle to the same MutableLiveData; proxy has only a getter, so
+        // the field is still set by reflection (no production hook added).
+        // Idle afterwards only to drain observer side-effects, which can
+        // otherwise leak into the next test in this class.
         @Suppress("UNCHECKED_CAST")
-        (live.get(SentinelTorManager) as MutableLiveData<TorState>).postValue(
-            TorState().apply { this.state = state; progressIndicator = progress },
-        )
+        (SentinelTorManager.getTorStateLiveData() as MutableLiveData<TorState>).value =
+            TorState().apply { this.state = state; progressIndicator = progress }
         val proxyField = SentinelTorManager::class.java.getDeclaredField("proxy").apply { isAccessible = true }
         proxyField.set(
             SentinelTorManager,

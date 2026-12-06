@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.widget.Toast
+import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import io.matthewnelson.kmp.file.resolve
@@ -124,10 +125,12 @@ object SentinelTorManager {
     }
 
     /** Tests arm the post-Renew watch without a real NEWNYM. */
+    @VisibleForTesting
     internal fun armRenewEscalation() {
         renewEscalation.arm()
     }
 
+    @VisibleForTesting
     internal fun disarmRenewEscalation() {
         renewEscalation.disarm()
     }

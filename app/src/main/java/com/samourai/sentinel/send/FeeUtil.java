@@ -11,6 +11,7 @@ import org.bitcoinj.core.Address;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Vector;
 
@@ -23,7 +24,18 @@ public class FeeUtil extends com.samourai.wallet.util.FeeUtil {
     private static final int ESTIMATED_INPUT_LEN_P2PKH = 158;       // (148), compressed key (180 uncompressed key)
     private static final int ESTIMATED_INPUT_LEN_P2SH_P2WPKH = 108; // p2sh, includes segwit discount (ex: 146)
     private static final int ESTIMATED_INPUT_LEN_P2WPKH = 85;       // bech32, p2wpkh
+    /**
+     * #722: the flat size every output was counted at, and still is for
+     * P2WPKH, P2SH and P2PKH so those estimates do not move. The serialized
+     * sizes are 31, 32 and 34 vB (8 value + 1 length + 22, 23 or 25 script).
+     */
     private static final int ESTIMATED_OUTPUT_LEN = 33;
+
+    /**
+     * #722: a 32-byte witness program (P2WSH, P2TR) serializes as
+     * 8 value + 1 script length + 34 script = 43 vB.
+     */
+    public static final int ESTIMATED_OUTPUT_LEN_WITNESS_32 = 43;
 
     private static SuggestedFee suggestedFee = null;
     private static SuggestedFee highFee = null;
@@ -145,25 +157,48 @@ public class FeeUtil extends com.samourai.wallet.util.FeeUtil {
         return calculateFee(size, getSuggestedFee().getDefaultPerKB());
     }
 
-    public BigInteger estimatedFeeSegwit(
+    /**
+     * #722: the fee for a transaction whose outputs are exactly
+     * [outputScripts] (the payment and, when there is one, the change),
+     * each counted by its own script type.
+     */
+    public BigInteger estimatedFeeForOutputs(
             final int inputsP2PKH,
             final int inputsP2SHP2WPKH,
             final int inputsP2WPKH,
-            final int outputsNonTaproot,
-            final int outputsTaproot)   {
-
-        final int size = estimatedSizeSegwit(
-                inputsP2PKH,
-                inputsP2SHP2WPKH,
-                inputsP2WPKH,
-                outputsNonTaproot,
-                outputsTaproot,
-                0);
-
-        if (SentinelState.Companion.isTestNet()) {
-            return calculateFee(size + 1, getSuggestedFee().getDefaultPerKB());
-        }
+            final Collection<byte[]> outputScripts)   {
+        final int size = estimatedSizeForOutputs(inputsP2PKH, inputsP2SHP2WPKH, inputsP2WPKH, outputScripts);
         return calculateFee(size, getSuggestedFee().getDefaultPerKB());
+    }
+
+    public int estimatedSizeForOutputs(
+            final int inputsP2PKH,
+            final int inputsP2SHP2WPKH,
+            final int inputsP2WPKH,
+            final Collection<byte[]> outputScripts)   {
+        int outputsLen = 0;
+        for (final byte[] script : outputScripts) {
+            outputsLen += estimatedOutputLen(script);
+        }
+        return outputsLen + estimatedSizeByOutputKind(inputsP2PKH, inputsP2SHP2WPKH, inputsP2WPKH, 0, 0);
+    }
+
+    /**
+     * #722: whether [script] is a 32-byte witness program: OP_0 (P2WSH),
+     * OP_1 (P2TR) or any later version, then a 32-byte push.
+     */
+    public static boolean isWitness32Script(final byte[] script) {
+        if (script == null || script.length != 34) {
+            return false;
+        }
+        final int version = script[0] & 0xff;
+        final boolean versionOpcode = version == 0x00 || (version >= 0x51 && version <= 0x60);
+        return versionOpcode && script[1] == 0x20;
+    }
+
+    /** #722: the size of one output with this [script], in vB. */
+    public static int estimatedOutputLen(final byte[] script) {
+        return isWitness32Script(script) ? ESTIMATED_OUTPUT_LEN_WITNESS_32 : ESTIMATED_OUTPUT_LEN;
     }
 
     public int estimatedSize(int inputs, int outputs)   {
@@ -175,7 +210,15 @@ public class FeeUtil extends com.samourai.wallet.util.FeeUtil {
     }
 
     public int estimatedSizeSegwit(int inputsP2PKH, int inputsP2SHP2WPKH, int inputsP2WPKH, int outputs)   {
-        return (outputs * ESTIMATED_OUTPUT_LEN) + (inputsP2PKH * ESTIMATED_INPUT_LEN_P2PKH) + (inputsP2SHP2WPKH * ESTIMATED_INPUT_LEN_P2SH_P2WPKH) + (inputsP2WPKH * ESTIMATED_INPUT_LEN_P2WPKH) + inputsP2PKH + inputsP2SHP2WPKH + inputsP2WPKH + 8 + 1 + 1;
+        return estimatedSizeByOutputKind(inputsP2PKH, inputsP2SHP2WPKH, inputsP2WPKH, outputs, 0);
+    }
+
+    /**
+     * #722: [outputsStandard] are counted at the flat 33 vB, [outputsWitness32]
+     * (P2WSH, P2TR) at 43 vB. The input terms are unchanged.
+     */
+    public int estimatedSizeByOutputKind(int inputsP2PKH, int inputsP2SHP2WPKH, int inputsP2WPKH, int outputsStandard, int outputsWitness32)   {
+        return (outputsStandard * ESTIMATED_OUTPUT_LEN) + (outputsWitness32 * ESTIMATED_OUTPUT_LEN_WITNESS_32) + (inputsP2PKH * ESTIMATED_INPUT_LEN_P2PKH) + (inputsP2SHP2WPKH * ESTIMATED_INPUT_LEN_P2SH_P2WPKH) + (inputsP2WPKH * ESTIMATED_INPUT_LEN_P2WPKH) + inputsP2PKH + inputsP2SHP2WPKH + inputsP2WPKH + 8 + 1 + 1;
     }
 
     public BigInteger estimatedFee(int inputs, int outputs, BigInteger feePerKb)   {

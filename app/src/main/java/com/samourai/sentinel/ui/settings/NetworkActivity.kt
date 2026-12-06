@@ -447,8 +447,11 @@ class NetworkActivity : SentinelActivity() {
     fun setDojoStatus() {
         if (dojoUtility.isDojoEnabled()) {
             // #158: a burst in flight or a partial registration still
-            // owns the text. The color and the rest label come from the
-            // last real Dojo contact, not from the pairing existing.
+            // owns the text. #719: while the burst runs, the dot is
+            // held amber too - a transient reachability flip must not
+            // repaint it mid-round. The color and the rest label come
+            // from the last real Dojo contact once the burst ends,
+            // not from the pairing existing.
             val tor = SentinelTorManager.getTorState()
             val torDown = tor.state == EnumTorState.OFF || tor.state == EnumTorState.STOPPING
             val torBootstrapping = tor.state == EnumTorState.STARTING ||
@@ -478,6 +481,7 @@ class NetworkActivity : SentinelActivity() {
                 retrying = dojoRetrying,
                 torBootstrapping = torBootstrapping,
                 torVerifying = torVerifying,
+                registrationInFlight = KeyRegistrationBurst.inFlight,
             )
             val text = KeyRegistrationBurst.statusText(row.text)
             // #720: progress and residue stay in the title column, like

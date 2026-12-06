@@ -18,6 +18,8 @@ import com.samourai.sentinel.helpers.fromJSON
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import java.io.File
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -148,5 +150,25 @@ class NetworkActivityDojoRowWiringTest {
         KeyRegistrationBurst.markFinished()
         activity.setDojoStatus()
         assertSame(activity.titleBlock(), activity.parentOfStatus())
+    }
+
+    @Test
+    fun `the activity passes the burst state so the dot holds amber mid-round`() {
+        // #719: the tone hold lives in DojoStatusRow.present (pinned in
+        // DojoStatusRowTest); this pins the wiring - setDojoStatus feeds
+        // KeyRegistrationBurst.inFlight into present, so a transient
+        // reachability event cannot repaint the dot while paths tick.
+        val source = sequenceOf(
+            File("src/main/java"),
+            File("app/src/main/java"),
+        ).firstOrNull { it.isDirectory }?.resolve(
+            "com/samourai/sentinel/ui/settings/NetworkActivity.kt"
+        ) ?: error("missing src/main/java")
+        val text = source.readText()
+        val call = text.substringAfter("val row = DojoStatusRow.present(").substringBefore(")")
+        assertTrue(
+            "setDojoStatus feeds the burst state into the row",
+            "registrationInFlight = KeyRegistrationBurst.inFlight" in call,
+        )
     }
 }

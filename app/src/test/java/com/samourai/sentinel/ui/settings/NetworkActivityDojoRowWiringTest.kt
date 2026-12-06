@@ -64,6 +64,14 @@ class NetworkActivityDojoRowWiringTest {
     fun setUp() {
         if (GlobalContext.getOrNull() != null) stopKoin()
         val app = ApplicationProvider.getApplicationContext<Application>()
+        File(app.filesDir, "app_wallet/dojo.payload").delete()
+        File(app.filesDir, "app_wallet/dojo.payload.bak").delete()
+        // setPairing writes the in-memory field only. read() in
+        // DojoUtility.init launches an async disk load that can later
+        // overwrite that field with null, so isDojoEnabled() goes false
+        // mid-test and a Progress tick rewrites the text but leaves the
+        // red rest dot (CI on 1a3b6d94).
+        DojoUtility.skipAsyncPayloadRead = true
         val access = AccessFactory.getInstance(app)
         savedAdmitted = access.isSessionAdmitted
         access.admitSession()
@@ -93,18 +101,22 @@ class NetworkActivityDojoRowWiringTest {
 
     @After
     fun tearDown() {
-        controller?.pause()?.stop()?.destroy()
-        controller = null
-        KeyRegistrationBurst.markFinished()
-        setPairing(null)
-        DojoReachability.reset()
-        setTor(EnumTorState.OFF, 0, proxy = false)
-        if (GlobalContext.getOrNull() != null) stopKoin()
-        val access = AccessFactory.getInstance(ApplicationProvider.getApplicationContext<Application>())
-        if (savedAdmitted) access.admitSession() else {
-            val field = AccessFactory::class.java.getDeclaredField("sessionAdmitted")
-            field.isAccessible = true
-            field.setBoolean(null, false)
+        try {
+            controller?.pause()?.stop()?.destroy()
+            controller = null
+            KeyRegistrationBurst.markFinished()
+            setPairing(null)
+            DojoReachability.reset()
+            setTor(EnumTorState.OFF, 0, proxy = false)
+            if (GlobalContext.getOrNull() != null) stopKoin()
+            val access = AccessFactory.getInstance(ApplicationProvider.getApplicationContext<Application>())
+            if (savedAdmitted) access.admitSession() else {
+                val field = AccessFactory::class.java.getDeclaredField("sessionAdmitted")
+                field.isAccessible = true
+                field.setBoolean(null, false)
+            }
+        } finally {
+            DojoUtility.skipAsyncPayloadRead = false
         }
     }
 
@@ -198,6 +210,7 @@ class NetworkActivityDojoRowWiringTest {
         val activity = launch()
         shadowOf(Looper.getMainLooper()).idle()
         // Paired, Tor up, Unreachable: the rest row is red before the burst.
+        assertEquals(DojoStatusRow.UNREACHABLE, activity.status().text.toString())
         assertEquals(
             PorterDuffColorFilter(activity.disabledColor, PorterDuff.Mode.SRC_ATOP),
             activity.dojoConnectionIcon!!.colorFilter,

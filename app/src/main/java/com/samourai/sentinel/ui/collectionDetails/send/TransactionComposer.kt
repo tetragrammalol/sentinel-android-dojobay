@@ -78,13 +78,32 @@ class TransactionComposer {
     class InsufficientSelectionException(val selectedSats: Long, val requiredSats: Long) :
         Exception("Selected coins ($selectedSats sats) do not cover amount + fee ($requiredSats sats)")
 
+    /**
+     * #722: two payments of one batch pay the same output script. The
+     * receivers map is keyed by address, so one would overwrite the
+     * other; a batch pays each destination once.
+     */
+    class DuplicateDestinationException :
+        ComposeException("Two payments go to the same destination")
+
+    /**
+     * #722: one output of a batch. [amountSats] is whole sats. With
+     * [spendAll] true, [amountSats] is ignored and the output takes
+     * whatever the coins hold after the other payments and the fee; a
+     * batch has at most one such output.
+     */
+    data class Payment(
+        val address: String,
+        val amountSats: Long,
+        val spendAll: Boolean = false,
+    )
+
     private var changeECKey: ECKey? = null
     private var changeIndex: Int? = null
     private var psbt: PSBT? = null
     private var balance: Long = 0L
     private var selectedUtxos: ArrayList<UTXO> = arrayListOf()
     private var selectPubKeyModel: List<PubKeyModel?> = listOf();
-    private var address: String = ""
     private var amount: Long = 0L
     private var selectedFee = 0L;
     private var receivers: HashMap<String, BigInteger> = hashMapOf()
@@ -124,6 +143,16 @@ class TransactionComposer {
 
     fun getComposedAmountSats(): Long? = composedAmountSats
 
+    /**
+     * #722: the payments of the last successful compose, in the order they
+     * were given, with a spend-all output (or a single payment whose typed
+     * amount was the whole selection) at the value actually sent. Null
+     * until a compose succeeds.
+     */
+    private var composedPayments: List<Payment>? = null
+
+    fun getComposedPayments(): List<Payment>? = composedPayments
+
     /** #612: the miner fee of the last compose that succeeded, in sats. */
     @Volatile
     private var composedFeeSats: Long? = null
@@ -155,6 +184,10 @@ class TransactionComposer {
      * so a figure that lags the coins cannot turn a max send into a dust
      * failure or a send that quietly leaves change. Read the amount that
      * was actually sent from [getComposedAmountSats].
+     *
+     * #722: this is the single-payment entry point the Send screen uses.
+     * It is a batch of one [Payment] through [composePayments], and builds
+     * the same PSBT it did before the batch model existed.
      */
     suspend fun compose(
         inputUtxos: ArrayList<Utxo>,
@@ -163,6 +196,43 @@ class TransactionComposer {
         inputAmountSats: Long,
         explicitSelection: Boolean = false,
         spendAll: Boolean = false
+    ): Boolean = composePayments(
+        inputUtxos = inputUtxos,
+        payments = listOf(Payment(inputAddress, inputAmountSats, spendAll)),
+        inputFee = inputFee,
+        explicitSelection = explicitSelection,
+    )
+
+    /**
+     * #722: builds one PSBT that pays every entry of [payments] from the
+     * account, plus change when there is any. Selection, the fee, the
+     * change and the PSBT are built as described on [compose]; with one
+     * payment this is exactly that path.
+     *
+     * Refused before any coin is picked:
+     * - an empty list, or more than one spend-all payment;
+     * - a fixed payment below the dust limit;
+     * - fixed payments whose total does not fit in the money supply;
+     * - two payments to the same output script
+     *   ([DuplicateDestinationException]).
+     * Refused once the change address is known: change that pays any
+     * destination's script ([ChangeIsDestinationException]).
+     *
+     * The fee counts every payment by its own script type. The change type
+     * (only a Postmix account reads it) follows the first payment.
+     *
+     * With a spend-all payment every coin in [inputUtxos] is spent and that
+     * output takes the rest after the fixed payments and the no-change fee.
+     * Without one, a single payment whose amount equals the selection still
+     * pays the fee out of the payment, as before; in a batch of two or more
+     * the fee is not taken out of any fixed payment, so such a batch needs
+     * coins beyond its total.
+     */
+    suspend fun composePayments(
+        inputUtxos: ArrayList<Utxo>,
+        payments: List<Payment>,
+        inputFee: Long,
+        explicitSelection: Boolean = false,
     ): Boolean {
         composeMutex.withLock {
             // #635: the null check was dead - the field is declared
@@ -178,8 +248,27 @@ class TransactionComposer {
             balance = 0L
             composedAmountSats = null
             composedFeeSats = null
-            amount = inputAmountSats
-            address = inputAddress
+            composedPayments = null
+            if (payments.isEmpty()) {
+                throw ComposeException("No payments")
+            }
+            val spendAllIndex = payments.indexOfFirst { it.spendAll }
+            if (payments.count { it.spendAll } > 1) {
+                throw ComposeException("Only one payment can spend the rest")
+            }
+            val spendAll = spendAllIndex >= 0
+            // The total of the fixed payments. A single payment keeps its
+            // old meaning: the typed amount (ignored for a spend-all).
+            var fixedTotal = 0L
+            for (payment in payments) {
+                if (payment.spendAll) continue
+                fixedTotal = try {
+                    Math.addExact(fixedTotal, payment.amountSats)
+                } catch (e: ArithmeticException) {
+                    throw ComposeException("Total payment is too large")
+                }
+            }
+            amount = if (payments.size == 1) payments[0].amountSats else fixedTotal
             selectedFee = inputFee
             var totalValueSelected = 0L
             var change: Long
@@ -226,12 +315,13 @@ class TransactionComposer {
             }
             // #722: every fee below counts each output by its own script
             // type (a Taproot or P2WSH payment is 43 vB, not 33), so the
-            // payment script and the change script are known first. A change
+            // payment scripts and the change script are known first. A change
             // address that cannot be built is still refused where it always
             // was, after the amount checks; until then it counts as a
             // standard output.
-            val paymentScript = outputScriptFor(address)
-            val changeAddressForFee = getNextChangeAddress(accountIdx1, changeTypeFor(address))
+            val paymentScripts = payments.map { outputScriptFor(it.address) }
+            checkPayments(payments, paymentScripts, fixedTotal, bDust.toLong())
+            val changeAddressForFee = getNextChangeAddress(accountIdx1, changeTypeFor(payments[0].address))
             val changeScriptForFee = changeAddressForFee?.takeIf { it.isNotEmpty() }
                 ?.let { outputScriptFor(it) }
             fun feeForOutputs(types: Triple<Int, Int, Int>, withChange: Boolean): Long =
@@ -240,10 +330,9 @@ class TransactionComposer {
                         types.left,
                         types.middle,
                         types.right,
-                        outputScriptsForFee(paymentScript, changeScriptForFee, withChange)
+                        outputScriptsForFee(paymentScripts, changeScriptForFee, withChange)
                     )
                 )
-            receivers[address] = BigInteger.valueOf(amount)
             if (explicitSelection) {
                 // #190: the pinned set is the selection. No threshold loops.
                 if (utxos.isEmpty()) {
@@ -290,8 +379,6 @@ class TransactionComposer {
                     totalValueSelected += u.value
                     selected += u.outpoints.size
 
-//                            Log.d("SendActivity", "value selected:" + u.getValue());
-//                            Log.d("SendActivity", "total value selected/threshold:" + totalValueSelected + "/" + (amount + SamouraiWallet.bDust.longValue() + FeeUtil.getInstance().estimatedFee(selected, 2).longValue()));
                     val outpointTypes: Triple<Int, Int, Int> =
                         FeeUtil.getInstance().getOutpointCount(Vector(u.outpoints))
                     p2pkh += outpointTypes.left
@@ -327,14 +414,26 @@ class TransactionComposer {
             }
             val outpointTypes = FeeUtil.getInstance().getOutpointCount(Vector(outpoints))
             fee = feeForOutputs(outpointTypes, withChange = true)
-            if (spendAll || amount == balance) {
+            // #722: the output that absorbs the fee when nothing is left
+            // for change: the spend-all payment, or a single payment whose
+            // amount is the whole selection. A batch without a spend-all
+            // payment never has one; its fee comes out of change.
+            val absorbingIndex = when {
+                spendAll -> spendAllIndex
+                payments.size == 1 && amount == balance -> 0
+                else -> -1
+            }
+            val sentAmounts = payments.map { it.amountSats }.toMutableList()
+            if (absorbingIndex >= 0) {
                 fee = feeForOutputs(outpointTypes, withChange = false)
                 amount -= fee
-                if (amount < bDust.toLong()) {
+                // what is left for the absorbing output after the other
+                // payments; with one payment that is the amount itself
+                val absorbed = if (payments.size == 1) amount else amount - fixedTotal
+                if (absorbed < bDust.toLong()) {
                     throw ComposeException("Amount after fee is dust")
                 }
-                receivers.clear()
-                receivers[address] = BigInteger.valueOf(amount)
+                sentAmounts[absorbingIndex] = absorbed
 
                 // #635: spend-all exact-zero invariant. This branch fires
                 // when the pre-fee amount equalled the selected balance,
@@ -376,9 +475,16 @@ class TransactionComposer {
             // with the change value on the next line. Refused always -
             // including a spend-all whose zero-value entry would be
             // stripped a few lines down - so the rule never depends on
-            // downstream cleanup staying correct.
-            if (sameOutputScript(changeAddress, address)) {
+            // downstream cleanup staying correct. #722: against every
+            // payment of the batch, by output script.
+            if (payments.any { sameOutputScript(changeAddress, it.address) }) {
                 throw ChangeIsDestinationException()
+            }
+            // #722: one entry per payment. Duplicate scripts were refused
+            // above, so no two payments share an address key, and the
+            // change key differs from all of them.
+            for ((i, payment) in payments.withIndex()) {
+                receivers[payment.address] = BigInteger.valueOf(sentAmounts[i])
             }
             receivers[changeAddress] = BigInteger.valueOf(change)
 
@@ -589,6 +695,9 @@ class TransactionComposer {
             }
 
             composedAmountSats = amount
+            composedPayments = payments.mapIndexed { i, payment ->
+                payment.copy(amountSats = sentAmounts[i])
+            }
             composedFeeSats = fee
             // #612: the fee is announced only once the PSBT exists. It used
             // to go out before the prev-tx fetches, so Total miner fee could
@@ -841,12 +950,45 @@ class TransactionComposer {
          * (the old flat size).
          */
         internal fun outputScriptsForFee(
-            paymentScript: ByteArray,
+            paymentScripts: List<ByteArray>,
             changeScript: ByteArray?,
             withChange: Boolean,
         ): List<ByteArray> =
-            if (withChange) listOf(paymentScript, changeScript ?: ByteArray(0))
-            else listOf(paymentScript)
+            if (withChange) paymentScripts + listOf(changeScript ?: ByteArray(0))
+            else paymentScripts
+
+        /**
+         * #722: the checks a batch passes before any coin is picked. Every
+         * fixed payment is at least [dustSats], the fixed total fits in the
+         * money supply, and no two payments pay the same output script.
+         * A spend-all payment's amount is ignored here; it is checked
+         * against dust once the fee is known.
+         */
+        internal fun checkPayments(
+            payments: List<Payment>,
+            paymentScripts: List<ByteArray>,
+            fixedTotal: Long,
+            dustSats: Long,
+        ) {
+            for ((i, payment) in payments.withIndex()) {
+                if (!payment.spendAll && payment.amountSats < dustSats) {
+                    throw ComposeException("Payment ${i + 1} is dust")
+                }
+            }
+            if (fixedTotal > MAX_MONEY_SATS) {
+                throw ComposeException("Total payment is too large")
+            }
+            for (i in paymentScripts.indices) {
+                for (j in i + 1 until paymentScripts.size) {
+                    if (paymentScripts[i].contentEquals(paymentScripts[j])) {
+                        throw DuplicateDestinationException()
+                    }
+                }
+            }
+        }
+
+        /** 21 million BTC in sats. */
+        internal const val MAX_MONEY_SATS = 2_100_000_000_000_000L
 
         /**
          * #635: two addresses are the same destination when they pay the

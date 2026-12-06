@@ -134,6 +134,7 @@ class BroadcastCompletionTest {
         val fail = Exception("min relay fee not met")
         val failOutcome = BroadcastCompletion.outcomeFor(fail)
         assertFalse(failOutcome.mayAlreadyBeOnTheNetwork)
+        assertFalse(failOutcome.commitLabelAndShowSuccess)
         assertEquals(
             "the generic failure toast is a fixed sentence, not the error text",
             unableToBroadcastToast,

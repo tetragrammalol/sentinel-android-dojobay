@@ -242,6 +242,9 @@ class BroadcastTx : SentinelActivity() {
                     } else if (it != null) {
                         // #768: fixed sentence only - the raw server
                         // error text is never echoed into the UI.
+                        // logBroadcastFailure uses debug priority so
+                        // a release build does not write it to the
+                        // crash dump.
                         logBroadcastFailure(it)
                         Toast.makeText(
                                 applicationContext,

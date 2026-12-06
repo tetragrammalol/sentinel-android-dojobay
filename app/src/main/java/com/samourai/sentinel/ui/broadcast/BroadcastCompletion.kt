@@ -31,11 +31,14 @@ internal val BROADCAST_UNABLE_TO_SEND =
     R.string.broadcast_unable_to_send
 
 /**
- * #768: the raw error text never reaches the UI. The activity's debug
- * log keeps the full throwable; the toast is a fixed sentence.
+ * #768: the raw error text never reaches the UI. The toast is a
+ * fixed sentence. The full throwable is logged at debug priority so
+ * MaskingDebugTree still masks it in a debug build, while
+ * CrashReportingTree (which writes any throwable at INFO or above
+ * to cacheDir/error_dump.log) drops it on a release build.
  */
 internal fun logBroadcastFailure(error: Throwable) {
-    Timber.e(error, "pushtx failed")
+    Timber.d(error, "pushtx failed")
 }
 
 internal data class BroadcastCompletionOutcome(
@@ -77,8 +80,9 @@ internal object BroadcastCompletion {
      * [unableToBroadcastMessage] is [BROADCAST_UNABLE_TO_SEND]. An
      * already-known or timed-out push is not a visible success, but the
      * node may already hold the transaction. #768: any other failure is
-     * a fixed sentence - the raw server error text is logged by
-     * [logBroadcastFailure], never toasted.
+     * a fixed sentence - the raw server error text is logged at
+     * debug priority by [logBroadcastFailure], never toasted, and
+     * never written to the release crash dump.
      */
     fun failureToastMessage(
         outcome: BroadcastCompletionOutcome,

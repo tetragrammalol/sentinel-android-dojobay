@@ -58,6 +58,19 @@ class ComposeLabelCommitPointTest {
             "the English toast is not hardcoded on the screen",
             "The transaction may already be on the network" !in text,
         )
+        assertTrue(
+            "#768: the raw server error is logged, not toasted - the log call sits inside the failure branch",
+            "logBroadcastFailure(it)" in text.substring(failure),
+        )
+        assertTrue(
+            "#768: the generic failure toast is resolved from the string resource",
+            "getString(R.string.broadcast_unable_to_send)" in text.substring(hook),
+        )
+        assertTrue(
+            "#768: no hardcoded English failure sentence on the screen",
+            "Unable to broadcast \${it.message}" !in text &&
+                "Unable to broadcast the transaction" !in text,
+        )
     }
 
     @Test

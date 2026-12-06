@@ -411,30 +411,59 @@ class MultiOutputComposeTest {
         // hardware signer could not verify change.
         val params = SentinelState.getNetworkParam()!!
         for (fp in listOf(null, "", "   ")) {
-            val from = Wallet(params).also { it.pub.fingerPrint = fp }
-            val done = composeBatch(
-                composer(from),
-                listOf(pay(P2WPKH, 50_000L)),
-                listOf(from.funded(1_000_000L, 0))
-            )
-            val changeAt = done.tx.outputs.indexOfFirst {
-                it.scriptBytes.contentEquals(from.changeScript)
-            }
-            assertTrue("fingerprint=$fp should still produce change", changeAt >= 0)
-            val path = parseBip32Derivation(
-                derivationEntries(done.outputMaps[changeAt])[0].value
-            )
-            assertArrayEquals(
-                "fingerprint=$fp should be written as 00000000",
-                ByteArray(4),
-                path.fingerprint
-            )
-            assertEquals("purpose stays at offset 4, fingerprint=$fp", 84, path.purpose)
-            assertEquals(0, path.coin)
-            assertEquals(0, path.account)
-            assertEquals(1, path.chain)
-            assertEquals(CHANGE_INDEX, path.index)
+            assertUnknownFingerprint(Wallet(params).also { it.pub.fingerPrint = fp }, fp)
         }
+    }
+
+    @Test
+    fun aMalformedFingerprintIsWrittenAsUnknownAndUppercaseIsAccepted() {
+        // Non-hex, or hex of the wrong length, must become 00000000
+        // so the path is not shifted and compose does not fail with
+        // a generic decode error. Exactly eight hex digits, any case,
+        // are written as those four bytes.
+        val params = SentinelState.getNetworkParam()!!
+        for (fp in listOf("zzzzzzzz", "a1b2c3", "a1b2c3d4ff")) {
+            assertUnknownFingerprint(Wallet(params).also { it.pub.fingerPrint = fp }, fp)
+        }
+        val from = Wallet(params).also { it.pub.fingerPrint = "A1B2C3D4" }
+        val path = changePath(from)
+        assertArrayEquals(
+            "uppercase 8-digit hex is accepted",
+            Hex.decode("a1b2c3d4"),
+            path.fingerprint
+        )
+        assertEquals(84, path.purpose)
+        assertEquals(0, path.coin)
+        assertEquals(0, path.account)
+        assertEquals(1, path.chain)
+        assertEquals(CHANGE_INDEX, path.index)
+    }
+
+    private fun assertUnknownFingerprint(from: Wallet, fp: String?) {
+        val path = changePath(from)
+        assertArrayEquals(
+            "fingerprint=$fp should be written as 00000000",
+            ByteArray(4),
+            path.fingerprint
+        )
+        assertEquals("purpose stays at offset 4, fingerprint=$fp", 84, path.purpose)
+        assertEquals(0, path.coin)
+        assertEquals(0, path.account)
+        assertEquals(1, path.chain)
+        assertEquals(CHANGE_INDEX, path.index)
+    }
+
+    private fun changePath(from: Wallet): Bip32Path {
+        val done = composeBatch(
+            composer(from),
+            listOf(pay(P2WPKH, 50_000L)),
+            listOf(from.funded(1_000_000L, 0))
+        )
+        val changeAt = done.tx.outputs.indexOfFirst {
+            it.scriptBytes.contentEquals(from.changeScript)
+        }
+        assertTrue("fingerprint=${from.pub.fingerPrint} should still produce change", changeAt >= 0)
+        return parseBip32Derivation(derivationEntries(done.outputMaps[changeAt])[0].value)
     }
 
     @Test

@@ -1109,16 +1109,20 @@ class TransactionComposer {
         }
 
         /**
-         * Bytes for [PSBT.writeBIP32Derivation]. An empty or blank
-         * fingerprint is treated as unknown (00000000). Otherwise an
-         * empty array would shift the path, and a hardware signer
-         * could not verify change or inputs.
+         * Bytes for [PSBT.writeBIP32Derivation]. Only exactly eight
+         * ASCII hex digits (any case, after trim) are accepted.
+         * Anything else, including blank, non-hex, or the wrong
+         * length, is treated as unknown (00000000). A short or empty
+         * array would shift the path, and a non-hex value would fail
+         * compose with a generic decode error.
          */
         internal fun fingerprintBytes(fingerPrint: String?): ByteArray {
             val raw = fingerPrint?.trim().orEmpty()
-            val hex = if (raw.isEmpty()) "00000000" else raw
+            val hex = if (raw.length == 8 && raw.all { it in HEX_DIGITS }) raw else "00000000"
             return Hex.decodeHex(hex.toCharArray())
         }
+
+        private const val HEX_DIGITS = "0123456789abcdefABCDEF"
 
         /**
          * #722: trims a payment address, accepts all-lowercase or

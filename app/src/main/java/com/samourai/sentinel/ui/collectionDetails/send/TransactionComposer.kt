@@ -417,7 +417,14 @@ class TransactionComposer {
                     preview.addAll(utxo.outpoints)
                 }
                 val previewTypes = FeeUtil.getInstance().getOutpointCount(Vector(preview))
-                if (change != feeForOutputs(previewTypes, withChange = false)) {
+                val feeNoChange = feeForOutputs(previewTypes, withChange = false)
+                if (change != feeNoChange) {
+                    // Leftover below the no-change fee cannot
+                    // cover the transaction. That is not dust
+                    // change; it is not enough funds.
+                    if (change < feeNoChange) {
+                        throw ComposeException("Not enough funds")
+                    }
                     throw ComposeException("Change is dust 1")
                 }
             }
@@ -563,13 +570,12 @@ class TransactionComposer {
             val type = if (networkParameters is MainNetParams) 0 else 1
 
             val purpose1 = selectPubKeyModel[0]?.getPurpose();
-            val data =
-                if (selectPubKeyModel[0]?.fingerPrint != null) selectPubKeyModel[0]?.fingerPrint?.toCharArray() else "00000000".toCharArray()
+            val fingerprint = fingerprintBytes(selectPubKeyModel[0]?.fingerPrint)
 
             /*
         psbt!!.addOutput(
             networkParameters,
-            Hex.decodeHex(data),
+            fingerprint,
             changeECKey,
             purpose!!,
             type,
@@ -586,7 +592,7 @@ class TransactionComposer {
             PSBT.PSBT_OUT_BIP32_DERIVATION,
             //org.bouncycastle.util.encoders.Hex.decode("028aeea96b86f67d91af6f3bee75abbd5e85976a4fe489b0d1c4851f744b58e2b5"),
             changeECKey!!.getPubKey(),
-            PSBT.writeBIP32Derivation(Hex.decodeHex(data), purpose!!, type, getAccount()!!.id, 0, changeIndex!!)
+            PSBT.writeBIP32Derivation(fingerprint, purpose!!, type, getAccount()!!.id, 0, changeIndex!!)
         )
 
          */
@@ -610,7 +616,7 @@ class TransactionComposer {
                         PSBT.PSBT_OUT_BIP32_DERIVATION,
                         changeECKey!!.getPubKey(),
                         PSBT.writeBIP32Derivation(
-                            Hex.decodeHex(data),
+                            fingerprint,
                             purpose,
                             type,
                             accountIdx1.toInt(),
@@ -625,7 +631,7 @@ class TransactionComposer {
             /*
         psbt!!.addOutput(
             networkParameters,
-            Hex.decodeHex(data),
+            fingerprint,
             changeECKey,
             purpose,
             type,
@@ -635,14 +641,13 @@ class TransactionComposer {
         )
          */
 
+            // A global xpub record is not written: extlibj
+            // PSBT.serialize emits only the unsigned transaction
+            // in the global map, so the record would never reach
+            // a hardware signer. Change and input derivation maps
+            // are what a signer sees, and those already use the
+            // account from the xpub (accountIdx1).
             psbt?.addGlobalUnsignedTx(String(Hex.encodeHex(transaction.bitcoinSerialize())));
-            psbt?.addGlobalXpubRecord(
-                PSBT.deserializeXPUB(getAccount()?.xpubstr()),
-                Hex.decodeHex(data),
-                purpose,
-                type,
-                accountIdx1.toInt()
-            );
             psbt?.addGlobalSeparator();
 
             for (outPoint in outPoints) {
@@ -688,7 +693,7 @@ class TransactionComposer {
                         if (purpose == 84 && FormatsUtil.isValidBech32(input.addr!!)) {
                             psbt?.addInput(
                                 networkParameters,
-                                Hex.decodeHex(data),
+                                fingerprint,
                                 eckeyInput,
                                 verifiedValue,
                                 purpose,
@@ -706,7 +711,7 @@ class TransactionComposer {
                         ) {
                                 psbt!!.addInputCompatibility(
                                     networkParameters,
-                                    Hex.decodeHex(data),
+                                    fingerprint,
                                     eckeyInput,
                                     verifiedValue,
                                     purpose,
@@ -721,7 +726,7 @@ class TransactionComposer {
 
                             psbt?.addInputLegacy(
                                 networkParameters,
-                                Hex.decodeHex(data),
+                                fingerprint,
                                 eckeyInput,
                                 verifiedValue,
                                 purpose,
@@ -1104,6 +1109,18 @@ class TransactionComposer {
         }
 
         /**
+         * Bytes for [PSBT.writeBIP32Derivation]. An empty or blank
+         * fingerprint is treated as unknown (00000000). Otherwise an
+         * empty array would shift the path, and a hardware signer
+         * could not verify change or inputs.
+         */
+        internal fun fingerprintBytes(fingerPrint: String?): ByteArray {
+            val raw = fingerPrint?.trim().orEmpty()
+            val hex = if (raw.isEmpty()) "00000000" else raw
+            return Hex.decodeHex(hex.toCharArray())
+        }
+
+        /**
          * #722: trims a payment address, accepts all-lowercase or
          * all-uppercase bech32 (BIP173) by folding it to lowercase, and
          * refuses mixed-case bech32, a wrong-network address, or a string
@@ -1113,6 +1130,14 @@ class TransactionComposer {
             val n = index + 1
             val trimmed = address.trim()
             if (trimmed.isEmpty()) {
+                throw ComposeException("Payment $n is not a valid address")
+            }
+            // Refuse any non-ASCII character before case folding.
+            // lowercase() maps some look-alikes (for example the
+            // Kelvin sign U+212A) onto ASCII letters, which would
+            // silently accept a string that is not the address it
+            // appears to be.
+            if (trimmed.any { it.code > 127 }) {
                 throw ComposeException("Payment $n is not a valid address")
             }
             val looksBech32 = trimmed.length >= 3 &&

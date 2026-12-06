@@ -28,6 +28,7 @@ import org.bitcoinj.core.Coin
 import org.bitcoinj.core.ECKey
 import org.bitcoinj.core.NetworkParameters
 import org.bitcoinj.core.Address
+import org.bitcoinj.params.MainNetParams
 import org.bitcoinj.params.TestNet3Params
 import org.bitcoinj.core.Transaction
 import org.bitcoinj.core.TransactionInput
@@ -332,6 +333,15 @@ class MultiOutputComposeTest {
         val bip84 = Wallet(params, purpose = 84).also { it.pub.fingerPrint = it.masterFingerprint }
         val postmix = Wallet(params, account = 2147483646, purpose = 84)
             .also { it.pub.fingerPrint = it.masterFingerprint }
+        // Premix, Bad Bank, and Ricochet are BIP84 accounts the
+        // composer can spend from; their change path uses the same
+        // accountIdx1 value as Postmix (the xpub child, not 0).
+        val premix = Wallet(params, account = 2147483645, purpose = 84)
+            .also { it.pub.fingerPrint = it.masterFingerprint }
+        val badBank = Wallet(params, account = 2147483644, purpose = 84)
+            .also { it.pub.fingerPrint = it.masterFingerprint }
+        val ricochet = Wallet(params, account = 2147483647, purpose = 84)
+            .also { it.pub.fingerPrint = it.masterFingerprint }
 
         // Single payments, including one to the wallet's own receive path.
         assertChangeVerification(bip44, listOf(pay(bip44.receiveAddress(3), 50_000L)), expectChangeType = "P2PKH")
@@ -340,6 +350,9 @@ class MultiOutputComposeTest {
         // Postmix change follows the payment: P2PKH payment, P2PKH change.
         assertChangeVerification(postmix, listOf(pay(P2PKH, 50_000L)), expectChangeType = "P2PKH")
         assertChangeVerification(postmix, listOf(pay(P2WPKH, 50_000L)), expectChangeType = "P2WPKH")
+        assertChangeVerification(premix, listOf(pay(P2TR, 50_000L)), expectChangeType = "P2WPKH")
+        assertChangeVerification(badBank, listOf(pay(P2WPKH, 50_000L)), expectChangeType = "P2WPKH")
+        assertChangeVerification(ricochet, listOf(pay(P2SH, 50_000L)), expectChangeType = "P2WPKH")
 
         // A 3-payment batch plus change, one payment to a receive address
         // of the same account. After the shuffle, only change is labelled.
@@ -353,10 +366,17 @@ class MultiOutputComposeTest {
             listOf(pay(bip44.receiveAddress(5), 40_000L), pay(P2SH, 50_000L), pay(P2WPKH, 60_000L)),
             expectChangeType = "P2PKH"
         )
+        assertChangeVerification(
+            postmix,
+            listOf(pay(postmix.receiveAddress(5), 40_000L), pay(P2TR, 50_000L), pay(P2WPKH, 60_000L)),
+            expectChangeType = "P2WPKH"
+        )
 
-        // (d) no change: spend-all, and an exact fill, on BIP84 and BIP44.
+        // (d) no change: spend-all, and an exact fill, on BIP84, BIP44,
+        // and Postmix.
         assertNoOutputCarriesDerivation(bip84, listOf(payRest(P2TR)), spendAll = true)
         assertNoOutputCarriesDerivation(bip44, listOf(payRest(P2PKH)), spendAll = true)
+        assertNoOutputCarriesDerivation(postmix, listOf(payRest(P2WPKH)), spendAll = true)
         val exactP2wpkh = 50_000L
         val exactFee = 127L
         assertNoOutputCarriesDerivation(
@@ -364,6 +384,83 @@ class MultiOutputComposeTest {
             listOf(pay(P2WPKH, exactP2wpkh)),
             coin = exactP2wpkh + exactFee
         )
+        assertNoOutputCarriesDerivation(
+            postmix,
+            listOf(pay(P2WPKH, exactP2wpkh)),
+            coin = exactP2wpkh + exactFee
+        )
+
+        // Testnet (coin type 1'): a BIP84 spend must write 1' in the
+        // change path, not 0'. The network pref is restored after.
+        withTestnet {
+            val testnetParams = SentinelState.getNetworkParam()!!
+            val testnet = Wallet(testnetParams, purpose = 84, coin = 1)
+                .also { it.pub.fingerPrint = it.masterFingerprint }
+            assertChangeVerification(
+                testnet,
+                listOf(pay(TESTNET_P2WPKH, 50_000L)),
+                expectChangeType = "P2WPKH"
+            )
+        }
+    }
+
+    @Test
+    fun anEmptyFingerprintIsWrittenAsUnknownRatherThanAShiftedPath() {
+        // A blank or empty fingerprint must become 00000000, the same
+        // as null. An empty array would shift the BIP32 path so a
+        // hardware signer could not verify change.
+        val params = SentinelState.getNetworkParam()!!
+        for (fp in listOf(null, "", "   ")) {
+            val from = Wallet(params).also { it.pub.fingerPrint = fp }
+            val done = composeBatch(
+                composer(from),
+                listOf(pay(P2WPKH, 50_000L)),
+                listOf(from.funded(1_000_000L, 0))
+            )
+            val changeAt = done.tx.outputs.indexOfFirst {
+                it.scriptBytes.contentEquals(from.changeScript)
+            }
+            assertTrue("fingerprint=$fp should still produce change", changeAt >= 0)
+            val path = parseBip32Derivation(
+                derivationEntries(done.outputMaps[changeAt])[0].value
+            )
+            assertArrayEquals(
+                "fingerprint=$fp should be written as 00000000",
+                ByteArray(4),
+                path.fingerprint
+            )
+            assertEquals("purpose stays at offset 4, fingerprint=$fp", 84, path.purpose)
+            assertEquals(0, path.coin)
+            assertEquals(0, path.account)
+            assertEquals(1, path.chain)
+            assertEquals(CHANGE_INDEX, path.index)
+        }
+    }
+
+    @Test
+    fun aLeftoverJustBelowTheNoChangeFeeIsNotEnoughFunds() {
+        // 1 sat/vB, one P2WPKH payment, no-change fee 127. A leftover
+        // of 125 or 126 cannot cover the fee, so the refusal is
+        // "Not enough funds", not "Change is dust 1".
+        val poolFor = { leftover: Long -> listOf(wallet.funded(50_000L + leftover, 0)) }
+        for (leftover in listOf(125L, 126L)) {
+            assertEquals(
+                "leftover $leftover",
+                "refused ComposeException: Not enough funds",
+                batch(listOf(pay(P2WPKH, 50_000L)), poolFor(leftover))
+            )
+        }
+    }
+
+    private fun withTestnet(block: () -> Unit) {
+        try {
+            setNetworkParamsForTest(true)
+            check(SentinelState.isTestNet()) { "expected testnet network params" }
+            block()
+        } finally {
+            setNetworkParamsForTest(false)
+            check(!SentinelState.isTestNet()) { "network params were not restored" }
+        }
     }
 
     private fun assertChangeVerification(
@@ -391,7 +488,7 @@ class MultiOutputComposeTest {
                     path.fingerprint
                 )
                 assertEquals("purpose", from.purpose, path.purpose)
-                assertEquals("coin type (mainnet)", 0, path.coin)
+                assertEquals("coin type", from.coin, path.coin)
                 assertEquals("account", from.account, path.account)
                 assertEquals("change chain", 1, path.chain)
                 assertEquals("change index", CHANGE_INDEX, path.index)
@@ -732,6 +829,11 @@ class MultiOutputComposeTest {
         )
         assertEquals(invalid, batch(listOf(pay("not-an-address", 50_000L), pay(P2WPKH, 60_000L)), pool))
         assertEquals(invalid, batch(listOf(pay("   ", 50_000L), pay(P2WPKH, 60_000L)), pool))
+        // The Kelvin sign (U+212A) lowercases to ASCII k. It must be
+        // refused before case folding, not silently accepted as the
+        // checksum-valid ASCII address.
+        val kelvin = P2TR.uppercase().replace("K", "\u212A")
+        assertEquals(invalid, batch(listOf(pay(kelvin, 50_000L), pay(P2WPKH, 60_000L)), pool))
         assertEquals(
             "refused ComposeException: Payment 2 is not a valid address",
             batch(
@@ -995,6 +1097,7 @@ class MultiOutputComposeTest {
         val params: NetworkParameters,
         val account: Int = 0,
         val purpose: Int = 84,
+        val coin: Int = 0,
     ) {
         val zpub: String
         val changePubKey: ByteArray
@@ -1016,13 +1119,16 @@ class MultiOutputComposeTest {
             val accountKey = HDKeyDerivation.deriveChildKey(
                 HDKeyDerivation.deriveChildKey(
                     HDKeyDerivation.deriveChildKey(master, ChildNumber(purpose, true)),
-                    ChildNumber(0, true)
+                    ChildNumber(coin, true)
                 ),
                 ChildNumber(account, true)
             )
-            val magic = when (purpose) {
-                44 -> XPUB.MAGIC_XPUB
-                49 -> XPUB.MAGIC_YPUB
+            val magic = when {
+                coin == 1 && purpose == 44 -> XPUB.MAGIC_TPUB
+                coin == 1 && purpose == 49 -> XPUB.MAGIC_UPUB
+                coin == 1 -> XPUB.MAGIC_VPUB
+                purpose == 44 -> XPUB.MAGIC_XPUB
+                purpose == 49 -> XPUB.MAGIC_YPUB
                 else -> XPUB.MAGIC_ZPUB
             }
             zpub = XPUB.makeXPUB(
@@ -1073,7 +1179,7 @@ class MultiOutputComposeTest {
             val accountKey = HDKeyDerivation.deriveChildKey(
                 HDKeyDerivation.deriveChildKey(
                     HDKeyDerivation.deriveChildKey(master, ChildNumber(purpose, true)),
-                    ChildNumber(0, true)
+                    ChildNumber(coin, true)
                 ),
                 ChildNumber(account, true)
             )
@@ -1185,6 +1291,7 @@ class MultiOutputComposeTest {
 
         // BIP173 / BIP350 test vectors, one per output type (mainnet).
         private const val P2WPKH = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+        private const val TESTNET_P2WPKH = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
         private const val P2WSH = "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3"
         private const val P2TR = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0"
         private const val P2SH = "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy"
@@ -1193,6 +1300,16 @@ class MultiOutputComposeTest {
 
         @Volatile
         private var startedKoin = false
+
+        // Companion networkParams is a static field on SentinelState.
+        // Writing PrefsUtil.testnet is not reliable here: setUp starts a
+        // new Koin graph each test, and SentinelState caches the first
+        // PrefsUtil inject, so a pref write may not change getNetworkParam().
+        private fun setNetworkParamsForTest(testnet: Boolean) {
+            val field = SentinelState::class.java.getDeclaredField("networkParams")
+            field.isAccessible = true
+            field.set(null, if (testnet) TestNet3Params.get() else MainNetParams.get())
+        }
 
         private lateinit var server: MockWebServer
 
@@ -1253,6 +1370,7 @@ class MultiOutputComposeTest {
                 )
             }
             startedKoin = true
+            setNetworkParamsForTest(false)
             check(!SentinelState.isTestNet()) { "PSBT fixture is a mainnet zpub" }
             // Drain the main-thread work SentinelState posts on first use.
             shadowOf(Looper.getMainLooper()).idle()

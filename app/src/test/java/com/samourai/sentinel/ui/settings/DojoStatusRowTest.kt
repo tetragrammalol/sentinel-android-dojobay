@@ -356,11 +356,13 @@ class DojoStatusRowTest {
         assertEquals(DojoRowTone.AMBER, unreachable.tone)
         assertFalse(unreachable.showRetry)
 
-        // A DojoError, a stale Reachable, and an Unknown contact all
-        // hold the same amber while paths tick.
+        // A DojoError, a stale Reachable, a fresh Reachable (the usual
+        // mid-burst contact), and an Unknown contact all hold the same
+        // amber while paths tick.
         for (contact in listOf(
             DojoContact.DojoError(now, 500, "http"),
             DojoContact.Reachable(now - NetworkRowLiveliness.GRACE_MS - 1),
+            DojoContact.Reachable(now),
             DojoContact.Unknown,
         )) {
             val row = DojoStatusRow.present(

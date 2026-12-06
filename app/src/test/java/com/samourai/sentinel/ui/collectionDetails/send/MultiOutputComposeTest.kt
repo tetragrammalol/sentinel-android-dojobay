@@ -170,13 +170,21 @@ class MultiOutputComposeTest {
             setUp()
             val actual = run()
             if (name == "a dust payment") {
-                // The one difference, and only in the reason text: a payment
-                // under the dust limit is refused before selection instead
-                // of inside SendFactory. Same exception type, so the Send
-                // screen shows the same cannot-compose blocker (and it
-                // refuses an empty amount before composing).
+                // A payment under the dust limit is refused before
+                // selection instead of inside SendFactory. Same exception
+                // type, so the Send screen shows the same cannot-compose
+                // blocker (and it refuses an empty amount before composing).
                 assertEquals(name, "refused ComposeException: Unable to create tx", golden[name])
                 assertEquals(name, "refused ComposeException: Payment 1 is dust", actual)
+                continue
+            }
+            if (name == "more than the coins hold") {
+                // The reason text only: a total the coins cannot cover used
+                // to say "Change is dust 2". It now says "Not enough funds".
+                // Same ComposeException, so the screen still shows the
+                // cannot-compose blocker.
+                assertEquals(name, "refused ComposeException: Change is dust 2", golden[name])
+                assertEquals(name, "refused ComposeException: Not enough funds", actual)
                 continue
             }
             assertEquals(name, golden[name], actual)
@@ -348,7 +356,7 @@ class MultiOutputComposeTest {
     @Test
     fun aBatchAboveTheCoinsIsRefused() {
         assertEquals(
-            "refused ComposeException: Change is dust 2",
+            "refused ComposeException: Not enough funds",
             batch(listOf(pay(P2WPKH, 600_000L), pay(P2TR, 600_000L)), listOf(wallet.funded(1_000_000L, 0)))
         )
         // a pinned set says the selection is short, with the fee in the figure:
@@ -357,6 +365,60 @@ class MultiOutputComposeTest {
             "refused InsufficientSelectionException: Selected coins (100000 sats) do not cover amount + fee (100201 sats)",
             batch(listOf(pay(P2WPKH, 40_000L), pay(P2TR, 60_000L)), listOf(wallet.funded(100_000L, 0)), explicit = true)
         )
+    }
+
+    @Test
+    fun leftoverChangeThatIsDustStillSaysSo() {
+        // Pre-fee change is above dust, so this is not "Change is dust 1".
+        // After the 158 vB fee the leftover is 542, under the 546 dust
+        // limit: that is still "Change is dust 2".
+        val amount = 1_000_000L - 700L
+        assertEquals(
+            "refused ComposeException: Change is dust 2",
+            legacy(P2WPKH, amount, listOf(wallet.funded(1_000_000L, 0)))
+        )
+        // a batch whose leftover after a larger fee is also dust
+        // 96 + 31 + 43 + 31 = 201, leftover 499
+        assertEquals(
+            "refused ComposeException: Change is dust 2",
+            batch(
+                listOf(pay(P2WPKH, 500_000L), pay(P2TR, 499_300L)),
+                listOf(wallet.funded(1_000_000L, 0))
+            )
+        )
+    }
+
+    @Test
+    fun theChangeTypeFollowsTheMostCommonPaymentScriptType() {
+        fun type(vararg addresses: String) =
+            TransactionComposer.changeTypeForPayments(addresses.toList())
+
+        // A single payment of every type is the type it always was.
+        for (address in listOf(P2WPKH, P2TR, P2WSH, P2SH, P2PKH)) {
+            assertEquals(address, TransactionComposer.changeTypeFor(address), type(address))
+        }
+        assertEquals("P2WPKH", type(P2WPKH))
+        assertEquals("P2WPKH", type(P2TR))
+        assertEquals("P2WPKH", type(P2WSH))
+        assertEquals("P2SH", type(P2SH))
+        assertEquals("P2PKH", type(P2PKH))
+
+        // The majority wins, including when it is not the first payment.
+        assertEquals("P2SH", type(P2WPKH, P2SH, P2SH))
+        assertEquals("P2PKH", type(P2TR, P2PKH, P2PKH))
+        // Two P2TR payments beat one P2SH; P2TR change is bech32 P2WPKH.
+        assertEquals("P2WPKH", type(P2SH, P2TR, P2TR))
+
+        // A tie goes to the earliest payment among the tied types.
+        assertEquals("P2SH", type(P2SH, P2PKH))
+        assertEquals("P2PKH", type(P2PKH, P2SH))
+        // P2WPKH and P2SH each appear twice; P2TR does not join the P2WPKH
+        // count, so P2SH wins on its own, even though a P2WPKH comes first.
+        assertEquals("P2SH", type(P2WPKH, P2SH, P2TR, P2SH))
+        // Two P2WPKH and two P2SH: the first of those types is P2WPKH.
+        assertEquals("P2WPKH", type(P2WPKH, P2SH, P2WPKH, P2SH))
+        // Same counts, but P2SH appears first.
+        assertEquals("P2SH", type(P2SH, P2WPKH, P2SH, P2WPKH))
     }
 
     @Test

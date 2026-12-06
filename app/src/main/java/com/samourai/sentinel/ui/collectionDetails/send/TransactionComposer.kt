@@ -219,7 +219,9 @@ class TransactionComposer {
      * destination's script ([ChangeIsDestinationException]).
      *
      * The fee counts every payment by its own script type. The change type
-     * (only a Postmix account reads it) follows the first payment.
+     * (only a Postmix account reads it) follows the most common payment
+     * script type; a tie goes to the earliest payment among the tied types.
+     * A single payment is therefore unchanged.
      *
      * With a spend-all payment every coin in [inputUtxos] is spent and that
      * output takes the rest after the fixed payments and the no-change fee.
@@ -321,7 +323,7 @@ class TransactionComposer {
             // standard output.
             val paymentScripts = payments.map { outputScriptFor(it.address) }
             checkPayments(payments, paymentScripts, fixedTotal, bDust.toLong())
-            val changeAddressForFee = getNextChangeAddress(accountIdx1, changeTypeFor(payments[0].address))
+            val changeAddressForFee = getNextChangeAddress(accountIdx1, changeTypeForPayments(payments))
             val changeScriptForFee = changeAddressForFee?.takeIf { it.isNotEmpty() }
                 ?.let { outputScriptFor(it) }
             fun feeForOutputs(types: Triple<Int, Int, Int>, withChange: Boolean): Long =
@@ -464,7 +466,14 @@ class TransactionComposer {
             //
             //                    Log.d("SendActivity", "change:" + change);
 
-            if (change < bDust.toLong() && change != 0L) { // allow change to be 0 to make full UTXO spends.
+            // allow change to be 0 to make full UTXO spends.
+            if (change < 0L) {
+                // #722: a negative remainder is not dust. The coins do not
+                // cover the payments plus the fee. (A pinned set already
+                // threw InsufficientSelectionException above.)
+                throw ComposeException("Not enough funds")
+            }
+            if (change < bDust.toLong() && change != 0L) {
                 throw ComposeException("Change is dust 2")
             }
             val changeAddress = changeAddressForFee
@@ -846,15 +855,14 @@ class TransactionComposer {
     }
 
     /**
-     * The address type the change is asked for, which follows the payment
-     * (only a Postmix account reads it; the other account types derive the
-     * change from their own purpose). Unchanged from before #722.
+     * The address type the change is asked for (only a Postmix account
+     * reads it; the other account types derive the change from their own
+     * purpose). #722: the most common payment script type, with a tie
+     * going to the earliest payment among the tied types. A single
+     * payment is the type of that payment, as before.
      */
-    private fun changeTypeFor(destination: String): String {
-        if (FormatsUtilGeneric.getInstance().isValidBech32(destination)) return "P2WPKH"
-        if (Address.fromBase58(SentinelState.getNetworkParam(), destination).isP2SHAddress) return "P2SH"
-        return "P2PKH"
-    }
+    private fun changeTypeForPayments(payments: List<Payment>): String =
+        changeTypeForPayments(payments.map { it.address })
 
     private fun getNextChangeAddress(accountIdx: Long = 0L, toAddrType: String = ""): String? {
         val pubKey = this.selectPubKeyModel[0];
@@ -998,6 +1006,62 @@ class TransactionComposer {
          */
         internal fun sameOutputScript(a: String, b: String): Boolean =
             outputScriptFor(a).contentEquals(outputScriptFor(b))
+
+        /**
+         * #722: the wire script type of [address]: P2WPKH, P2WSH, P2TR,
+         * P2SH or P2PKH. Bech32 that is not one of the three known witness
+         * programs counts as P2WPKH, which is how a Postmix change address
+         * is asked for.
+         */
+        internal fun paymentScriptType(address: String): String {
+            if (FormatsUtilGeneric.getInstance().isValidBech32(address)) {
+                val script = outputScriptFor(address)
+                if (script.size == 22) return "P2WPKH"
+                if (script.size == 34 && (script[0].toInt() and 0xff) == 0x51) return "P2TR"
+                if (script.size == 34 && (script[0].toInt() and 0xff) == 0x00) return "P2WSH"
+                return "P2WPKH"
+            }
+            if (Address.fromBase58(SentinelState.getNetworkParam(), address).isP2SHAddress) {
+                return "P2SH"
+            }
+            return "P2PKH"
+        }
+
+        /**
+         * The change address type a Postmix account derives for [address],
+         * as before #722: P2SH and P2PKH keep their type, everything else
+         * (P2WPKH, P2WSH, P2TR) is bech32 P2WPKH.
+         */
+        internal fun changeTypeFor(address: String): String =
+            changeTypeOfScript(paymentScriptType(address))
+
+        /**
+         * The change address type a Postmix account derives for a payment
+         * of this script type.
+         */
+        internal fun changeTypeOfScript(scriptType: String): String =
+            if (scriptType == "P2SH" || scriptType == "P2PKH") scriptType else "P2WPKH"
+
+        /**
+         * #722: the change address type for a batch. The most common
+         * payment script type wins; a tie goes to the type of the earliest
+         * payment among those tied. A single payment is that payment's
+         * type, as before #722.
+         */
+        internal fun changeTypeForPayments(addresses: List<String>): String {
+            val types = addresses.map { paymentScriptType(it) }
+            val counts = HashMap<String, Int>()
+            val firstIndex = HashMap<String, Int>()
+            for ((i, type) in types.withIndex()) {
+                counts[type] = (counts[type] ?: 0) + 1
+                if (type !in firstIndex) firstIndex[type] = i
+            }
+            val winner = counts.keys.minWith(
+                compareByDescending<String> { counts.getValue(it) }
+                    .thenBy { firstIndex.getValue(it) }
+            )
+            return changeTypeOfScript(winner)
+        }
 
         /** Prev txs kept per Send screen. A max send of more coins refetches the rest. */
         internal const val PREV_TX_CACHE_MAX = 500

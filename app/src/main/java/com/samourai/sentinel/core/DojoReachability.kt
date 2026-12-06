@@ -16,6 +16,13 @@ import java.util.concurrent.CopyOnWriteArrayList
  * expired" and a timeout) is [DojoContact.Unreachable]. Pairing
  * changes and Tor stopping reset this to [DojoContact.Unknown].
  *
+ * #779: a finished registration burst that registered at least one
+ * path also confirms reachability ([confirmReachable]). That replaces
+ * a mid-burst [DojoContact.DojoError] or [DojoContact.Unreachable],
+ * and [generation] drops late failures from calls that started before
+ * the confirmation, so a racy in-flight probe cannot put the stale
+ * error back.
+ *
  * The transport label is a short kind. The exception message is not
  * stored: it can carry the request, and the request can carry the onion.
  */
@@ -42,8 +49,31 @@ internal object DojoReachability {
         listeners.remove(listener)
     }
 
+    /**
+     * Bumped by [reset] and [confirmReachable]. A failure from a call
+     * that captured an older value is dropped, the same way
+     * [startedEpoch] drops a failure from before a Tor liveness check.
+     */
+    @Volatile
+    var generation: Int = 0
+        private set
+
     fun reset() {
+        generation++
         publish(DojoContact.Unknown)
+    }
+
+    /**
+     * #779: a registration burst that registered at least one path is
+     * itself a successful contact. Replaces a mid-burst error and
+     * bumps [generation] so a late failure from a call that started
+     * during the burst cannot overwrite it. Pairing can kick a Home
+     * /wallet sync in parallel with the burst; those replies may
+     * arrive after the burst has already finished.
+     */
+    fun confirmReachable(now: Long = System.currentTimeMillis()) {
+        generation++
+        publish(DojoContact.Reachable(now))
     }
 
     /**
@@ -51,20 +81,23 @@ internal object DojoReachability {
      * success is always recorded: the Dojo answered. A failure from a call
      * that began before a liveness check or a Tor restart (#648) is dropped,
      * so a probe that raced a dead SOCKS port cannot paint red over state
-     * that is about to be re-verified. Null skips the check (callers that
-     * cannot capture the epoch, such as tests).
+     * that is about to be re-verified. [startedGeneration] is [generation]
+     * at send time: a failure from before [confirmReachable] or [reset]
+     * is dropped the same way. Null skips either check (callers that
+     * cannot capture the value, such as tests).
      */
     fun recordHttp(
         code: Int,
         errorEnvelope: Boolean,
         now: Long = System.currentTimeMillis(),
         startedEpoch: Int? = null,
+        startedGeneration: Int? = null,
     ) {
         val authFailure = code == 401 || code == 403
         val contact = if (code in 200..299 && !errorEnvelope && !authFailure) {
             DojoContact.Reachable(now)
         } else {
-            if (startedEpoch != null && !TorLiveness.gate.acceptsFailure(startedEpoch)) return
+            if (dropStaleFailure(startedEpoch, startedGeneration)) return
             val kind = when {
                 authFailure -> "auth"
                 errorEnvelope -> "envelope"
@@ -79,10 +112,17 @@ internal object DojoReachability {
         error: IOException,
         now: Long = System.currentTimeMillis(),
         startedEpoch: Int? = null,
+        startedGeneration: Int? = null,
     ) {
         if (isCanceledTransport(error)) return
-        if (startedEpoch != null && !TorLiveness.gate.acceptsFailure(startedEpoch)) return
+        if (dropStaleFailure(startedEpoch, startedGeneration)) return
         publish(DojoContact.Unreachable(now, transportKind(error)))
+    }
+
+    private fun dropStaleFailure(startedEpoch: Int?, startedGeneration: Int?): Boolean {
+        if (startedEpoch != null && !TorLiveness.gate.acceptsFailure(startedEpoch)) return true
+        if (startedGeneration != null && startedGeneration < generation) return true
+        return false
     }
 
     private fun publish(next: DojoContact) {

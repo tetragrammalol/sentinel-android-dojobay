@@ -924,7 +924,7 @@ class PreviewBottomSheet : GenericBottomSheet() {
             val totalValue = UnspentOutput.sumValue(utxoList)
             val address: String? = bipFormat.getToAddress(privKeyReader.key, privKeyReader.params)
             var feePerKb = MathUtils.lerp(feeLow.toFloat(), feeHigh.toFloat(), feeRange ?: 0f).coerceAtLeast(1f)
-            var fee: Long = computeFee(bipFormat, utxoList, selectedFee.div(1000.0).toLong())
+            var fee: Long = computeFee(bipFormat, utxoList, SweepFee.feePerVb(selectedFee))
             var amount = totalValue - fee
             //Check if the amount too low for a tx or miner fee is high
             // #77: never for a typed rate - the field already refused one
@@ -935,7 +935,7 @@ class PreviewBottomSheet : GenericBottomSheet() {
                 //check if the tx is possible with 1sat/b rate
                 feeRange = 0.1f
                 feePerKb = MathUtils.lerp(feeLow.toFloat(), feeHigh.toFloat(), 0.0f).coerceAtLeast(1f)
-                fee = computeFee(bipFormat, utxoList, feePerKb.div(1000.0).toLong())
+                fee = computeFee(bipFormat, utxoList, SweepFee.feePerVb(feePerKb.toLong()))
                 amount = totalValue - fee
             }
             val sweepPreview = SweepPreview(amount, address, bipFormat, fee, utxoList, privKeyReader.key, privKeyReader.params)
@@ -1022,6 +1022,7 @@ class PreviewBottomSheet : GenericBottomSheet() {
     fun setPrivKeyReader(privKeyReader: PrivKeyReader) {
         val key = privKeyReader.key ?: return
         editArgs { putString(ARG_WIF, key.getPrivateKeyAsWiF(privKeyReader.params)) }
+        refreshUncompressedKey()
     }
 
     fun setUTXOList(utxoList: MutableList<UnspentOutput>) {
@@ -1033,6 +1034,7 @@ class PreviewBottomSheet : GenericBottomSheet() {
     }
 
     private fun preparePreview() {
+        refreshUncompressedKey()
         val pub = selectedPubKey ?: return
         val collection = selectedCollection ?: return
         val utxos = utxoList
@@ -1154,12 +1156,12 @@ class PreviewBottomSheet : GenericBottomSheet() {
             }
             setFeeLabels()
             selectedFee = (value * 1000).toLong()
-            showCost(computeFee(bipFormat, utxoList, selectedFee.div(1000.0).toLong()))
+            showCost(computeFee(bipFormat, utxoList, SweepFee.feePerVb(selectedFee)))
             feeRange = sliderVal
             view?.findViewById<ConstraintLayout>(R.id.sweepPreviewCircularProgress)?.visibility = View.GONE
         }
         binding.feeSelector.estBlockTime.text = "$nbBlocks blocks"
-        showCost(computeFee(bipFormat, utxoList, selectedFee.div(1000.0).toLong()))
+        showCost(computeFee(bipFormat, utxoList, SweepFee.feePerVb(selectedFee)))
         setUpCustomFee(multiplier)
     }
 
@@ -1178,7 +1180,7 @@ class PreviewBottomSheet : GenericBottomSheet() {
             sliderRate = sliderRate,
             onRate = { perKb ->
                 selectedFee = perKb.toLong()
-                val fee = computeFee(bipFormat, utxoList, selectedFee.div(1000.0).toLong())
+                val fee = computeFee(bipFormat, utxoList, SweepFee.feePerVb(selectedFee))
                 showCost(fee)
                 val left = UnspentOutput.sumValue(utxoList) - fee
                 if (left <= SamouraiWalletConst.bDust.toLong()) {
@@ -1196,7 +1198,7 @@ class PreviewBottomSheet : GenericBottomSheet() {
             onBackToSlider = {
                 setFeeLabels()
                 selectedFee = (sliderRate() * 1000).toLong()
-                showCost(computeFee(bipFormat, utxoList, selectedFee.div(1000.0).toLong()))
+                showCost(computeFee(bipFormat, utxoList, SweepFee.feePerVb(selectedFee)))
                 setSweepEnabled(true)
             },
         ).also {
@@ -1235,10 +1237,22 @@ class PreviewBottomSheet : GenericBottomSheet() {
         }
     }
 
+    /**
+     * #722: whether the swept key is uncompressed, resolved once when the
+     * sheet is set up so the slider does not decode the WIF on every tick.
+     * An unknown or unreadable key is treated as uncompressed (the larger
+     * estimate), never as a crash.
+     */
+    private var uncompressedKey: Boolean = true
+
+    private fun refreshUncompressedKey() {
+        uncompressedKey = privKeyReader.key?.isCompressed != true
+    }
+
     private fun computeFee(bipFormat: BipFormat, unspentOutputs: Collection<UnspentOutput?>, feePerB: Long): Long =
         SweepFee.fee(
             bipFormat, unspentOutputs.size, sweepDestinationScript(), feePerB,
-            uncompressedKey = !privKeyReader.key.isCompressed,
+            uncompressedKey = uncompressedKey,
         )
 
     /**

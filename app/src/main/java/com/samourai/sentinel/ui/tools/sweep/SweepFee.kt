@@ -22,7 +22,8 @@ internal object SweepFee {
     /**
      * The script the sweep pays for [address], built by the same format
      * provider the transaction itself uses, or null when it cannot be
-     * built (the output is then sized as before, at the old flat figure).
+     * built (the output is then counted at 43 vB, the largest standard
+     * output, so it cannot undershoot).
      */
     fun destinationScript(address: String?, params: NetworkParameters? = SentinelState.getNetworkParam()): ByteArray? {
         if (params == null) return null
@@ -77,12 +78,22 @@ internal object SweepFee {
         feePerB
     )
 
+    /**
+     * #722: sat/vB from a sat/kvB rate, rounded up so a 1.7 sat/vB slider
+     * pays 2, never 1. Matches the send path's ceil.
+     */
+    fun feePerVb(perKb: Long): Long =
+        if (perKb <= 0L) 0L else (perKb + 999L) / 1000L
+
     /** A 65 byte uncompressed public key against a 33 byte compressed one. */
     private const val UNCOMPRESSED_PUBKEY_EXTRA_VB = 32
 
     /** Any positive amount: only the script of the built output is read. */
     private const val PROBE_SATS = 1_000L
 
-    /** The shared estimator's flat output size, kept when the destination cannot be read. */
-    private const val UNKNOWN_DESTINATION_VB = 34
+    /**
+     * #722: when the destination cannot be read, count the largest
+     * standard output (P2WSH, P2TR) so the estimate cannot undershoot.
+     */
+    private const val UNKNOWN_DESTINATION_VB = 43
 }

@@ -239,6 +239,14 @@ public class FeeUtil extends com.samourai.wallet.util.FeeUtil {
         }
     }
 
+    /**
+     * #722: a fee in sats that must fit in a signed long. Overflow throws
+     * rather than wrapping to a negative, which BigInteger.longValue() does.
+     */
+    public static long feeSats(final BigInteger fee) {
+        return fee.longValueExact();
+    }
+
     public Triple<Integer,Integer,Integer> getOutpointCount(Vector<MyTransactionOutPoint> outpoints) {
 
         int p2wpkh = 0;

@@ -177,11 +177,23 @@ class RealVsizeEstimateTest {
         assertEquals(base + 3, SweepFee.sizeVb(BIP_FORMAT.SEGWIT_NATIVE, 1, script(destinations.getValue("P2PKH"))))
         // 1 input of 68 + 1, 10 overhead, then the output
         assertEquals(68 + 1 + 10 + 31, base)
-        // a destination that cannot be read keeps the old flat 34
-        assertEquals(68 + 1 + 10 + 34, SweepFee.sizeVb(BIP_FORMAT.SEGWIT_NATIVE, 1, null))
+        // a destination that cannot be read is counted at 43, like everywhere else
+        assertEquals(68 + 1 + 10 + 43, SweepFee.sizeVb(BIP_FORMAT.SEGWIT_NATIVE, 1, null))
         assertEquals(null, SweepFee.destinationScript("not an address", params))
         assertEquals(null, SweepFee.destinationScript(null, params))
         assertEquals(null, SweepFee.destinationScript("", params))
+    }
+
+    @Test
+    fun `a sat per kvB rate is rounded up to sat per vB`() {
+        assertEquals(0L, SweepFee.feePerVb(0L))
+        assertEquals(0L, SweepFee.feePerVb(-1L))
+        assertEquals(1L, SweepFee.feePerVb(1L))
+        assertEquals(1L, SweepFee.feePerVb(1000L))
+        assertEquals(2L, SweepFee.feePerVb(1001L))
+        assertEquals(2L, SweepFee.feePerVb(1700L))
+        assertEquals(2L, SweepFee.feePerVb(1999L))
+        assertEquals(2L, SweepFee.feePerVb(2000L))
     }
 
     @Test

@@ -7,6 +7,7 @@ import org.bitcoinj.core.TransactionOutput
 import org.bitcoinj.params.MainNetParams
 import org.bitcoinj.script.ScriptBuilder
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -176,6 +177,16 @@ class FeeUtilOutputTypesTest {
         fees.suggestedFee = suggested
         assertEquals(1_590L, fees.estimatedFeeForOutputs(0, 0, 1, listOf(p2wpkh, p2sh)).toLong())
         assertEquals(1_700L, fees.estimatedFeeForOutputs(0, 0, 1, listOf(p2wsh, p2wpkh)).toLong())
+    }
+
+    @Test
+    fun `a fee that does not fit in a long is refused, not wrapped to a negative`() {
+        // 100_000 vB at Long.MAX_VALUE sat/kvB is a 70-bit value.
+        // longValue() would wrap to a negative; feeSats throws instead.
+        val huge = fees.calculateFee(100_000, BigInteger.valueOf(Long.MAX_VALUE))
+        assertTrue(huge.bitLength() > 63)
+        assertThrows(ArithmeticException::class.java) { FeeUtil.feeSats(huge) }
+        assertEquals(172L, FeeUtil.feeSats(BigInteger.valueOf(172L)))
     }
 
     private fun fee(size: Int, perKb: Long): Long =

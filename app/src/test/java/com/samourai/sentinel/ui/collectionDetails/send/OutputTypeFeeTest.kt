@@ -35,7 +35,9 @@ import org.junit.AfterClass
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.BeforeClass
 import org.junit.Test
@@ -182,6 +184,45 @@ class OutputTypeFeeTest {
             roomy.utxo.value!! - amount - 170L,
             taproot.tx.outputs.first { !it.scriptBytes.contentEquals(scriptOf(P2TR)) }.value.value
         )
+    }
+
+    @Test
+    fun coinSelectionOfTwoCoinsUsesTheWithChangeThreshold() {
+        // #722 L4: the multi-coin loop (no single coin covers) must keep
+        // the change output in its threshold. Two coins whose sum covers
+        // amount + dust + the no-change fee, but not the with-change fee,
+        // plus a third that makes up the gap. If the threshold dropped the
+        // change output, selection would stop after two coins and compose
+        // would fail with "Change is dust 2".
+        val amount = 50_000L
+        val twoInNoChange = 213L   // 2 * (85+1) + 10 + 31
+        val twoInWithChange = 244L // 2 * (85+1) + 10 + 31 + 31
+        val threeInWithChange = 330L
+        val first = wallet.funded(value = 25_390L, index = 0)
+        val second = wallet.funded(value = 25_390L, index = 1)
+        val third = wallet.funded(value = 200L, index = 2)
+        val sumTwo = first.utxo.value!! + second.utxo.value!!
+        assertTrue("two coins miss the with-change fee", sumTwo < amount + 546L + twoInWithChange)
+        assertTrue("two coins cover the no-change fee", sumTwo >= amount + 546L + twoInNoChange)
+        assertTrue(
+            "three coins cover the with-change fee",
+            sumTwo + third.utxo.value!! >= amount + 546L + threeInWithChange
+        )
+
+        val done = composeTo(P2WPKH, amount, listOf(first, second, third))
+        assertEquals(3, done.tx.inputs.size)
+        assertEquals(330L, done.fee)
+    }
+
+    @Test
+    fun aFeeThatOverflowsALongIsRefused() {
+        assertThrows(TransactionComposer.ComposeException::class.java) {
+            TransactionComposer.feeSats(
+                FeeUtil.getInstance().calculateFee(100_000, BigInteger.valueOf(Long.MAX_VALUE))
+            )
+        }.also { e ->
+            assertTrue(e.message!!.startsWith("Fee is too large"))
+        }
     }
 
     private fun scriptOf(address: String): ByteArray = TransactionComposer.outputScriptFor(address)

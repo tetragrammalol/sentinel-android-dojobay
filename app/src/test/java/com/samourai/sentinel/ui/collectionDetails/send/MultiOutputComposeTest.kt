@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.samourai.sentinel.api.ApiService
 import com.samourai.sentinel.core.SentinelState
 import com.samourai.sentinel.core.hd.HD_Account
+import com.samourai.sentinel.core.segwit.P2SH_P2WPKH
 import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.data.Utxo
@@ -15,6 +16,7 @@ import com.samourai.sentinel.send.FeeUtil
 import com.samourai.sentinel.send.SuggestedFee
 import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.utils.PrefsUtil
+import com.samourai.wallet.bipFormat.BIP_FORMAT
 import com.samourai.wallet.psbt.PSBT
 import com.samourai.wallet.segwit.SegwitAddress
 import com.samourai.wallet.segwit.bech32.Bech32UtilGeneric
@@ -25,10 +27,13 @@ import kotlinx.coroutines.withTimeout
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.ECKey
 import org.bitcoinj.core.NetworkParameters
+import org.bitcoinj.core.Address
+import org.bitcoinj.params.TestNet3Params
 import org.bitcoinj.core.Transaction
 import org.bitcoinj.core.TransactionInput
 import org.bitcoinj.core.TransactionOutput
 import org.bitcoinj.crypto.ChildNumber
+import org.bitcoinj.script.ScriptBuilder
 import org.bitcoinj.crypto.HDKeyDerivation
 import org.bouncycastle.util.encoders.Hex
 import org.junit.AfterClass
@@ -77,6 +82,7 @@ import java.net.InetAddress
 class MultiOutputComposeTest {
 
     private lateinit var wallet: Wallet
+    private lateinit var postmix: Wallet
 
     @Before
     fun setUp() {
@@ -85,6 +91,7 @@ class MultiOutputComposeTest {
         suggested.defaultPerKB = BigInteger.valueOf(1000L)
         FeeUtil.getInstance().suggestedFee = suggested
         wallet = Wallet(SentinelState.getNetworkParam()!!)
+        postmix = Wallet(SentinelState.getNetworkParam()!!, account = 2147483646)
     }
 
     // ---- single payment: unchanged from master ----
@@ -96,18 +103,25 @@ class MultiOutputComposeTest {
             pool: List<FundedUtxo>,
             explicit: Boolean,
             spendAll: Boolean,
+            from: Wallet,
         ): String
     }
 
-    private val legacyEntry = Entry { d, a, p, e, s -> legacy(d, a, p, e, s) }
+    private val legacyEntry = Entry { d, a, p, e, s, from -> legacy(d, a, p, e, s, from) }
 
-    private val listEntry = Entry { d, a, p, e, s ->
-        batch(listOf(TransactionComposer.Payment(d, a, s)), p, e)
+    private val listEntry = Entry { d, a, p, e, s, from ->
+        batch(listOf(TransactionComposer.Payment(d, a, s)), p, e, from = from)
     }
 
     private fun singleScenarios(entry: Entry): List<Pair<String, () -> String>> {
-        fun go(d: String, a: Long, p: List<FundedUtxo>, e: Boolean = false, s: Boolean = false) =
-            entry.run(d, a, p, e, s)
+        fun go(
+            d: String,
+            a: Long,
+            p: List<FundedUtxo>,
+            e: Boolean = false,
+            s: Boolean = false,
+            from: Wallet = wallet,
+        ) = entry.run(d, a, p, e, s, from)
         return listOf(
             "p2wpkh with change" to { go(P2WPKH, 50_000L, listOf(wallet.funded(1_000_000L, 0))) },
             "p2tr with change" to { go(P2TR, 50_000L, listOf(wallet.funded(1_000_000L, 0))) },
@@ -148,6 +162,12 @@ class MultiOutputComposeTest {
             "a dust payment" to { go(P2WPKH, 300L, listOf(wallet.funded(1_000_000L, 0))) },
             "more than the coins hold" to { go(P2WPKH, 2_000_000L, listOf(wallet.funded(1_000_000L, 0))) },
             "amount after fee is dust" to { go(P2WPKH, 0L, listOf(wallet.funded(600L, 0)), s = true) },
+            "postmix p2pkh payment with p2pkh change" to {
+                go(P2PKH, 50_000L, listOf(postmix.funded(1_000_000L, 0)), from = postmix)
+            },
+            "postmix p2wpkh payment with bech32 change" to {
+                go(P2WPKH, 50_000L, listOf(postmix.funded(1_000_000L, 0)), from = postmix)
+            },
         )
     }
 
@@ -206,7 +226,13 @@ class MultiOutputComposeTest {
         assertTrue(golden.getValue("p2wpkh with change").contains("a1b2c3d4540000800000008000000080010000000400000"))
         assertTrue(golden.getValue("three coins by the multi-coin loop").startsWith("in=d6762d04"))
         assertTrue(golden.getValue("spend all of two coins").contains("fee=225"))
-        assertEquals(12, golden.values.count { it.startsWith("in=") })
+        assertEquals(14, golden.values.count { it.startsWith("in=") })
+        // A Postmix P2PKH payment must produce P2PKH change (76a914...),
+        // not the bech32 change a deposit BIP84 account would use.
+        val postmix = golden.getValue("postmix p2pkh payment with p2pkh change")
+        assertTrue(postmix.contains("76a914"))
+        assertTrue(postmix.startsWith("in="))
+        assertTrue(golden.getValue("postmix p2wpkh payment with bech32 change").startsWith("in="))
     }
 
     // ---- batches ----
@@ -260,6 +286,207 @@ class MultiOutputComposeTest {
     }
 
     @Test
+    fun aFourOutputBatchIsShuffledAndDerivationStaysOnChange() {
+        // Three payments plus change is four outputs and four positions.
+        // 90 independent shuffles through composePayments. For any one
+        // output and position, the chance it never lands there is
+        // (3/4)^90. The union bound over the 16 pairs is 16 times that,
+        // which is under 1.1e-10, so a fair shuffle fails this test with
+        // probability below 1e-9. A stuck order fails every time.
+        val payments = listOf(pay(P2WPKH, 50_000L), pay(P2TR, 60_000L), pay(P2SH, 70_000L))
+        val pool = listOf(wallet.funded(1_000_000L, 0))
+        val scripts = listOf(scriptOf(P2WPKH), scriptOf(P2TR), scriptOf(P2SH), wallet.changeScript)
+        val seen = Array(4) { BooleanArray(4) }
+        repeat(90) {
+            val done = composeBatch(composer(), payments, pool)
+            assertEquals(4, done.tx.outputs.size)
+            for ((pos, out) in done.tx.outputs.withIndex()) {
+                val which = scripts.indexOfFirst { it.contentEquals(out.scriptBytes) }
+                assertTrue("an unexpected output script at $pos", which >= 0)
+                seen[which][pos] = true
+                val derivations = done.outputMaps[pos].filter {
+                    it.keyType == PSBT.PSBT_OUT_BIP32_DERIVATION.toInt()
+                }
+                if (out.scriptBytes.contentEquals(wallet.changeScript)) {
+                    assertEquals("derivation must stay on change at $pos", 1, derivations.size)
+                    assertArrayEquals(wallet.changePubKey, derivations[0].keyData)
+                } else {
+                    assertTrue("a payment carries no derivation at $pos", derivations.isEmpty())
+                }
+            }
+        }
+        for (output in 0 until 4) {
+            for (pos in 0 until 4) {
+                assertTrue("output $output never appeared at position $pos", seen[output][pos])
+            }
+        }
+    }
+
+    @Test
+    fun aHardwareSignerCanVerifyChangeOnEveryAccountType() {
+        // BIP86 is not an AddressTypes value, and change is never a
+        // Taproot output, so there is no taproot derivation field to set.
+        val params = SentinelState.getNetworkParam()!!
+        val bip44 = Wallet(params, purpose = 44).also { it.pub.fingerPrint = it.masterFingerprint }
+        val bip49 = Wallet(params, purpose = 49).also { it.pub.fingerPrint = it.masterFingerprint }
+        val bip84 = Wallet(params, purpose = 84).also { it.pub.fingerPrint = it.masterFingerprint }
+        val postmix = Wallet(params, account = 2147483646, purpose = 84)
+            .also { it.pub.fingerPrint = it.masterFingerprint }
+
+        // Single payments, including one to the wallet's own receive path.
+        assertChangeVerification(bip44, listOf(pay(bip44.receiveAddress(3), 50_000L)), expectChangeType = "P2PKH")
+        assertChangeVerification(bip49, listOf(pay(P2WPKH, 50_000L)), expectChangeType = "P2SH")
+        assertChangeVerification(bip84, listOf(pay(P2TR, 50_000L)), expectChangeType = "P2WPKH")
+        // Postmix change follows the payment: P2PKH payment, P2PKH change.
+        assertChangeVerification(postmix, listOf(pay(P2PKH, 50_000L)), expectChangeType = "P2PKH")
+        assertChangeVerification(postmix, listOf(pay(P2WPKH, 50_000L)), expectChangeType = "P2WPKH")
+
+        // A 3-payment batch plus change, one payment to a receive address
+        // of the same account. After the shuffle, only change is labelled.
+        assertChangeVerification(
+            bip84,
+            listOf(pay(bip84.receiveAddress(5), 40_000L), pay(P2TR, 50_000L), pay(P2SH, 60_000L)),
+            expectChangeType = "P2WPKH"
+        )
+        assertChangeVerification(
+            bip44,
+            listOf(pay(bip44.receiveAddress(5), 40_000L), pay(P2SH, 50_000L), pay(P2WPKH, 60_000L)),
+            expectChangeType = "P2PKH"
+        )
+
+        // (d) no change: spend-all, and an exact fill, on BIP84 and BIP44.
+        assertNoOutputCarriesDerivation(bip84, listOf(payRest(P2TR)), spendAll = true)
+        assertNoOutputCarriesDerivation(bip44, listOf(payRest(P2PKH)), spendAll = true)
+        val exactP2wpkh = 50_000L
+        val exactFee = 127L
+        assertNoOutputCarriesDerivation(
+            bip84,
+            listOf(pay(P2WPKH, exactP2wpkh)),
+            coin = exactP2wpkh + exactFee
+        )
+    }
+
+    private fun assertChangeVerification(
+        from: Wallet,
+        payments: List<TransactionComposer.Payment>,
+        expectChangeType: String,
+    ) {
+        val done = composeBatch(composer(from), payments, listOf(from.funded(1_000_000L, 0)))
+        assertTrue("expected a change output", done.tx.outputs.size == payments.size + 1)
+        val expectedScript = scriptFromXpub(from, chain = 1, index = CHANGE_INDEX, changeType = expectChangeType)
+        val expectedPub = pubFromXpub(from, chain = 1, index = CHANGE_INDEX)
+        var changeAt = -1
+        for ((pos, out) in done.tx.outputs.withIndex()) {
+            val derivations = derivationEntries(done.outputMaps[pos])
+            val taprootDerivations = done.outputMaps[pos].filter { it.keyType == 0x07 || it.keyType == 0x05 }
+            assertTrue("no taproot derivation on a non-taproot change path", taprootDerivations.isEmpty())
+            if (out.scriptBytes.contentEquals(expectedScript)) {
+                changeAt = pos
+                assertEquals("change must carry exactly one BIP32 derivation", 1, derivations.size)
+                assertArrayEquals("derivation key is the change pubkey", expectedPub, derivations[0].keyData)
+                val path = parseBip32Derivation(derivations[0].value)
+                assertArrayEquals(
+                    "master fingerprint",
+                    Hex.decode(from.masterFingerprint),
+                    path.fingerprint
+                )
+                assertEquals("purpose", from.purpose, path.purpose)
+                assertEquals("coin type (mainnet)", 0, path.coin)
+                assertEquals("account", from.account, path.account)
+                assertEquals("change chain", 1, path.chain)
+                assertEquals("change index", CHANGE_INDEX, path.index)
+            } else {
+                assertTrue(
+                    "a payment must not carry derivation (position $pos)",
+                    derivations.isEmpty()
+                )
+            }
+        }
+        assertTrue("change output was not in the transaction", changeAt >= 0)
+        assertArrayEquals(
+            "re-derived script matches the change output",
+            expectedScript,
+            done.tx.outputs[changeAt].scriptBytes
+        )
+    }
+
+    private fun assertNoOutputCarriesDerivation(
+        from: Wallet,
+        payments: List<TransactionComposer.Payment>,
+        spendAll: Boolean = false,
+        coin: Long = 1_000_000L,
+    ) {
+        val done = composeBatch(composer(from), payments, listOf(from.funded(coin, 0)))
+        assertTrue("no change output", done.tx.outputs.size == payments.size)
+        for ((pos, _) in done.tx.outputs.withIndex()) {
+            assertTrue(
+                "no derivation when there is no change, output $pos",
+                derivationEntries(done.outputMaps[pos]).isEmpty()
+            )
+        }
+    }
+
+    private fun derivationEntries(map: List<Kv>) =
+        map.filter { it.keyType == PSBT.PSBT_OUT_BIP32_DERIVATION.toInt() and 0xff }
+
+    private fun pubFromXpub(from: Wallet, chain: Int, index: Int): ByteArray {
+        val hd = HD_Account(from.params, from.zpub, "", 0)
+        return hd.getChain(chain).getAddressAt(index).ecKey.pubKey
+    }
+
+    private fun scriptFromXpub(from: Wallet, chain: Int, index: Int, changeType: String): ByteArray {
+        val hd = HD_Account(from.params, from.zpub, "", 0)
+        val key = hd.getChain(chain).getAddressAt(index).ecKey
+        return when (changeType) {
+            "P2PKH" -> {
+                val addr = key.toAddress(from.params).toString()
+                ScriptBuilder.createOutputScript(Address.fromBase58(from.params, addr)).program
+            }
+            "P2SH" -> {
+                val addr = P2SH_P2WPKH(key.pubKey, from.params).addressAsString
+                ScriptBuilder.createOutputScript(Address.fromBase58(from.params, addr)).program
+            }
+            else -> {
+                val addr = SegwitAddress(key.pubKey, from.params).bech32AsString
+                Bech32UtilGeneric.getInstance().computeScriptPubKey(addr, from.params)
+            }
+        }
+    }
+
+    private class Bip32Path(
+        val fingerprint: ByteArray,
+        val purpose: Int,
+        val coin: Int,
+        val account: Int,
+        val chain: Int,
+        val index: Int,
+    )
+
+    private fun parseBip32Derivation(value: ByteArray): Bip32Path {
+        assertEquals("BIP32 derivation is fingerprint plus 5 uint32s", 24, value.size)
+        fun u32le(off: Int): Long {
+            var v = 0L
+            for (k in 0..3) v = v or ((value[off + k].toLong() and 0xffL) shl (8 * k))
+            return v
+        }
+        val hardened = 0x80000000L
+        fun unharden(off: Int, label: String): Int {
+            val raw = u32le(off)
+            assertTrue("$label should be hardened", raw and hardened != 0L)
+            return (raw - hardened).toInt()
+        }
+        return Bip32Path(
+            fingerprint = value.copyOfRange(0, 4),
+            purpose = unharden(4, "purpose"),
+            coin = unharden(8, "coin"),
+            account = unharden(12, "account"),
+            chain = u32le(16).toInt(),
+            index = u32le(20).toInt(),
+        )
+    }
+
+
+    @Test
     fun aSpendAllPaymentTakesTheRestOfABatch() {
         val composer = composer()
         val done = composeBatch(
@@ -290,9 +517,9 @@ class MultiOutputComposeTest {
             "refused ComposeException: Amount after fee is dust",
             batch(listOf(pay(P2TR, 99_500L), payRest(P2WPKH)), pool)
         )
-        // and a fixed total above the coins leaves a negative rest
+        // a fixed total above the coins is not dust
         assertEquals(
-            "refused ComposeException: Amount after fee is dust",
+            "refused ComposeException: Not enough funds",
             batch(listOf(pay(P2TR, 200_000L), payRest(P2WPKH)), pool)
         )
     }
@@ -412,14 +639,167 @@ class MultiOutputComposeTest {
         // A tie goes to the earliest payment among the tied types.
         assertEquals("P2SH", type(P2SH, P2PKH))
         assertEquals("P2PKH", type(P2PKH, P2SH))
-        // P2WPKH and P2SH each appear twice; P2TR does not join the P2WPKH
-        // count, so P2SH wins on its own, even though a P2WPKH comes first.
-        assertEquals("P2SH", type(P2WPKH, P2SH, P2TR, P2SH))
+        // P2TR counts as P2WPKH change, so it ties two P2SH; P2WPKH is first.
+        assertEquals("P2WPKH", type(P2WPKH, P2SH, P2TR, P2SH))
         // Two P2WPKH and two P2SH: the first of those types is P2WPKH.
         assertEquals("P2WPKH", type(P2WPKH, P2SH, P2WPKH, P2SH))
         // Same counts, but P2SH appears first.
         assertEquals("P2SH", type(P2SH, P2WPKH, P2SH, P2WPKH))
+
+        // Three bech32 types and two P2PKH: after mapping, P2WPKH wins 3-2.
+        assertEquals("P2WPKH", type(P2TR, P2WSH, P2WPKH, P2PKH, P2PKH))
     }
+
+    @Test
+    fun theSpendAllRestIsAcceptedAtTheDustLimitAndRefusedBelowIt() {
+        // L1: the absorbed leftover is compared with < 546, so 546 is a
+        // valid rest and 545 is refused, on both the batch and the
+        // single-payment absorb path.
+        val noChangeP2wpkh = 127L // 96 + 31
+        val acceptedCoin = 546L + noChangeP2wpkh
+        val refusedCoin = 545L + noChangeP2wpkh
+        assertTrue(
+            legacy(P2WPKH, 0L, listOf(wallet.funded(acceptedCoin, 0)), spendAll = true).startsWith("in=")
+        )
+        assertEquals(
+            "refused ComposeException: Amount after fee is dust",
+            legacy(P2WPKH, 0L, listOf(wallet.funded(refusedCoin, 0)), spendAll = true)
+        )
+        // the same numbers when the typed amount equals the coin
+        assertTrue(
+            legacy(P2WPKH, acceptedCoin, listOf(wallet.funded(acceptedCoin, 1))).startsWith("in=")
+        )
+        assertEquals(
+            "refused ComposeException: Amount after fee is dust",
+            legacy(P2WPKH, refusedCoin, listOf(wallet.funded(refusedCoin, 1)))
+        )
+
+        // batch: no-change fee for P2TR + P2WPKH is 96 + 43 + 31 = 170
+        val noChangeBatch = 170L
+        val coin = 100_000L
+        assertTrue(
+            batch(
+                listOf(pay(P2TR, coin - 546L - noChangeBatch), payRest(P2WPKH)),
+                listOf(wallet.funded(coin, 2))
+            ).startsWith("in=")
+        )
+        assertEquals(
+            "refused ComposeException: Amount after fee is dust",
+            batch(
+                listOf(pay(P2TR, coin - 545L - noChangeBatch), payRest(P2WPKH)),
+                listOf(wallet.funded(coin, 3))
+            )
+        )
+    }
+
+    @Test
+    fun aSpendAllBatchShortOfItsFixedTotalSaysNotEnoughFunds() {
+        val pool = listOf(wallet.funded(100_000L, 0))
+        // fixed payments already exceed the coins
+        assertEquals(
+            "refused ComposeException: Not enough funds",
+            batch(listOf(pay(P2TR, 200_000L), payRest(P2WPKH)), pool)
+        )
+        // the coins cover the fixed payments but not the fee
+        // 96 + 43 + 31 = 170, so 99_900 + 170 > 100_000
+        assertEquals(
+            "refused ComposeException: Not enough funds",
+            batch(listOf(pay(P2TR, 99_900L), payRest(P2WPKH)), pool)
+        )
+    }
+
+    @Test
+    fun paymentAddressesAreNormalisedOrRefusedClearly() {
+        val pool = listOf(wallet.funded(1_000_000L, 0))
+        val plain = batch(listOf(pay(P2TR, 50_000L), pay(P2WPKH, 60_000L)), pool)
+        assertTrue(plain.startsWith("in="))
+        assertEquals(plain, batch(listOf(pay(" $P2TR", 50_000L), pay(P2WPKH, 60_000L)), pool))
+        assertEquals(plain, batch(listOf(pay(P2TR, 50_000L), pay("\t$P2WPKH  ", 60_000L)), pool))
+        assertEquals(plain, batch(listOf(pay(P2TR.uppercase(), 50_000L), pay(P2WPKH, 60_000L)), pool))
+        val base58 = batch(listOf(pay(P2PKH, 50_000L), pay(P2WPKH, 60_000L)), pool)
+        assertEquals(base58, batch(listOf(pay("$P2PKH ", 50_000L), pay(P2WPKH, 60_000L)), pool))
+
+        val invalid = "refused ComposeException: Payment 1 is not a valid address"
+        assertEquals(
+            invalid,
+            batch(
+                listOf(
+                    pay("bc1P0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0", 50_000L),
+                    pay(P2WPKH, 60_000L)
+                ),
+                pool
+            )
+        )
+        assertEquals(invalid, batch(listOf(pay("not-an-address", 50_000L), pay(P2WPKH, 60_000L)), pool))
+        assertEquals(invalid, batch(listOf(pay("   ", 50_000L), pay(P2WPKH, 60_000L)), pool))
+        assertEquals(
+            "refused ComposeException: Payment 2 is not a valid address",
+            batch(
+                listOf(pay(P2WPKH, 50_000L), pay("bc1Qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", 60_000L)),
+                pool
+            )
+        )
+        assertEquals(
+            "refused ComposeException: Payment 1 is on the wrong network",
+            batch(
+                listOf(pay("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", 50_000L), pay(P2WPKH, 60_000L)),
+                pool
+            )
+        )
+        val testnetP2pkh = ECKey.fromPrivate(ByteArray(32) { 1 })
+            .toAddress(TestNet3Params.get()).toString()
+        assertEquals(
+            "refused ComposeException: Payment 1 is on the wrong network",
+            batch(
+                listOf(pay(testnetP2pkh, 50_000L), pay(P2WPKH, 60_000L)),
+                pool
+            )
+        )
+    }
+
+    @Test
+    fun aBatchThatFitsExactlyHasNoChangeAndTheFeeCoversTheSignedSize() {
+        // I3: coins == payments + the no-change fee. Payments stay at
+        // the amounts given; there is no change output.
+        // 96 + 31 + 43 = 170
+        val feeNoChange = 170L
+        val payments = listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L))
+        val coin = 90_000L + feeNoChange
+        val funded = wallet.funded(coin, 0)
+        val composer = composer()
+        val done = composeBatch(composer, payments, listOf(funded))
+        assertEquals(2, done.tx.outputs.size)
+        assertEquals(50_000L, valueTo(done, P2WPKH))
+        assertEquals(40_000L, valueTo(done, P2TR))
+        assertEquals(feeNoChange, done.fee)
+        assertEquals(coin - 90_000L, done.fee)
+        assertTrue(done.tx.outputs.none { it.scriptBytes.contentEquals(wallet.changeScript) })
+        assertEquals(90_000L, composer.getComposedAmountSats())
+
+        val signed = signNative(done.tx, funded.hex, wallet.privateKey(0))
+        val real = signed.virtualTransactionSize
+        assertTrue(
+            "estimate $feeNoChange vB must cover the signed size $real vB",
+            feeNoChange >= real
+        )
+        assertEquals(coin - signed.outputs.sumOf { it.value.value }, done.fee)
+
+        // the same exact fill on the single-payment path
+        val singleFee = 127L // 96 + 31
+        val singleCoin = 50_000L + singleFee
+        val singleFunded = wallet.funded(singleCoin, 1)
+        val single = composeBatch(composer(), listOf(pay(P2WPKH, 50_000L)), listOf(singleFunded))
+        assertEquals(1, single.tx.outputs.size)
+        assertEquals(50_000L, valueTo(single, P2WPKH))
+        assertEquals(singleFee, single.fee)
+        val signedSingle = signNative(single.tx, singleFunded.hex, wallet.privateKey(1))
+        val realSingle = signedSingle.virtualTransactionSize
+        assertTrue(
+            "single estimate $singleFee vB must cover the signed size $realSingle vB",
+            singleFee >= realSingle
+        )
+    }
+
 
     @Test
     fun aBatchDoesNotTakeTheFeeOutOfAFixedPayment() {
@@ -469,8 +849,17 @@ class MultiOutputComposeTest {
 
     private fun hex(b: ByteArray): String = Hex.toHexString(b)
 
-    private fun composer(): TransactionComposer =
-        TransactionComposer().also { it.setPubKey(listOf(wallet.pub)) }
+    private fun composer(from: Wallet = wallet): TransactionComposer =
+        TransactionComposer().also { it.setPubKey(listOf(from.pub)) }
+
+    private fun signNative(unsigned: Transaction, fundingHex: String, key: ECKey): Transaction {
+        val params = unsigned.params
+        val signed = Transaction(params, unsigned.bitcoinSerialize())
+        val funding = Transaction(params, Hex.decode(fundingHex))
+        signed.getInput(0).connect(funding.getOutput(0))
+        BIP_FORMAT.SEGWIT_NATIVE.sign(signed, 0, key)
+        return signed
+    }
 
     private fun valueTo(done: Composed, address: String): Long =
         done.tx.outputs.single { it.scriptBytes.contentEquals(scriptOf(address)) }.value.value
@@ -504,7 +893,8 @@ class MultiOutputComposeTest {
         payments: List<TransactionComposer.Payment>,
         pool: List<FundedUtxo>,
         explicit: Boolean = false,
-    ): String = outcome { composer ->
+        from: Wallet = wallet,
+    ): String = outcome(from) { composer ->
         composer.composePayments(
             inputUtxos = ArrayList(pool.map { it.utxo }),
             payments = payments,
@@ -520,7 +910,8 @@ class MultiOutputComposeTest {
         pool: List<FundedUtxo>,
         explicit: Boolean = false,
         spendAll: Boolean = false,
-    ): String = outcome { composer ->
+        from: Wallet = wallet,
+    ): String = outcome(from) { composer ->
         composer.compose(
             inputUtxos = ArrayList(pool.map { it.utxo }),
             inputAddress = destination,
@@ -532,9 +923,9 @@ class MultiOutputComposeTest {
     }
 
     /** Runs one compose and reduces it to a comparable string, or the refusal. */
-    private fun outcome(block: suspend (TransactionComposer) -> Boolean): String {
+    private fun outcome(from: Wallet = wallet, block: suspend (TransactionComposer) -> Boolean): String {
         val composer = TransactionComposer()
-        composer.setPubKey(listOf(wallet.pub))
+        composer.setPubKey(listOf(from.pub))
         return runBlocking {
             withTimeout(20_000) {
                 val fee = async { composer.getMinerFee().receive() }
@@ -600,62 +991,108 @@ class MultiOutputComposeTest {
         return DecodedPsbt(tx, outputMaps, global, inputMaps)
     }
 
-    private class Wallet(val params: NetworkParameters) {
+    private class Wallet(
+        val params: NetworkParameters,
+        val account: Int = 0,
+        val purpose: Int = 84,
+    ) {
         val zpub: String
         val changePubKey: ByteArray
         val changeScript: ByteArray
         val externalAddress: String
         val changeAddress: String
         val pub: PubKeyModel
+        val masterFingerprint: String
+        val addressType: AddressTypes = when (purpose) {
+            44 -> AddressTypes.BIP44
+            49 -> AddressTypes.BIP49
+            else -> AddressTypes.BIP84
+        }
 
         init {
             val seed = ByteArray(32) { (it + 1).toByte() }
             val master = HDKeyDerivation.createMasterPrivateKey(seed)
+            masterFingerprint = Hex.toHexString(master.identifier.copyOfRange(0, 4))
             val accountKey = HDKeyDerivation.deriveChildKey(
                 HDKeyDerivation.deriveChildKey(
-                    HDKeyDerivation.deriveChildKey(master, ChildNumber(84, true)),
+                    HDKeyDerivation.deriveChildKey(master, ChildNumber(purpose, true)),
                     ChildNumber(0, true)
                 ),
-                ChildNumber(0, true)
+                ChildNumber(account, true)
             )
+            val magic = when (purpose) {
+                44 -> XPUB.MAGIC_XPUB
+                49 -> XPUB.MAGIC_YPUB
+                else -> XPUB.MAGIC_ZPUB
+            }
             zpub = XPUB.makeXPUB(
-                XPUB.MAGIC_ZPUB,
+                magic,
                 accountKey.depth.toByte(),
                 accountKey.parentFingerprint,
                 accountKey.childNumber.i(),
                 accountKey.chainCode,
                 accountKey.pubKey
             )
-            val account = HD_Account(params, zpub, "", 0)
-            val changeKey = account.getChain(1).getAddressAt(CHANGE_INDEX).ecKey
+            val hd = HD_Account(params, zpub, "", 0)
+            val changeKey = hd.getChain(1).getAddressAt(CHANGE_INDEX).ecKey
             changePubKey = changeKey.pubKey
-            val changeAddress = SegwitAddress(changePubKey, params).bech32AsString
-            this.changeAddress = changeAddress
-            changeScript = Bech32UtilGeneric.getInstance().computeScriptPubKey(changeAddress, params)
+            val encoded = encodeKey(changeKey)
+            this.changeAddress = encoded.first
+            changeScript = encoded.second
             externalAddress = SegwitAddress(
                 ECKey.fromPrivate(ByteArray(32) { 0x42 }).pubKey,
                 params
             ).bech32AsString
             pub = PubKeyModel(
                 pubKey = zpub,
-                label = "Deposit",
-                type = AddressTypes.BIP84,
+                label = if (this.account == 2147483646) "Postmix" else "Deposit",
+                type = addressType,
                 change_index = CHANGE_INDEX,
                 fingerPrint = FINGERPRINT
             )
         }
 
+        fun encodeKey(key: ECKey): Pair<String, ByteArray> = when (addressType) {
+            AddressTypes.BIP44 -> {
+                val addr = key.toAddress(params).toString()
+                addr to ScriptBuilder.createOutputScript(Address.fromBase58(params, addr)).program
+            }
+            AddressTypes.BIP49 -> {
+                val addr = P2SH_P2WPKH(key.pubKey, params).addressAsString
+                addr to ScriptBuilder.createOutputScript(Address.fromBase58(params, addr)).program
+            }
+            else -> {
+                val addr = SegwitAddress(key.pubKey, params).bech32AsString
+                addr to Bech32UtilGeneric.getInstance().computeScriptPubKey(addr, params)
+            }
+        }
+
+        fun privateKey(index: Int): ECKey {
+            val seed = ByteArray(32) { (it + 1).toByte() }
+            val master = HDKeyDerivation.createMasterPrivateKey(seed)
+            val accountKey = HDKeyDerivation.deriveChildKey(
+                HDKeyDerivation.deriveChildKey(
+                    HDKeyDerivation.deriveChildKey(master, ChildNumber(purpose, true)),
+                    ChildNumber(0, true)
+                ),
+                ChildNumber(account, true)
+            )
+            return HDKeyDerivation.deriveChildKey(
+                HDKeyDerivation.deriveChildKey(accountKey, ChildNumber(0, false)),
+                ChildNumber(index, false)
+            )
+        }
+
         fun receiveAddress(index: Int): String {
-            val account = HD_Account(params, zpub, "", 0)
-            val key = account.getChain(0).getAddressAt(index).ecKey
-            return SegwitAddress(key.pubKey, params).bech32AsString
+            val hd = HD_Account(params, zpub, "", 0)
+            val key = hd.getChain(0).getAddressAt(index).ecKey
+            return encodeKey(key).first
         }
 
         fun funded(value: Long, index: Int): FundedUtxo {
-            val account = HD_Account(params, zpub, "", 0)
-            val key = account.getChain(0).getAddressAt(index).ecKey
-            val address = SegwitAddress(key.pubKey, params).bech32AsString
-            val script = Bech32UtilGeneric.getInstance().computeScriptPubKey(address, params)
+            val hd = HD_Account(params, zpub, "", 0)
+            val key = hd.getChain(0).getAddressAt(index).ecKey
+            val (address, script) = encodeKey(key)
             // #469: compose() verifies every input against the prev tx it fetches,
             // so the fixture txid is the real id of a real funding tx paying this
             // exact output; the fake Dojo below serves that hex by txid.

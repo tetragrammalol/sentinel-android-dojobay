@@ -313,8 +313,7 @@ public class MultiCahootsService extends AbstractCahootsService<MultiCahoots, Mu
             log.debug("Getting SaaS Threshold...");
         }
         Properties prop = new Properties();
-        try {
-            InputStream stream = new FileInputStream("whirlpool-cli-config.properties");
+        try (InputStream stream = new FileInputStream("whirlpool-cli-config.properties")) {
             prop.load(stream);
             String threshold = prop.getProperty("cli.threshold", Stonewallx2Service.THRESHOLD.toString());
             return Long.parseLong(threshold);

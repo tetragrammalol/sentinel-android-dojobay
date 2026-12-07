@@ -260,6 +260,14 @@ android {
     lint {
         abortOnError = false
         checkReleaseBuilds = false
+        // NewApi is a crash on devices below the call's API. Other findings
+        // stay non-blocking (abortOnError is false unless the NewApi-only
+        // CI pass is requested; see build-staging-apk.yml).
+        fatal += 'NewApi'
+        if (findProperty('sentinel.lintNewApiOnly') == 'true') {
+            abortOnError = true
+            checkOnly += 'NewApi'
+        }
     }
     // #210: Robolectric needs the merged app resources + manifest on the
     // classpath so the bottom-sheet recreation test can inflate real

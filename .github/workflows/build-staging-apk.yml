@@ -185,6 +185,11 @@ jobs:
       - name: Run staging unit tests
         run: ./gradlew --stacktrace :hummingbird-android:testDebugUnitTest :app:testStagingDebugUnitTest
 
+      - name: Guard - NewApi lint
+        # Restricted to NewApi so pre-existing lint findings do not fail CI.
+        # abortOnError is turned on by -Psentinel.lintNewApiOnly=true.
+        run: ./gradlew --stacktrace :app:lintStagingDebug -Psentinel.lintNewApiOnly=true
+
       - name: Collect APK and checksum
         if: always()
         shell: bash

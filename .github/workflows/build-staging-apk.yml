@@ -101,11 +101,14 @@ jobs:
           set -euo pipefail
 
           yes | sdkmanager --licenses >/dev/null || true
+          # Pin cmdline-tools (not latest) so a future bump cannot change
+          # lint behaviour without a review. 24.0 is the version latest
+          # resolved to on the 7 Dec 2026 CI run of this workflow.
           sdkmanager \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;34.0.0" \
-            "cmdline-tools;latest"
+            "cmdline-tools;24.0"
 
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew

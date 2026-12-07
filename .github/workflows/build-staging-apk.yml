@@ -104,7 +104,8 @@ jobs:
           sdkmanager \
             "platform-tools" \
             "platforms;android-35" \
-            "build-tools;34.0.0"
+            "build-tools;34.0.0" \
+            "cmdline-tools;latest"
 
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
@@ -188,7 +189,18 @@ jobs:
       - name: Guard - NewApi lint
         # Restricted to NewApi so pre-existing lint findings do not fail CI.
         # abortOnError is turned on by -Psentinel.lintNewApiOnly=true.
+        # checkDependencies covers Android library modules such as
+        # hummingbird-android. Java-library modules are checked by the
+        # following step, because Gradle lint cannot set a minSdk on them.
         run: ./gradlew --stacktrace :app:lintStagingDebug -Psentinel.lintNewApiOnly=true
+
+      - name: Guard - NewApi lint for java-library modules
+        shell: bash
+        run: bash scripts/lint-newapi-java-libraries.sh
+
+      - name: Guard - no unjustified NewApi suppression
+        shell: bash
+        run: python3 scripts/check-newapi-suppressions.py
 
       - name: Collect APK and checksum
         if: always()

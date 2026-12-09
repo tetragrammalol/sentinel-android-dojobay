@@ -7,7 +7,11 @@ import com.samourai.sentinel.data.db.SentinelCollectionStore
 import com.samourai.sentinel.helpers.SafeJson
 import com.samourai.sentinel.helpers.toJSON
 import com.samourai.sentinel.send.SuggestedFee
+import com.samourai.sentinel.ui.dojo.DojoUtility
+import com.samourai.sentinel.util.apiScope
 import com.samourai.sentinel.util.dataBaseScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import com.samourai.wallet.util.FeeUtil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -24,6 +28,7 @@ class FeeRepository : FeeUtil() {
 
     private val apiService: ApiService by inject(ApiService::class.java)
     private var fees: MutableLiveData<ArrayList<SuggestedFee>> = MutableLiveData(arrayListOf())
+    private val dojoUtility: DojoUtility by inject(DojoUtility::class.java)
     private val sentinelCollectionStore: SentinelCollectionStore by inject(SentinelCollectionStore::class.java)
 
     private var lowFee: SuggestedFee? = null
@@ -89,6 +94,27 @@ class FeeRepository : FeeUtil() {
             // (#73).
         } catch (e: Exception) {
             throw Exception(e.message)
+        }
+    }
+
+    /**
+     * #784: a stale, unknown-age or defaults-only cache is refreshed
+     * when a Dojo is configured, instead of waiting for the next sync
+     * round. Fire-and-forget: callers compose on the tiers they have,
+     * the [getFees] LiveData redraws the freshness note when the answer
+     * lands, and a failure leaves the note as it was.
+     */
+    fun refreshIfStale(scope: CoroutineScope = apiScope) {
+        if (freshness() !is FeeFreshness.Fresh && dojoUtility.isDojoEnabled()) {
+            scope.launch {
+                try {
+                    getDynamicFees()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // A failed refresh is the stale note's own message.
+                }
+            }
         }
     }
 

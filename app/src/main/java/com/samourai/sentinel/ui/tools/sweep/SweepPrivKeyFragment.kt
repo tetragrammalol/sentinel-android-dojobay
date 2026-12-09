@@ -1207,6 +1207,10 @@ class PreviewBottomSheet : GenericBottomSheet() {
             it.attach()
             it.showFreshness(feeRepository.freshness())
         }
+        // #784: same as Send: a stale, unknown-age or defaults-only cache
+        // is refreshed when a Dojo is configured. Sweep's slider cost
+        // readout is not blocked while the fetch runs.
+        feeRepository.refreshIfStale()
     }
 
     /** #643: every cost readout goes through here, so street mode masks it on each rewrite. */

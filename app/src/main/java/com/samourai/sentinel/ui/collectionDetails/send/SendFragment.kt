@@ -1549,7 +1549,11 @@ class SendFragment : Fragment() {
             it.attach()
             it.showFreshness(feeRepository.freshness())
         }
-        // A sync round that lands while Send is open refreshes the note.
+        // #784: not fresh (stale, unknown age, or the defaults) with a
+        // Dojo configured: fetch again now instead of showing a possibly
+        // hours-old rate. Non-blocking; the observer above repaints the
+        // note when the answer lands.
+        feeRepository.refreshIfStale()
         feeRepository.getFees().observe(viewLifecycleOwner) {
             customFeeControl?.showFreshness(feeRepository.freshness())
         }

@@ -135,6 +135,24 @@ class DojoUtility {
         applyAuthTokens(readDojoAuthTokens(body))
     }
 
+    /**
+     * #709: [setAuthToken] for an answer that came back over the
+     * network: writes only while the pairing is still the one the
+     * request left under ([sentGeneration], captured before the call).
+     * An unpair ([clearDojo]) or a re-pair in between bumps the
+     * generation inside the same lock, and the late answer is dropped
+     * instead of persisting the previous Dojo's credentials. The
+     * pairing commit's own [applyAuthTokens] call stays
+     * unconditional: it is the new Dojo's login, written after the
+     * commit redefined the pairing.
+     */
+    fun setAuthTokenIfCurrent(body: String, sentGeneration: Long): Boolean =
+        DojoReportedVersion.withPairingCurrent(sentGeneration) {
+            applyAuthTokens(readDojoAuthTokens(body))
+            true
+        } ?: false
+
+
     /** Writes tokens that [readDojoAuthTokens] already extracted. */
     internal fun applyAuthTokens(tokens: DojoAuthTokens) {
         prefsUtil.authorization = tokens.accessToken

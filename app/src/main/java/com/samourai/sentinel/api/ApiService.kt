@@ -261,13 +261,17 @@ open class ApiService {
         }
         return apiScope.launch(failureHandler) {
             if (dojoUtility.getApiKey() != null) {
+                // #709: capture the pairing before the call; a late
+                // answer must not write tokens after an unpair or a
+                // re-pair redefined the pairing while it was in flight.
+                val sentGeneration = DojoReportedVersion.pairingGeneration()
                 // No catch-and-wrap: let the original exception (type and
                 // stack intact) complete the Job so observers can
                 // classify it; the CEH above keeps it off the process.
                 val response = authenticateDojo(dojoUtility.getApiKey()!!)
                 if (response.isSuccessful) {
                     val string = response.body?.string()
-                    string?.let { dojoUtility.setAuthToken(it) }
+                    string?.let { dojoUtility.setAuthTokenIfCurrent(it, sentGeneration) }
                 }
             }
         }
@@ -328,6 +332,11 @@ open class ApiService {
     )
 
     private suspend fun performDojoRefresh(): Boolean {
+        // #709: the pairing both requests leave under. An unpair or a
+        // re-pair while a call is in flight bumps it, and the late
+        // answer is dropped instead of writing the previous Dojo's
+        // credentials over the new pairing (or over nothing).
+        val sentGeneration = DojoReportedVersion.pairingGeneration()
         // 1. Preferred: exchange the refresh token.
         val refreshToken = prefsUtil.refreshToken
         if (!refreshToken.isNullOrEmpty()) {
@@ -335,7 +344,7 @@ open class ApiService {
                 val response = refreshDojoToken(refreshToken)
                 val body = response.body?.string()
                 if (response.isSuccessful && body != null && body.contains("authorizations")) {
-                    dojoUtility.setAuthToken(body)
+                    dojoUtility.setAuthTokenIfCurrent(body, sentGeneration)
                     Timber.i("Dojo token refreshed via /auth/refresh")
                     return true
                 }
@@ -358,7 +367,7 @@ open class ApiService {
             val response = authenticateDojo(apiKey)
             val body = response.body?.string()
             if (response.isSuccessful && body != null && body.contains("authorizations")) {
-                dojoUtility.setAuthToken(body)
+                dojoUtility.setAuthTokenIfCurrent(body, sentGeneration)
                 Timber.i("Dojo token refreshed via /auth/login")
                 return true
             }

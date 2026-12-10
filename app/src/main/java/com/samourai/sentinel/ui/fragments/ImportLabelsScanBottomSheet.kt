@@ -199,11 +199,21 @@ class ImportLabelsScanBottomSheet : BottomSheetDialogFragment() {
         // registry bytes are not always a ByteArray, so the cast can fail.
         // Nothing else is caught: runCatching here used to swallow every
         // Throwable, including CancellationException and Errors.
+        // hummingbird 1.7.4's decodeFromRegistry runs
+        // CborDecoder.decode(bytes).get(0) outside its CborException
+        // handler, so a bytes UR with an empty CBOR payload (for example
+        // "ur:bytes/aeaeaeae") throws IndexOutOfBoundsException. Refuse an
+        // empty payload before the library sees it, and catch the
+        // IndexOutOfBoundsException as a second guard.
+        val cborBytes = result.ur.cborBytes
+        if (cborBytes == null || cborBytes.isEmpty()) return null
         val text = try {
             String(result.ur.decodeFromRegistry() as ByteArray, StandardCharsets.UTF_8)
         } catch (_: UR.InvalidCBORException) {
             null
         } catch (_: ClassCastException) {
+            null
+        } catch (_: IndexOutOfBoundsException) {
             null
         } ?: return null
         return if (isValidLabelsJsonl(text)) text else null

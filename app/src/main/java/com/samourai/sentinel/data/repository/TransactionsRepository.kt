@@ -185,6 +185,11 @@ class TransactionsRepository {
         // ProvenEmpty); on every other exit they are marked unconfirmed.
         val appliedPubs = ArrayList<Pair<String, Boolean>>()
         var roundProven = false
+        // #769: account/change counters a /wallet answer carried this
+        // round, held until the round is proven. Applied below as a
+        // monotonic max, never a plain write, and a jump past the receive
+        // gap is flagged instead of silently accepted.
+        val pendingIndexes = ArrayList<Triple<String, Int, Int>>()
         try {
             logThreadInfo("fetchFromServer")
             val collection = collectionRepository.findById(collectionId)
@@ -400,11 +405,23 @@ class TransactionsRepository {
                             val address =
                                 response.addresses?.find { address -> address.address == collection.pubs[index].pubKey }
                             if (address != null) {
-                                address.accountIndex?.let { accIndex ->
-                                    collection.pubs[index].account_index = accIndex
-                                }
-                                address.changeIndex?.let { changeIndex ->
-                                    collection.pubs[index].change_index = changeIndex
+                                val accIndex = address.accountIndex
+                                val changeIndex = address.changeIndex
+                                if (accIndex != null || changeIndex != null) {
+                                    // #769: staged, not written. The round
+                                    // is not proven yet (paging may fail,
+                                    // a sibling pub may fail, saveTx may
+                                    // find no collection), and an
+                                    // unproven answer must not move the
+                                    // counters Receive, Deposit and the
+                                    // change walk read.
+                                    pendingIndexes.add(
+                                        Triple(
+                                            collection.pubs[index].pubKey,
+                                            accIndex ?: collection.pubs[index].account_index,
+                                            changeIndex ?: collection.pubs[index].change_index,
+                                        )
+                                    )
                                 }
                             }
                         }
@@ -771,7 +788,67 @@ class TransactionsRepository {
                     PubSyncHealth.markUnconfirmed(pubKey)
                 }
             }
+            // #769: a proven round is the only one that may move the
+            // account/change counters. Applied as a monotonic max, so a
+            // buggy or hostile answer can never walk a receive or change
+            // counter backwards past the addresses already handed out;
+            // a jump larger than the receive gap is flagged, not silently
+            // accepted, because a restore from seed only searches inside
+            // the gap and funds past it can be missed.
+            if (roundProven) {
+                applyProvenIndexes(collectionId, pendingIndexes)
+            }
         }
+    }
+
+    /**
+     * #769: moves [pendingIndexes] onto the stored pubs after a proven
+     * round only. Monotonic: each counter keeps its highest-ever value.
+     * A jump past the receive gap ([INDEX_JUMP_FLAG_LIMIT]) is flagged in
+     * the log for the maintainer; the counters still advance, because a
+     * genuinely busier wallet must not have its receive path pinned to a
+     * stale index.
+     */
+    private fun applyProvenIndexes(collectionId: String, pending: List<Triple<String, Int, Int>>) {
+        if (pending.isEmpty()) return
+        val collection = collectionRepository.findById(collectionId) ?: return
+        var changed = false
+        for ((pubKey, accIndex, changeIndex) in pending) {
+            val pub = collection.pubs.singleOrNull { it.pubKey == pubKey } ?: continue
+            if (accIndex > pub.account_index) {
+                if (accIndex - pub.account_index > INDEX_JUMP_FLAG_LIMIT) {
+                    Timber.w(
+                        "fetchFromServer: account_index jumped to $accIndex from ${pub.account_index} " +
+                            "for $pubKey in $collectionId - past the receive gap, verify the Dojo answer"
+                    )
+                }
+                pub.account_index = accIndex
+                changed = true
+            }
+            if (changeIndex > pub.change_index) {
+                if (changeIndex - pub.change_index > INDEX_JUMP_FLAG_LIMIT) {
+                    Timber.w(
+                        "fetchFromServer: change_index jumped to $changeIndex from ${pub.change_index} " +
+                            "for $pubKey in $collectionId - past the receive gap, verify the Dojo answer"
+                    )
+                }
+                pub.change_index = changeIndex
+                changed = true
+            }
+        }
+        if (changed) {
+            collectionRepository.update(collection)
+        }
+    }
+
+    /**
+     * #769: how far a counter may advance in one proven round before the
+     * jump is flagged. The receive walk itself gives up at 100 indexes
+     * (RECEIVE_WALK_CEILING); a single round leaping further than that
+     * is not organic use.
+     */
+    private companion object {
+        const val INDEX_JUMP_FLAG_LIMIT = 100
     }
 
     /**

@@ -68,6 +68,11 @@ class PinVault(
             store.pinEnabled = true
             return
         }
+        // #790: no PIN data, yet current-format payloads exist. A new data
+        // key would leave them unreadable, so refuse (see [unlock]).
+        if (store.hasModernPayloads()) {
+            throw PinDataMissingException()
+        }
         // A previous verifier means payload files may still be in the
         // previous format. Refuse a different PIN so those files stay readable.
         if (!store.pinHash.isNullOrBlank() && !legacyMatches(pin)) {
@@ -122,14 +127,23 @@ class PinVault(
                 return UnlockResult.WrongPin
             } catch (e: SealKeyLostException) {
                 return keyLost()
+            } catch (e: SealDamagedException) {
+                return damaged()
             } catch (e: SealRemovedException) {
                 return sealRemoved()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Timber.w(e, "PIN material could not be opened")
                 return UnlockResult.Unavailable(UNAVAILABLE)
             }
             dek.fill(0)
             return UnlockResult.Success
+        }
+        // #790: a legacy verifier with no PIN data and current-format
+        // payloads is not a previous install, see [unlock].
+        if (store.hasModernPayloads()) {
+            return pinDataMissing()
         }
         return if (legacyMatches(pin)) UnlockResult.Success else UnlockResult.WrongPin
     }
@@ -150,8 +164,12 @@ class PinVault(
                 return UnlockResult.WrongPin
             } catch (e: SealKeyLostException) {
                 return keyLost()
+            } catch (e: SealDamagedException) {
+                return damaged()
             } catch (e: SealRemovedException) {
                 return sealRemoved()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Timber.w(e, "Unlock material could not be opened")
                 return UnlockResult.Unavailable(UNAVAILABLE)
@@ -166,6 +184,14 @@ class PinVault(
                 markPayloadsCurrent()
             }
             return UnlockResult.Success
+        }
+        // #790: the PIN data is blank and only a legacy verifier is left. A
+        // previous install has previous-format payloads and migrates here.
+        // Current-format payloads cannot exist without the PIN data that
+        // opens them, so this is lost or removed PIN data. Migrating would
+        // mint a new data key over files the real one still protects.
+        if (store.hasModernPayloads() || modernPayloadOnDisk(records)) {
+            return pinDataMissing()
         }
         if (!legacyMatches(pin)) {
             return UnlockResult.WrongPin
@@ -323,6 +349,11 @@ class PinVault(
         return UnlockResult.Unavailable(SEAL_KEY_LOST, UnavailableReason.SEAL_KEY_LOST)
     }
 
+    private fun damaged(): UnlockResult {
+        Timber.w("Sealed PIN wrap did not verify under the keystore key")
+        return UnlockResult.Unavailable(SEAL_DAMAGED, UnavailableReason.SEAL_DAMAGED)
+    }
+
     private fun sealRemoved(): UnlockResult {
         Timber.w("Unsealed PIN wrap refused after a seal was recorded")
         return UnlockResult.Unavailable(SEAL_REMOVED, UnavailableReason.SEAL_REMOVED)
@@ -375,6 +406,10 @@ class PinVault(
             throw e
         } catch (e: Exception) {
             Timber.w("PIN wrap still unsealed: %s", e.javaClass.simpleName)
+        } catch (e: LinkageError) {
+            Timber.w("PIN wrap still unsealed: %s", e.javaClass.simpleName)
+        } catch (e: AssertionError) {
+            Timber.w("PIN wrap still unsealed: %s", e.javaClass.simpleName)
         }
     }
 
@@ -395,6 +430,13 @@ class PinVault(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            Timber.w("PIN wrap stored without the keystore seal: %s", e.javaClass.simpleName)
+            null
+        } catch (e: LinkageError) {
+            // A broken vendor provider can fail after the probe passed.
+            Timber.w("PIN wrap stored without the keystore seal: %s", e.javaClass.simpleName)
+            null
+        } catch (e: AssertionError) {
             Timber.w("PIN wrap stored without the keystore seal: %s", e.javaClass.simpleName)
             null
         }
@@ -471,13 +513,21 @@ class PinVault(
                 sealer.open(wrap)
             } catch (e: SealKeyLostException) {
                 throw e
+            } catch (e: SealDamagedException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                throw SealUnavailableException(e)
+            } catch (e: LinkageError) {
+                throw SealUnavailableException(e)
+            } catch (e: AssertionError) {
                 throw SealUnavailableException(e)
             }
         } else {
             // #790: an unsealed wrap after a seal was recorded is a copy
             // of an earlier wrap written back. Refused, and not resealed.
-            if (marker.isSet()) {
+            if (sealMarkerIsSet()) {
                 throw SealRemovedException()
             }
             wrap
@@ -501,6 +551,23 @@ class PinVault(
         }
     }
 
+    /**
+     * The marker, read for an unsealed wrap. A marker that cannot be read
+     * is not taken as "not set": while this process's keystore works, the
+     * unlock is refused as unavailable (the next attempt can read it).
+     * When the keystore is down altogether ([AtRestSealer.seals] false,
+     * so no seal can be checked or made), an unreadable marker is the same
+     * outage and the unsealed wrap opens as before, with the warning.
+     */
+    private fun sealMarkerIsSet(): Boolean {
+        return try {
+            marker.isSet()
+        } catch (e: SealUnavailableException) {
+            if (sealer.seals) throw e
+            false
+        }
+    }
+
     private fun decode(value: String): ByteArray {
         if (value.isEmpty()) {
             throw SealUnavailableException()
@@ -517,6 +584,10 @@ class PinVault(
         private const val UNAVAILABLE = "Could not open saved unlock data. Try again."
         internal const val SEAL_KEY_LOST =
             "Device keystore lost the key for your saved PIN data. Restore from a backup."
+        internal const val SEAL_DAMAGED =
+            "Saved PIN data could not be verified with this device's keystore key. " +
+                "The key or the saved data may be damaged. " +
+                "If this keeps happening after a restart, restore from a backup."
         internal const val SEAL_REMOVED =
             "Saved PIN data lost its device keystore seal and will not be opened. Restore from a backup."
         internal const val PIN_DATA_MISSING =
@@ -536,6 +607,9 @@ interface PinMaterialStore {
 
     /** #790 tripwire input: payload files on disk are stored encrypted. */
     fun hasEncryptedPayloads(): Boolean = false
+
+    /** #790: payload files on disk are in the current encrypted format. */
+    fun hasModernPayloads(): Boolean = false
 
     /**
      * #790: true when a PIN wrap is stored without the keystore seal.
@@ -580,6 +654,8 @@ class PrefsPinMaterialStore(private val prefs: PrefsUtil) : PinMaterialStore {
         }
 
     override fun hasEncryptedPayloads(): Boolean = prefs.hasEncryptedPayloads()
+
+    override fun hasModernPayloads(): Boolean = prefs.hasModernPayloads()
 }
 
 class MemoryPinMaterialStore : PinMaterialStore {
@@ -588,6 +664,7 @@ class MemoryPinMaterialStore : PinMaterialStore {
     override var pinKeyMaterial: String? = ""
     var payloads: List<PayloadRecord> = emptyList()
     override fun hasEncryptedPayloads(): Boolean = encryptedPayloadOnDisk(payloads)
+    override fun hasModernPayloads(): Boolean = modernPayloadOnDisk(payloads)
 }
 
 sealed class UnlockResult {
@@ -606,6 +683,8 @@ enum class UnavailableReason {
     TRY_AGAIN,
     /** The keystore key that sealed the PIN data is gone. */
     SEAL_KEY_LOST,
+    /** The sealed PIN data no longer verifies under the keystore key. */
+    SEAL_DAMAGED,
     /** An unsealed wrap after a seal was recorded (written back). */
     SEAL_REMOVED,
     /** Encrypted payloads on disk, but no PIN data in the preferences. */
@@ -615,3 +694,5 @@ enum class UnavailableReason {
 private class WrongPinException : Exception()
 
 private class SealRemovedException : Exception()
+
+private class PinDataMissingException : Exception()

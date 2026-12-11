@@ -5,6 +5,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -141,13 +142,14 @@ class KeystoreErrorProbeTest {
     }
 
     @Test
-    fun keystoreMarkerWithoutAKeystoreIsNotSetAndNeverThrows() {
-        // Plain JVM: no AndroidKeyStore provider.
+    fun keystoreMarkerWithoutAKeystoreIsUnreadableAndWritesNeverThrow() {
+        // Plain JVM: no AndroidKeyStore provider. A read says so instead of
+        // answering "not set"; set and clear still never throw.
         val marker = KeystoreSealMarker("synthetic_marker_alias")
-        assertFalse(marker.isSet())
+        assertThrows(SealUnavailableException::class.java) { marker.isSet() }
         marker.set()
         marker.clear()
-        assertFalse(marker.isSet())
+        assertThrows(SealUnavailableException::class.java) { marker.isSet() }
     }
 
     private fun vendorErrors(): List<Throwable> = listOf(

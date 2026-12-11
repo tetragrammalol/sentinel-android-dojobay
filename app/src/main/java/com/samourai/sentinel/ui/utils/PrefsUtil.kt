@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import com.samourai.sentinel.core.access.DojoTokenStore
 import com.samourai.sentinel.core.access.encryptedPayloadOnDisk
+import com.samourai.sentinel.core.access.modernPayloadOnDisk
 import com.samourai.sentinel.data.db.appWalletPayloads
 import com.samourai.sentinel.data.repository.FeeRepository
 import com.samourai.sentinel.ui.webview.ExplorerBinding
@@ -258,6 +259,9 @@ class PrefsUtil(context: Context) : Preferences(context, "${context.packageName}
      * not a property, so [export] (which reflects over properties) skips it.
      */
     fun hasEncryptedPayloads(): Boolean = encryptedPayloadOnDisk(appWalletPayloads(appContext.filesDir))
+
+    /** #790: any wallet payload file on disk is in the current encrypted format. */
+    fun hasModernPayloads(): Boolean = modernPayloadOnDisk(appWalletPayloads(appContext.filesDir))
 
 
     /**

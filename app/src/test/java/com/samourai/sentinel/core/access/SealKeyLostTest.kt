@@ -4,6 +4,7 @@ import com.samourai.wallet.crypto.AesGcm
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -53,14 +54,46 @@ class SealKeyLostTest {
     }
 
     @Test
-    fun openWithAReplacedKeyIsKeyLost() {
-        val sealed = sealWith(softKey(), PLAIN)
-        try {
-            AndroidKeystoreSealer.openSealed(softKey(), sealed)
-            fail("opened with a different key")
-        } catch (e: SealKeyLostException) {
-            // expected
+    fun aTagThatDoesNotVerifyIsDamagedNotLostKey() {
+        // A different key and a flipped bit look the same to the cipher:
+        // the key is there, the value does not verify. Neither is reported
+        // as a lost key, which would point straight at a backup restore.
+        val key = softKey()
+        val sealed = sealWith(key, PLAIN)
+        val flipped = sealed.copyOf().also { it[it.size - 1] = (it[it.size - 1].toInt() xor 1).toByte() }
+        for ((openKey, blob) in listOf(softKey() to sealed, key to flipped)) {
+            try {
+                AndroidKeystoreSealer.openSealed(openKey, blob)
+                fail("opened a value that does not verify")
+            } catch (e: SealDamagedException) {
+                // expected
+            }
         }
+    }
+
+    @Test
+    fun unlockAndVerifyReportADamagedSealWithNeutralWordingAndChangeNothing() {
+        val store = MemoryPinMaterialStore()
+        val keystore = LosableSealer()
+        PinVault(store, access, keystore, MemorySealMarker()).enable(PIN)
+        val stored = store.pinKeyMaterial
+        keystore.damaged = true
+        clearAccess()
+        val result = PinVault(store, access, keystore, MemorySealMarker()).unlock(PIN)
+        result as UnlockResult.Unavailable
+        assertEquals(UnavailableReason.SEAL_DAMAGED, result.reason)
+        assertEquals(PinVault.SEAL_DAMAGED, result.message)
+        assertTrue(result.message.contains("keystore"))
+        assertTrue(result.message.contains("may be damaged"))
+        assertTrue(result.message.contains("restart"))
+        // No blame on the keystore alone, and no "lost".
+        assertFalse(result.message.contains("lost"))
+        assertFalse(result.message.contains("\u2014"))
+        assertTrue(access.dataKey == null)
+        assertEquals(stored, store.pinKeyMaterial)
+        val checked = PinVault(store, access, keystore, MemorySealMarker()).verify(PIN)
+        assertEquals(UnavailableReason.SEAL_DAMAGED, (checked as UnlockResult.Unavailable).reason)
+        assertEquals(stored, store.pinKeyMaterial)
     }
 
     @Test
@@ -119,11 +152,13 @@ class SealKeyLostTest {
         private val key = ByteArray(AesGcm.KEY_LEN).also { SecureRandom().nextBytes(it) }
         var lost = false
         var transient = false
+        var damaged = false
         override val seals: Boolean = true
         override fun seal(plain: ByteArray): ByteArray = AesGcm.encrypt(key, plain)
         override fun open(sealed: ByteArray): ByteArray {
             if (transient) throw ProviderException("synthetic transient failure")
             if (lost) throw SealKeyLostException()
+            if (damaged) throw SealDamagedException()
             return AesGcm.decrypt(key, sealed)
         }
     }

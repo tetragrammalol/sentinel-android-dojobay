@@ -21,9 +21,22 @@ import java.io.IOException
  * is not counted.
  */
 fun encryptedPayloadOnDisk(records: List<PayloadRecord>): Boolean =
-    records.any { isEncryptedOnDisk(it.file) }
+    records.any { isEncryptedOnDisk(it.file, modernOnly = false) }
 
-private fun isEncryptedOnDisk(file: File): Boolean {
+/**
+ * True when any of [records] is stored in the current encrypted format.
+ *
+ * A file in the previous format is not counted: an install that still has
+ * only the previous verifier legitimately has those, and its first unlock
+ * rewrites them. A current-format file can exist only after the PIN data
+ * that opens it was stored, so finding one while that data is blank means
+ * the PIN data was lost, and a legacy verifier must not be allowed to
+ * start over with a new data key.
+ */
+fun modernPayloadOnDisk(records: List<PayloadRecord>): Boolean =
+    records.any { isEncryptedOnDisk(it.file, modernOnly = true) }
+
+private fun isEncryptedOnDisk(file: File, modernOnly: Boolean): Boolean {
     if (!file.isFile || file.length() == 0L) {
         return false
     }
@@ -38,7 +51,7 @@ private fun isEncryptedOnDisk(file: File): Boolean {
         Timber.w("Could not read the start of %s: %s", file.name, e.javaClass.simpleName)
         return false
     }
-    return PayloadCipher.isModern(head) || isLegacyOpenSslPayload(head)
+    return PayloadCipher.isModern(head) || (!modernOnly && isLegacyOpenSslPayload(head))
 }
 
 private const val HEAD_BYTES = 64

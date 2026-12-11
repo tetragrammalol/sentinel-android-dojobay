@@ -35,9 +35,11 @@ class AndroidKeystoreSealer(private val alias: String = ALIAS) : AtRestSealer {
 
     /**
      * Never creates a key: a value sealed under a key that is gone can
-     * not be opened by a new one. A missing key, or a tag that no longer
-     * verifies, is [SealKeyLostException]. Other keystore failures keep
-     * their own type, so a caller can still treat them as transient.
+     * not be opened by a new one. A missing key is [SealKeyLostException].
+     * A tag that no longer verifies is [SealDamagedException]: the cause
+     * may be the key or the stored bytes, so it is reported separately.
+     * Other keystore failures keep their own type, so a caller can still
+     * treat them as transient.
      */
     override fun open(sealed: ByteArray): ByteArray {
         synchronized(gate) {
@@ -89,7 +91,7 @@ class AndroidKeystoreSealer(private val alias: String = ALIAS) : AtRestSealer {
             return try {
                 cipher.doFinal(body)
             } catch (e: AEADBadTagException) {
-                throw SealKeyLostException(e)
+                throw SealDamagedException(e)
             }
         }
     }

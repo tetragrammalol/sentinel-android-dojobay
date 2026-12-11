@@ -123,7 +123,7 @@ class PinWrapSealTest {
     fun keystoreAbsentAtEnableStoresAFlaggedUnsealedWrapAndStillUnlocks() {
         val store = MemoryPinMaterialStore()
         val absent = AtRestSealers.probe { throw KeyStoreException("synthetic") }
-        PinVault(store, access, absent).enable(PIN)
+        PinVault(store, access, absent, MemorySealMarker()).enable(PIN)
 
         assertFalse(sealedField(store))
         assertTrue(store.isWrapUnsealed())
@@ -131,10 +131,10 @@ class PinWrapSealTest {
         assertEquals(WARNING, pinEnabledSummary(store, WARNING))
 
         clearAccess()
-        assertEquals(UnlockResult.Success, PinVault(store, access, absent).unlock(PIN))
+        assertEquals(UnlockResult.Success, PinVault(store, access, absent, MemorySealMarker()).unlock(PIN))
         assertTrue("still flagged while the keystore is absent", store.isWrapUnsealed())
         clearAccess()
-        assertEquals(UnlockResult.WrongPin, PinVault(store, access, absent).unlock("97531"))
+        assertEquals(UnlockResult.WrongPin, PinVault(store, access, absent, MemorySealMarker()).unlock("97531"))
     }
 
     @Test
@@ -145,7 +145,7 @@ class PinWrapSealTest {
         store.pinEnabled = true
         val absent = UnavailableAtRestSealer("KeyStoreException")
 
-        assertEquals(UnlockResult.Success, PinVault(store, access, absent).unlock(PIN))
+        assertEquals(UnlockResult.Success, PinVault(store, access, absent, MemorySealMarker()).unlock(PIN))
         assertTrue(store.isWrapUnsealed())
         assertTrue(access.dataKey != null)
     }
@@ -157,7 +157,7 @@ class PinWrapSealTest {
         val store = MemoryPinMaterialStore()
         val keystore = SwitchableSealer()
         keystore.failing = true
-        PinVault(store, access, keystore).enable(PIN)
+        PinVault(store, access, keystore, MemorySealMarker()).enable(PIN)
         val firstKey = access.dataKey!!.copyOf()
         assertTrue(store.isWrapUnsealed())
         val before = JSONObject(store.pinKeyMaterial!!)
@@ -165,7 +165,7 @@ class PinWrapSealTest {
         // Process death: nothing in memory survives. Only the stored wrap does.
         clearAccess()
         keystore.failing = false
-        assertEquals(UnlockResult.Success, PinVault(store, access, keystore).unlock(PIN))
+        assertEquals(UnlockResult.Success, PinVault(store, access, keystore, MemorySealMarker()).unlock(PIN))
         assertTrue(access.dataKey!!.contentEquals(firstKey))
         assertTrue(store.isWrapSealed())
         assertFalse(store.isWrapUnsealed())
@@ -178,37 +178,37 @@ class PinWrapSealTest {
 
         // It really is sealed now: it opens only with this keystore key.
         clearAccess()
-        assertEquals(UnlockResult.Success, PinVault(store, access, keystore).unlock(PIN))
+        assertEquals(UnlockResult.Success, PinVault(store, access, keystore, MemorySealMarker()).unlock(PIN))
         clearAccess()
-        assertTrue(PinVault(store, access, SwitchableSealer()).unlock(PIN) is UnlockResult.Unavailable)
+        assertTrue(PinVault(store, access, SwitchableSealer(), MemorySealMarker()).unlock(PIN) is UnlockResult.Unavailable)
         clearAccess()
-        assertTrue(PinVault(store, access, UnavailableAtRestSealer("x")).unlock(PIN) is UnlockResult.Unavailable)
+        assertTrue(PinVault(store, access, UnavailableAtRestSealer("x"), MemorySealMarker()).unlock(PIN) is UnlockResult.Unavailable)
         firstKey.fill(0)
     }
 
     @Test
     fun resealThatFailsKeepsUnlockWorkingAndRetriesLater() {
         val store = MemoryPinMaterialStore()
-        PinVault(store, access, UnavailableAtRestSealer("KeyStoreException")).enable(PIN)
+        PinVault(store, access, UnavailableAtRestSealer("KeyStoreException"), MemorySealMarker()).enable(PIN)
         val unsealed = store.pinKeyMaterial
 
         val keystore = SwitchableSealer()
         keystore.failOpen = true
         clearAccess()
-        assertEquals(UnlockResult.Success, PinVault(store, access, keystore).unlock(PIN))
+        assertEquals(UnlockResult.Success, PinVault(store, access, keystore, MemorySealMarker()).unlock(PIN))
         assertEquals("a reseal that did not verify is not written", unsealed, store.pinKeyMaterial)
         assertTrue(store.isWrapUnsealed())
 
         keystore.failOpen = false
         clearAccess()
-        assertEquals(UnlockResult.Success, PinVault(store, access, keystore).unlock(PIN))
+        assertEquals(UnlockResult.Success, PinVault(store, access, keystore, MemorySealMarker()).unlock(PIN))
         assertTrue(store.isWrapSealed())
     }
 
     @Test
     fun processDeathWhileSavingTheResealKeepsAnOpenableWrap() {
         val inner = MemoryPinMaterialStore()
-        PinVault(inner, access, UnavailableAtRestSealer("KeyStoreException")).enable(PIN)
+        PinVault(inner, access, UnavailableAtRestSealer("KeyStoreException"), MemorySealMarker()).enable(PIN)
         val unsealed = inner.pinKeyMaterial
         val dying = object : PinMaterialStore by inner {
             var die = true
@@ -222,7 +222,7 @@ class PinWrapSealTest {
         val keystore = SwitchableSealer()
         clearAccess()
         try {
-            PinVault(dying, access, keystore).unlock(PIN)
+            PinVault(dying, access, keystore, MemorySealMarker()).unlock(PIN)
             fail("the simulated death did not happen")
         } catch (e: SimulatedProcessDeath) {
             // expected: not caught as an ordinary failure
@@ -231,16 +231,16 @@ class PinWrapSealTest {
 
         dying.die = false
         clearAccess()
-        assertEquals(UnlockResult.Success, PinVault(dying, access, keystore).unlock(PIN))
+        assertEquals(UnlockResult.Success, PinVault(dying, access, keystore, MemorySealMarker()).unlock(PIN))
         assertTrue(inner.isWrapSealed())
     }
 
     @Test
     fun verifyNeverReseals() {
         val store = MemoryPinMaterialStore()
-        PinVault(store, access, UnavailableAtRestSealer("KeyStoreException")).enable(PIN)
+        PinVault(store, access, UnavailableAtRestSealer("KeyStoreException"), MemorySealMarker()).enable(PIN)
         val unsealed = store.pinKeyMaterial
-        assertEquals(UnlockResult.Success, PinVault(store, access, SwitchableSealer()).verify(PIN))
+        assertEquals(UnlockResult.Success, PinVault(store, access, SwitchableSealer(), MemorySealMarker()).verify(PIN))
         assertEquals(unsealed, store.pinKeyMaterial)
     }
 
@@ -250,18 +250,18 @@ class PinWrapSealTest {
     fun invalidatedKeystoreKeyFailsClosedWithoutFallback() {
         val store = MemoryPinMaterialStore()
         val keystore = SwitchableSealer()
-        PinVault(store, access, keystore).enable(PIN)
+        PinVault(store, access, keystore, MemorySealMarker()).enable(PIN)
         assertTrue(store.isWrapSealed())
         val sealed = store.pinKeyMaterial
 
         keystore.invalidate()
         clearAccess()
-        assertTrue(PinVault(store, access, keystore).unlock(PIN) is UnlockResult.Unavailable)
+        assertTrue(PinVault(store, access, keystore, MemorySealMarker()).unlock(PIN) is UnlockResult.Unavailable)
         assertTrue(access.dataKey == null)
         assertEquals(sealed, store.pinKeyMaterial)
 
         clearAccess()
-        assertTrue(PinVault(store, access, UnavailableAtRestSealer("KeyStoreException")).unlock(PIN) is UnlockResult.Unavailable)
+        assertTrue(PinVault(store, access, UnavailableAtRestSealer("KeyStoreException"), MemorySealMarker()).unlock(PIN) is UnlockResult.Unavailable)
         assertEquals(sealed, store.pinKeyMaterial)
         assertFalse(store.isWrapUnsealed())
     }
@@ -270,12 +270,12 @@ class PinWrapSealTest {
     fun pinChangeRefusesToReplaceASealedWrapWithAnUnsealedOne() {
         val store = MemoryPinMaterialStore()
         val keystore = SwitchableSealer()
-        PinVault(store, access, keystore).enable(PIN)
+        PinVault(store, access, keystore, MemorySealMarker()).enable(PIN)
         val sealed = store.pinKeyMaterial
 
         keystore.failing = true
         try {
-            PinVault(store, access, keystore).enable("97531")
+            PinVault(store, access, keystore, MemorySealMarker()).enable("97531")
             fail("a sealed wrap was downgraded")
         } catch (e: SealUnavailableException) {
             // expected
@@ -285,23 +285,23 @@ class PinWrapSealTest {
 
         keystore.failing = false
         clearAccess()
-        assertEquals(UnlockResult.Success, PinVault(store, access, keystore).unlock(PIN))
-        PinVault(store, access, keystore).enable("97531")
+        assertEquals(UnlockResult.Success, PinVault(store, access, keystore, MemorySealMarker()).unlock(PIN))
+        PinVault(store, access, keystore, MemorySealMarker()).enable("97531")
         assertTrue(store.isWrapSealed())
         clearAccess()
-        assertEquals(UnlockResult.Success, PinVault(store, access, keystore).unlock("97531"))
+        assertEquals(UnlockResult.Success, PinVault(store, access, keystore, MemorySealMarker()).unlock("97531"))
     }
 
     @Test
     fun pinChangeOnAnUnsealedWrapSealsWhenTheKeystoreWorks() {
         val store = MemoryPinMaterialStore()
-        PinVault(store, access, UnavailableAtRestSealer("KeyStoreException")).enable(PIN)
+        PinVault(store, access, UnavailableAtRestSealer("KeyStoreException"), MemorySealMarker()).enable(PIN)
         assertTrue(store.isWrapUnsealed())
         val keystore = SwitchableSealer()
-        PinVault(store, access, keystore).enable("97531")
+        PinVault(store, access, keystore, MemorySealMarker()).enable("97531")
         assertTrue(store.isWrapSealed())
         clearAccess()
-        assertEquals(UnlockResult.Success, PinVault(store, access, keystore).unlock("97531"))
+        assertEquals(UnlockResult.Success, PinVault(store, access, keystore, MemorySealMarker()).unlock("97531"))
     }
 
     // Repeat unlocks of a sealed wrap, enable over an unsealed wrap, seal check
@@ -311,32 +311,32 @@ class PinWrapSealTest {
     fun sealedWrapUnlocksRepeatedlyWithoutBeingRewritten() {
         val store = MemoryPinMaterialStore()
         val keystore = SwitchableSealer()
-        PinVault(store, access, keystore).enable(PIN)
+        PinVault(store, access, keystore, MemorySealMarker()).enable(PIN)
         assertTrue(store.isWrapSealed())
         val sealed = store.pinKeyMaterial
         repeat(3) {
             clearAccess()
-            assertEquals(UnlockResult.Success, PinVault(store, access, keystore).unlock(PIN))
+            assertEquals(UnlockResult.Success, PinVault(store, access, keystore, MemorySealMarker()).unlock(PIN))
             assertTrue(access.dataKey != null)
             assertEquals(sealed, store.pinKeyMaterial)
         }
-        assertEquals(UnlockResult.Success, PinVault(store, access, keystore).verify(PIN))
+        assertEquals(UnlockResult.Success, PinVault(store, access, keystore, MemorySealMarker()).verify(PIN))
     }
 
     @Test
     fun enableWhileLockedOverAnUnsealedWrapSealsIt() {
         val store = MemoryPinMaterialStore()
-        PinVault(store, access, UnavailableAtRestSealer("KeyStoreException")).enable(PIN)
+        PinVault(store, access, UnavailableAtRestSealer("KeyStoreException"), MemorySealMarker()).enable(PIN)
         assertTrue(store.isWrapUnsealed())
         val salt = JSONObject(store.pinKeyMaterial!!).getString("salt")
 
         clearAccess()
         val keystore = SwitchableSealer()
-        PinVault(store, access, keystore).enable(PIN)
+        PinVault(store, access, keystore, MemorySealMarker()).enable(PIN)
         assertTrue(store.isWrapSealed())
         assertEquals(salt, JSONObject(store.pinKeyMaterial!!).getString("salt"))
         clearAccess()
-        assertEquals(UnlockResult.Success, PinVault(store, access, keystore).unlock(PIN))
+        assertEquals(UnlockResult.Success, PinVault(store, access, keystore, MemorySealMarker()).unlock(PIN))
     }
 
     @Test
@@ -347,11 +347,11 @@ class PinWrapSealTest {
             override fun seal(plain: ByteArray): ByteArray = plain.reversedArray() + byteArrayOf(1)
             override fun open(sealed: ByteArray): ByteArray = sealed.copyOf()
         }
-        PinVault(store, access, garbling).enable(PIN)
+        PinVault(store, access, garbling, MemorySealMarker()).enable(PIN)
         assertFalse(sealedField(store))
         assertTrue(store.isWrapUnsealed())
         clearAccess()
-        assertEquals(UnlockResult.Success, PinVault(store, access, garbling).unlock(PIN))
+        assertEquals(UnlockResult.Success, PinVault(store, access, garbling, MemorySealMarker()).unlock(PIN))
         assertTrue(store.isWrapUnsealed())
     }
 

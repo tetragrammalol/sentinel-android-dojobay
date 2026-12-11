@@ -17,10 +17,13 @@ import javax.crypto.KeyGenerator
  * [PinVault] refuses an unsealed wrap instead. The marker lives in the
  * keystore, not in app data, so rewriting app files cannot clear it.
  *
- * A marker that cannot be read counts as not set: a broken keystore must
- * not lock out a user whose wrap is legitimately unsealed.
+ * A marker that cannot be read is not "not set": [isSet] throws
+ * [SealUnavailableException], and [PinVault] then refuses an unsealed wrap
+ * (a retry can succeed) instead of opening it. The one exception is a
+ * process whose keystore is down altogether, see [PinVault].
  */
 interface SealMarker {
+    /** @throws SealUnavailableException when the marker cannot be read. */
     fun isSet(): Boolean
     fun set()
     fun clear()
@@ -30,9 +33,10 @@ interface SealMarker {
 @RequiresApi(Build.VERSION_CODES.M)
 class KeystoreSealMarker(private val alias: String = ALIAS) : SealMarker {
 
-    override fun isSet(): Boolean = AtRestSealers.keystoreCall("Seal marker read", false) {
-        keyStore().containsAlias(alias)
-    }
+    override fun isSet(): Boolean =
+        AtRestSealers.keystoreCall<Boolean?>("Seal marker read", null) {
+            keyStore().containsAlias(alias)
+        } ?: throw SealUnavailableException()
 
     override fun set() = AtRestSealers.keystoreCall("Seal marker write", Unit) {
         if (!keyStore().containsAlias(alias)) {

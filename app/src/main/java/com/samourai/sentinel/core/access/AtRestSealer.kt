@@ -146,3 +146,14 @@ class SealUnavailableException(cause: Throwable? = null) :
  */
 class SealKeyLostException(cause: Throwable? = null) :
     GeneralSecurityException("Keystore key for this seal is gone", cause)
+
+/**
+ * The keystore key is present, but the sealed value no longer verifies
+ * under it. That is a damaged value (or a damaged key), which a bit flip
+ * in storage causes just as well as a keystore fault, so callers must not
+ * blame the keystore alone. Still a [GeneralSecurityException], so
+ * callers that drop an unreadable sealed value on any security exception
+ * still do.
+ */
+class SealDamagedException(cause: Throwable? = null) :
+    GeneralSecurityException("Sealed value did not verify", cause)

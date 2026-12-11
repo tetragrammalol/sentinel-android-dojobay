@@ -66,8 +66,8 @@ internal class DirectorySyncer(
     private val ops: DirectorySyncOps,
 ) {
 
-    // The API level arrives as a value so tests can drive both paths; the
-    // channel path is only taken from API 26 on.
+    // The API level arrives as a value so tests can drive both paths.
+    // NewApi-ok: the channel path (API 26) is only taken when sdkInt >= O.
     @SuppressLint("NewApi")
     fun sync(dir: File) {
         try {

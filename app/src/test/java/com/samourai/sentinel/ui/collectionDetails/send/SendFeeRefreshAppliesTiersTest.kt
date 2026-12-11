@@ -237,6 +237,32 @@ class SendFeeRefreshAppliesTiersTest {
         assertNotEquals(View.GONE, root.findViewById<View>(R.id.feeFreshnessNote).visibility)
     }
 
+    @Test
+    fun `a slider the user dragged by touch keeps its rate when a fresh answer lands`() {
+        seedStaleAndPair()
+        serveFreshFees()
+        val fragment = launchFragment()
+        val root = fragment.requireView()
+        val slider = root.findViewById<Slider>(R.id.feeSlider)
+        val sliderBefore = slider.value
+        dragSlider(slider)
+        assertNotEquals("the touch did not move the slider", sliderBefore, slider.value)
+        val chosenSlider = slider.value
+        val chosen = selectedFee(fragment)
+        val ceilingBefore = slider.valueTo
+        assertTrue(flag(fragment, "userChoseFeeRate"))
+        waitUntil { feesHits.get() == 1 }
+        release.countDown()
+
+        waitUntil { feeRepository.freshness() is FeeFreshness.Fresh }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals("the user's rate was replaced", chosen, selectedFee(fragment))
+        assertEquals(chosenSlider, slider.value)
+        assertEquals(ceilingBefore, slider.valueTo)
+        assertEquals(80L, longField(fragment, "feeMed"))
+    }
+
     //
     // Harness
     //
@@ -295,6 +321,20 @@ class SendFeeRefreshAppliesTiersTest {
             .commitNow()
         shadowOf(Looper.getMainLooper()).idle()
         return fragment
+    }
+
+    /** A real touch drag on the Material Slider: its onTouchEvent reports fromUser = true. */
+    private fun dragSlider(slider: Slider) {
+        val t = android.os.SystemClock.uptimeMillis()
+        val y = slider.height / 2f
+        val x1 = slider.width * 0.2f
+        val x2 = slider.width * 0.8f
+        fun ev(action: Int, x: Float) = android.view.MotionEvent.obtain(t, t, action, x, y, 0)
+        slider.dispatchTouchEvent(ev(android.view.MotionEvent.ACTION_DOWN, x1))
+        slider.dispatchTouchEvent(ev(android.view.MotionEvent.ACTION_MOVE, (x1 + x2) / 2))
+        slider.dispatchTouchEvent(ev(android.view.MotionEvent.ACTION_MOVE, x2))
+        slider.dispatchTouchEvent(ev(android.view.MotionEvent.ACTION_UP, x2))
+        shadowOf(Looper.getMainLooper()).idle()
     }
 
     private fun fieldOf(target: Any, name: String) =

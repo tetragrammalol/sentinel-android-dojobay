@@ -34,6 +34,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -168,6 +169,52 @@ class SweepFeeRefreshAppliesTiersTest {
         assertTrue(note.text.toString().contains("old"))
     }
 
+    @Test
+    fun `a sweep slider the user dragged by touch keeps its rate when a fresh answer lands`() {
+        seedStaleAndPair()
+        serveFreshFees()
+        val preview = showPreview()
+        val root = preview.requireView()
+        val slider = root.findViewById<Slider>(R.id.feeSlider)
+        val sliderBefore = slider.value
+        dragSlider(slider)
+        assertNotEquals("the touch did not move the slider", sliderBefore, slider.value)
+        val chosenSlider = slider.value
+        val chosen = longField(preview, "selectedFee")
+        val ceilingBefore = slider.valueTo
+        assertTrue(fieldOf(preview, "userChoseFeeRate").getBoolean(preview))
+        waitUntil { feesHits.get() == 1 }
+        release.countDown()
+
+        waitUntil { feeRepository.freshness() is FeeFreshness.Fresh }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals("the user's rate was replaced", chosen, longField(preview, "selectedFee"))
+        assertEquals(chosenSlider, slider.value)
+        assertEquals(ceilingBefore, slider.valueTo)
+        assertEquals(80L, longField(preview, "feeMed"))
+    }
+
+    @Test
+    fun `turning Custom on in the sweep preview counts as the user's own rate`() {
+        seedStaleAndPair()
+        serveFreshFees()
+        val preview = showPreview()
+        val root = preview.requireView()
+        val toggle = root.findViewById<View>(R.id.customFeeToggle)
+        assertEquals(View.VISIBLE, toggle.visibility)
+        toggle.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(fieldOf(preview, "userChoseFeeRate").getBoolean(preview))
+        waitUntil { feesHits.get() == 1 }
+        release.countDown()
+
+        waitUntil { feeRepository.freshness() is FeeFreshness.Fresh }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(80L, longField(preview, "feeMed"))
+        assertNotEquals(View.GONE, root.findViewById<View>(R.id.feeFreshnessNote).visibility)
+    }
+
     //
     // Harness
     //
@@ -228,6 +275,20 @@ class SweepFeeRefreshAppliesTiersTest {
                 }
             }
         }
+    }
+
+    /** A real touch drag on the Material Slider: its onTouchEvent reports fromUser = true. */
+    private fun dragSlider(slider: Slider) {
+        val t = android.os.SystemClock.uptimeMillis()
+        val y = slider.height / 2f
+        val x1 = slider.width * 0.2f
+        val x2 = slider.width * 0.8f
+        fun ev(action: Int, x: Float) = android.view.MotionEvent.obtain(t, t, action, x, y, 0)
+        slider.dispatchTouchEvent(ev(android.view.MotionEvent.ACTION_DOWN, x1))
+        slider.dispatchTouchEvent(ev(android.view.MotionEvent.ACTION_MOVE, (x1 + x2) / 2))
+        slider.dispatchTouchEvent(ev(android.view.MotionEvent.ACTION_MOVE, x2))
+        slider.dispatchTouchEvent(ev(android.view.MotionEvent.ACTION_UP, x2))
+        shadowOf(Looper.getMainLooper()).idle()
     }
 
     private fun fieldOf(target: Any, name: String) =

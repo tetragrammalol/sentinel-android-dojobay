@@ -16,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -59,7 +60,7 @@ class FeeRefreshCancellationAndGuardTest {
     private lateinit var feeRepository: FeeRepository
     private lateinit var dojoUtility: DojoUtility
     private val feesHits = AtomicInteger(0)
-    private val release = CountDownLatch(1)
+    private var release = CountDownLatch(1)
 
     @Before
     fun setUp() {
@@ -127,6 +128,31 @@ class FeeRefreshCancellationAndGuardTest {
             caught is CancellationException,
         )
         assertTrue(job.isCancelled)
+
+        // Info: the in-flight guard of refreshIfStale is released when the
+        // refresh is cancelled, so a later open can fetch again.
+        makeStale()
+        // The first release opened the held answer; hold the next one again.
+        release = CountDownLatch(1)
+        val refreshScope = CoroutineScope(Dispatchers.IO + Job())
+        feeRepository.refreshIfStale(refreshScope)
+        waitUntil { feesHits.get() == 2 }
+        assertTrue("guard held while the refresh is in flight", guardHeld())
+        refreshScope.cancel()
+        waitUntil { !guardHeld() }
+        assertFalse("guard released after cancel", guardHeld())
+        // And a later refresh really starts a new fetch.
+        feeRepository.refreshIfStale(CoroutineScope(Dispatchers.IO + Job()))
+        waitUntil { feesHits.get() == 3 }
+    }
+
+    private fun guardHeld(): Boolean =
+        (FeeRepository::class.java.getDeclaredField("refreshInFlight").apply { isAccessible = true }
+            .get(feeRepository) as java.util.concurrent.atomic.AtomicBoolean).get()
+
+    private fun makeStale() {
+        val field = FeeRepository::class.java.getDeclaredField("fetchedAtMs").apply { isAccessible = true }
+        field.set(feeRepository, System.currentTimeMillis() - FeeFreshness.STALE_AFTER_MS - 5)
     }
 
     @Test

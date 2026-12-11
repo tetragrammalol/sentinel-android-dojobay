@@ -369,6 +369,33 @@ class DojoVersionHeaderTest {
     }
 
     @Test
+    fun `commitPairedDojo drops the previous pairing's tokens before the endpoint moves`() {
+        // A refresh that ran between the endpoint switch and the new
+        // login's tokens would read the old Dojo's refresh token and
+        // post it to the new endpoint (#709).
+        prefs.authorization = "access-previous"
+        prefs.refreshToken = "refresh-previous"
+        val writesInOrder = mutableListOf<String>()
+        val record = object : Preferences.SharedPrefsListener {
+            override fun onSharedPrefChanged(property: KProperty<*>) {
+                writesInOrder += property.name
+            }
+        }
+        prefs.addListener(record)
+        try {
+            dojo.commitPairedDojo(newPayload, newUrl, "1.29.3")
+        } finally {
+            prefs.removeListener(record)
+        }
+        assertEquals("", prefs.authorization)
+        assertEquals("", prefs.refreshToken)
+        val endpoint = writesInOrder.indexOf("apiEndPointTor")
+        assertTrue(endpoint >= 0)
+        assertTrue(writesInOrder.indexOf("authorization") in 0 until endpoint)
+        assertTrue(writesInOrder.indexOf("refreshToken") in 0 until endpoint)
+    }
+
+    @Test
     fun `a reply that lands while clearDojo nulls the URLs does not survive the unpair`() {
         prefs.refreshToken = "synthetic-refresh"
         DojoReportedVersion.setFromPairingLogin(prefs, "1.0.0")

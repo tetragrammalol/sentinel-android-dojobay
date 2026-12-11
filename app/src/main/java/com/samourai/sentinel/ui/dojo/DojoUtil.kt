@@ -48,6 +48,12 @@ class DojoUtility {
         this.dojoPayload = payload
         // See setDojoPayload: apiKey must track dojoPayload.
         this.apiKey = payload.pairing?.apikey
+        // The previous pairing's tokens go before the endpoint moves, as in
+        // commitPairedDojo. Otherwise a request in the gap before the new
+        // login answer lands carries the old Dojo's token to the imported
+        // one, and a refresh there would post the old refresh token.
+        prefsUtil.authorization = ""
+        prefsUtil.refreshToken = ""
         prefsUtil.apiEndPoint = this.dojoPayload!!.pairing?.url
         prefsUtil.apiEndPointTor = this.dojoPayload!!.pairing?.url
         // #119 Route A: capture the declared sibling explorer (optional).

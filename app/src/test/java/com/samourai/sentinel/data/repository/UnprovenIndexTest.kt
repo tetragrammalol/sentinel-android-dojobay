@@ -10,12 +10,16 @@ import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.data.Utxo
 import com.samourai.sentinel.data.db.SentinelRoomDb
+import com.samourai.sentinel.data.db.dao.TxDao
 import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.util.UtxoMetaUtil
 import java.io.File
 import java.net.InetAddress
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 import java.util.concurrent.Executor
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.Dispatcher
@@ -24,6 +28,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -44,11 +49,12 @@ import timber.log.Timber
  * round that later turned indeterminate left an unproven answer's counters
  * behind, and a buggy or hostile Dojo could move them either way.
  *
- * The counters now move only after a proven round, as a monotonic max, and
- * a jump larger than the receive gap is flagged in the log instead of being
- * silently accepted. These tests go through the real
+ * The counters now move per pub, once that pub's own answer and history
+ * are on disk (a failed sibling pub does not freeze the healthy ones), as
+ * a monotonic max under a lock. A jump larger than the receive gap is held
+ * until a second proven round confirms it. These tests go through the real
  * [TransactionsRepository.fetchFromServer] against a [MockWebServer] Dojo
- * on loopback, the PubSyncIsolationTest harness shape. Dummy keys only.
+ * on loopback, the PubSyncIsolationTest harness shape. Synthetic keys only.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -61,6 +67,7 @@ class UnprovenIndexTest {
     private lateinit var db: SentinelRoomDb
     private lateinit var repo: TransactionsRepository
     private val logs = CopyOnWriteArrayList<String>()
+    private val storedReadFailsFor = CopyOnWriteArrayList<String>()
     private val tree = object : Timber.Tree() {
         override fun log(priority: Int, tag: String?, message: String, t: Throwable?) {
             logs += message
@@ -71,6 +78,7 @@ class UnprovenIndexTest {
     fun setUp() {
         Timber.plant(tree)
         logs.clear()
+        storedReadFailsFor.clear()
         server = MockWebServer()
         server.start(InetAddress.getByName("127.0.0.1"), 0)
         if (GlobalContext.getOrNull() != null) stopKoin()
@@ -100,7 +108,17 @@ class UnprovenIndexTest {
                     single { DojoUtility() }
                     single { ApiService() }
                     single { db }
-                    single { db.txDao() }
+                    single<TxDao> {
+                        val real = db.txDao()
+                        object : TxDao by real {
+                            override suspend fun countForPub(collectionId: String, pubKey: String): Int {
+                                // a pub whose stored-row read throws, after its
+                                // /wallet answer was parsed and staged
+                                if (pubKey in storedReadFailsFor) throw IllegalStateException("stored read")
+                                return real.countForPub(collectionId, pubKey)
+                            }
+                        }
+                    }
                     single { db.utxoDao() }
                     single { db.utxoLabelDao() }
                     single { db.labelEntryDao() }
@@ -131,170 +149,389 @@ class UnprovenIndexTest {
 
     @Test(timeout = 60_000)
     fun `a proven round advances the counters`() {
-        val collection = seed(account = 5, change = 7)
-        server.dispatcher = answering(account = 9, change = 12)
+        val collection = seed(Pub(XPUB_A, 5, 7))
+        server.dispatcher = answering(XPUB_A to Answer(9, 12))
 
         val result = runBlocking { repo.fetchFromServer(collection.id) }
 
         assertTrue(result is CollectionTxSyncResult.Fetched)
-        val stored = collections().findById(collection.id)!!
-        assertEquals(9, stored.pubs[0].account_index)
-        assertEquals(12, stored.pubs[0].change_index)
-        // no jump flag: inside the receive gap
-        assertTrue(logs.none { it.contains("past the receive gap") })
+        assertCounters(collection, XPUB_A, 9, 12)
+        assertTrue(logs.none { it.contains("receive gap") })
     }
 
     @Test(timeout = 60_000)
-    fun `an unproven round never moves the counters`() {
-        val collection = seed(account = 5, change = 7)
-        server.dispatcher = answering(account = 40, change = 50, walletFault = {
-            // A Dojo status=error for the /wallet call itself: the pub
-            // fails, the round lands Indeterminate, never proven.
-            MockResponse().setResponseCode(500).setBody(
-                """{"status":"error","error":{"message":"rejected"}}""",
-            )
-        })
+    fun `a round where every pub fails never moves the counters`() {
+        val collection = seed(Pub(XPUB_A, 5, 7))
+        server.dispatcher = answering(XPUB_A to Answer(40, 50), failing = setOf(XPUB_A))
         try {
             runBlocking { repo.fetchFromServer(collection.id) }
             org.junit.Assert.fail("expected every pub failing to throw")
         } catch (_: ApiService.DojoApiError) {
             // One pub, one failing call: the round throws instead of
-            // returning Indeterminate. Either way it is not proven.
+            // returning Indeterminate. Either way nothing was staged.
         }
-        val stored = collections().findById(collection.id)!!
-        assertEquals(5, stored.pubs[0].account_index)
-        assertEquals(7, stored.pubs[0].change_index)
-        assertTrue(logs.none { it.contains("past the receive gap") })
+        assertCounters(collection, XPUB_A, 5, 7)
+    }
+
+    /**
+     * M1: the same shape as the review's PoC. One of two pubs fails its
+     * /wallet call; the healthy pub's answer is on disk, so its counters
+     * advance. The failed pub keeps what it had.
+     */
+    @Test(timeout = 60_000)
+    fun `a failing sibling pub does not freeze the healthy pubs counters`() {
+        val collection = seed(Pub(XPUB_A, 5, 7), Pub(XPUB_B, 3, 4))
+        server.dispatcher = answering(
+            XPUB_A to Answer(9, 12),
+            XPUB_B to Answer(30, 31),
+            failing = setOf(XPUB_B),
+        )
+
+        val result = runBlocking { repo.fetchFromServer(collection.id) }
+
+        assertTrue("a partial round stays Indeterminate", result is CollectionTxSyncResult.Indeterminate)
+        assertCounters(collection, XPUB_A, 9, 12)
+        assertCounters(collection, XPUB_B, 3, 4)
+        // the other way round: the first pub fails, the second advances
+        val second = seed(Pub(XPUB_A, 5, 7), Pub(XPUB_B, 3, 4))
+        server.dispatcher = answering(
+            XPUB_A to Answer(9, 12),
+            XPUB_B to Answer(30, 31),
+            failing = setOf(XPUB_A),
+        )
+        runBlocking { repo.fetchFromServer(second.id) }
+        assertCounters(second, XPUB_A, 5, 7)
+        assertCounters(second, XPUB_B, 30, 31)
+    }
+
+    /**
+     * A pub can fail after its answer was staged (here its stored-row
+     * read throws). Its history is not on disk, so its counters stay,
+     * while the healthy sibling advances.
+     */
+    @Test(timeout = 60_000)
+    fun `a pub that fails after staging keeps its counters`() {
+        val collection = seed(Pub(XPUB_A, 5, 7), Pub(XPUB_B, 3, 4))
+        storedReadFailsFor += XPUB_B
+        server.dispatcher = answering(XPUB_A to Answer(9, 12), XPUB_B to Answer(30, 31))
+
+        val result = runBlocking { repo.fetchFromServer(collection.id) }
+
+        assertTrue(result is CollectionTxSyncResult.Indeterminate)
+        assertCounters(collection, XPUB_A, 9, 12)
+        assertCounters(collection, XPUB_B, 3, 4)
+    }
+
+    /**
+     * L1: the round's own proof still gates the counters. The answer
+     * parses and carries counters, but has no txs and no fee table, so
+     * the round is not a wallet round (nothing is written, Indeterminate)
+     * and the staged counters must not move.
+     */
+    @Test(timeout = 60_000)
+    fun `an unproven round stages counters but never applies them`() {
+        val collection = seed(Pub(XPUB_A, 5, 7))
+        server.dispatcher = answering(XPUB_A to Answer(40, 50, withTxs = false))
+
+        val result = runBlocking { repo.fetchFromServer(collection.id) }
+
+        assertTrue(result is CollectionTxSyncResult.Indeterminate)
+        assertCounters(collection, XPUB_A, 5, 7)
+        // the same answer with a transaction in it is a proven round
+        server.dispatcher = answering(XPUB_A to Answer(40, 50))
+        val proven = runBlocking { repo.fetchFromServer(collection.id) }
+        assertTrue(proven is CollectionTxSyncResult.Fetched)
+        assertCounters(collection, XPUB_A, 40, 50)
     }
 
     @Test(timeout = 60_000)
     fun `a lower answer never decreases the counters`() {
-        val collection = seed(account = 50, change = 60)
-        server.dispatcher = answering(account = 5, change = 7)
+        val collection = seed(Pub(XPUB_A, 50, 60))
+        server.dispatcher = answering(XPUB_A to Answer(5, 7))
 
         val result = runBlocking { repo.fetchFromServer(collection.id) }
 
         assertTrue(result is CollectionTxSyncResult.Fetched)
-        val stored = collections().findById(collection.id)!!
-        assertEquals(50, stored.pubs[0].account_index)
-        assertEquals(60, stored.pubs[0].change_index)
+        assertCounters(collection, XPUB_A, 50, 60)
     }
 
+    /** Info: one counter in the answer moves only that counter (M7). */
     @Test(timeout = 60_000)
-    fun `a jump larger than the receive gap is flagged`() {
-        val collection = seed(account = 5, change = 7)
-        server.dispatcher = answering(account = 5 + 101, change = 7 + 101)
+    fun `an answer with only the account counter still advances it`() {
+        val collection = seed(Pub(XPUB_A, 5, 7))
+        server.dispatcher = answering(XPUB_A to Answer(9, null))
+        runBlocking { repo.fetchFromServer(collection.id) }
+        assertCounters(collection, XPUB_A, 9, 7)
+
+        server.dispatcher = answering(XPUB_A to Answer(null, 12))
+        runBlocking { repo.fetchFromServer(collection.id) }
+        assertCounters(collection, XPUB_A, 9, 12)
+    }
+
+    /** Info: exactly the receive gap applies at once; one more is held (M4). */
+    @Test(timeout = 60_000)
+    fun `an advance of exactly the receive gap applies at once`() {
+        val collection = seed(Pub(XPUB_A, 5, 7))
+        server.dispatcher = answering(XPUB_A to Answer(5 + 100, 7 + 100))
 
         val result = runBlocking { repo.fetchFromServer(collection.id) }
 
         assertTrue(result is CollectionTxSyncResult.Fetched)
-        val stored = collections().findById(collection.id)!!
-        // still advances (a genuinely busier wallet must not be pinned),
-        // but the leap is named in the log for the maintainer.
-        assertEquals(5 + 101, stored.pubs[0].account_index)
-        assertEquals(7 + 101, stored.pubs[0].change_index)
-        assertTrue(logs.any { it.contains("account_index jumped") })
-        assertTrue(logs.any { it.contains("change_index jumped") })
+        assertCounters(collection, XPUB_A, 105, 107)
+        assertTrue(logs.none { it.contains("receive gap") })
     }
 
     /**
-     * A source-shape pin on the gate itself: the per-pub write of the
-     * counters is gone, the staged application lives after the
-     * roundProven assignment, and it runs in the same finally that
-     * marks the pubs synced.
+     * L2: a jump past the gap is held, then applied when the next proven
+     * round answers past the gap again. The lower of the two wins. Log
+     * lines name the pub's position, never its key.
      */
-    @Test
-    fun `the source applies the counters only after the round is proven`() {
-        val src = source("app/src/main/java/com/samourai/sentinel/data/repository/TransactionsRepository.kt")
-        val fetch = src.substringAfter("suspend fun fetchFromServer").substringBefore("\n    /**\n     * #425")
-        // the plain per-pub write is gone
+    @Test(timeout = 60_000)
+    fun `a jump past the receive gap waits for a second proven round`() {
+        val collection = seed(Pub(XPUB_A, 5, 7))
+        server.dispatcher = answering(XPUB_A to Answer(5 + 101, 7 + 101))
+
+        runBlocking { repo.fetchFromServer(collection.id) }
+
+        assertCounters(collection, XPUB_A, 5, 7)
+        assertTrue(logs.any { it.contains("account_index") && it.contains("receive gap") })
+        assertTrue(logs.any { it.contains("change_index") && it.contains("receive gap") })
+
+        // the second round answers higher: the lower first answer applies
+        server.dispatcher = answering(XPUB_A to Answer(5 + 150, 7 + 150))
+        runBlocking { repo.fetchFromServer(collection.id) }
+
+        assertCounters(collection, XPUB_A, 5 + 101, 7 + 101)
+        assertTrue(logs.any { it.contains("confirmed by a second proven round") })
         assertTrue(
-            "the old plain counter write must be gone",
-            !fetch.contains("collection.pubs[index].account_index = accIndex") &&
-                !fetch.contains("collection.pubs[index].change_index = changeIndex"),
+            "jump logs never carry the pub key",
+            logs.filter { it.contains("receive gap") || it.contains("confirmed by") }
+                .none { it.contains(XPUB_A) },
         )
-        val roundProvenAt = fetch.indexOf("roundProven = txOutcome")
-        val stagingAt = fetch.indexOf("pendingIndexes.add")
-        val applyAt = fetch.indexOf("applyProvenIndexes(collectionId, pendingIndexes)")
-        assertTrue("the proof is assigned in this function", roundProvenAt >= 0)
-        assertTrue(
-            "the counters are staged before the round is proven",
-            stagingAt in 0 until roundProvenAt,
-        )
-        // the application lives in the round's finally, after the proof
-        val finallyAt = fetch.indexOf("} finally {")
-        assertTrue(
-            "the staged counters are applied in the finally after the proof",
-            finallyAt in (roundProvenAt + 1) until applyAt,
-        )
+    }
+
+    @Test(timeout = 60_000)
+    fun `a second answer that is lower than the first applies the lower one`() {
+        val collection = seed(Pub(XPUB_A, 5, 7))
+        server.dispatcher = answering(XPUB_A to Answer(5 + 200, 7 + 200))
+        runBlocking { repo.fetchFromServer(collection.id) }
+        assertCounters(collection, XPUB_A, 5, 7)
+
+        server.dispatcher = answering(XPUB_A to Answer(5 + 120, 7 + 120))
+        runBlocking { repo.fetchFromServer(collection.id) }
+
+        assertCounters(collection, XPUB_A, 5 + 120, 7 + 120)
+    }
+
+    @Test(timeout = 60_000)
+    fun `a one-off jump is dropped when the next round is ordinary`() {
+        val collection = seed(Pub(XPUB_A, 5, 7))
+        server.dispatcher = answering(XPUB_A to Answer(5 + 5000, 7 + 5000))
+        runBlocking { repo.fetchFromServer(collection.id) }
+        assertCounters(collection, XPUB_A, 5, 7)
+
+        // an ordinary answer clears the held jump
+        server.dispatcher = answering(XPUB_A to Answer(6, 8))
+        runBlocking { repo.fetchFromServer(collection.id) }
+        assertCounters(collection, XPUB_A, 6, 8)
+
+        // the same far answer is held again, not applied on sight
+        server.dispatcher = answering(XPUB_A to Answer(5 + 5000, 7 + 5000))
+        runBlocking { repo.fetchFromServer(collection.id) }
+        assertCounters(collection, XPUB_A, 6, 8)
+    }
+
+    @Test(timeout = 60_000)
+    fun `an unproven round does not confirm a held jump`() {
+        val collection = seed(Pub(XPUB_A, 5, 7))
+        server.dispatcher = answering(XPUB_A to Answer(5 + 300, 7 + 300))
+        runBlocking { repo.fetchFromServer(collection.id) }
+
+        // same far answer, but the round is not proven: no txs, no fee
+        // table, and no stored rows left for the reconcile to keep
+        db.clearAllTables()
+        server.dispatcher = answering(XPUB_A to Answer(5 + 300, 7 + 300, withTxs = false))
+        runBlocking { repo.fetchFromServer(collection.id) }
+        assertCounters(collection, XPUB_A, 5, 7)
+    }
+
+    /**
+     * L4: the advance reaches the payload. A brand-new repository
+     * reading the same file, as after a restart, sees it.
+     */
+    @Test(timeout = 60_000)
+    fun `an applied advance is persisted for a restart`() {
+        runBlocking { collections().read() }
+        val collection = seed(Pub(XPUB_A, 5, 7))
+        runBlocking { collections().syncNow() }
+        assertEquals(5, reloadedPub(collection, XPUB_A).account_index)
+
+        server.dispatcher = answering(XPUB_A to Answer(9, 12))
+        runBlocking { repo.fetchFromServer(collection.id) }
+
+        val deadline = System.currentTimeMillis() + 15_000
+        while (reloadedPub(collection, XPUB_A).account_index != 9 &&
+            System.currentTimeMillis() < deadline
+        ) {
+            Thread.sleep(50)
+        }
+        val onDisk = reloadedPub(collection, XPUB_A)
+        assertEquals(9, onDisk.account_index)
+        assertEquals(12, onDisk.change_index)
+    }
+
+    /**
+     * L3: concurrent applies never lose the higher value. Many threads
+     * race ascending and descending answers at the live pub; the stored
+     * counter ends at the highest answer and is never seen going down.
+     */
+    @Test(timeout = 120_000)
+    fun `concurrent applies keep the highest counter`() {
+        val collection = seed(Pub(XPUB_A, 0, 0))
+        val live = collections().findById(collection.id)!!.pubs[0]
+        val failure = AtomicBoolean(false)
+        val start = CountDownLatch(1)
+        val workers = (0 until 8).map { worker ->
+            thread {
+                start.await()
+                var last = 0
+                for (step in 1..3000) {
+                    val answer = if (worker % 2 == 0) step else 3001 - step
+                    repo.applyProvenIndexes(collection.id, listOf(Triple(XPUB_A, answer, answer)))
+                    val seen = live.account_index
+                    if (seen < last || live.change_index < 0) failure.set(true)
+                    last = seen
+                }
+            }
+        }
+        start.countDown()
+        workers.forEach { it.join() }
+
+        assertFalse("a counter went backwards", failure.get())
+        assertEquals(3000, live.account_index)
+        assertEquals(3000, live.change_index)
+    }
+
+    /**
+     * L3: the read-compare-write runs under the live pub's monitor. A
+     * thread holding that monitor blocks an apply until it lets go.
+     */
+    @Test(timeout = 60_000)
+    fun `an apply waits for the live pub's monitor`() {
+        val collection = seed(Pub(XPUB_A, 5, 7))
+        val live = collections().findById(collection.id)!!.pubs[0]
+        val applier = thread(start = false) {
+            repo.applyProvenIndexes(collection.id, listOf(Triple(XPUB_A, 9, 12)))
+        }
+        synchronized(live) {
+            applier.start()
+            applier.join(500)
+            assertTrue("the apply must wait for the monitor", applier.isAlive)
+            assertEquals(5, live.account_index)
+        }
+        applier.join()
+        assertEquals(9, live.account_index)
+        assertEquals(12, live.change_index)
     }
 
     //
     // Harness
     //
 
-    private fun seed(account: Int, change: Int): PubKeyCollection {
+    private data class Pub(val key: String, val account: Int, val change: Int)
+
+    /** One pub's /wallet answer. A null counter is left out of the body. */
+    private data class Answer(val account: Int?, val change: Int?, val withTxs: Boolean = true)
+
+    private fun seed(vararg pubs: Pub): PubKeyCollection {
         val collection = PubKeyCollection(
             collectionLabel = "one",
-            pubs = arrayListOf(
-                PubKeyModel(
-                    pubKey = XPUB_A,
-                    label = "a",
-                    type = AddressTypes.BIP84,
-                    balance = 100L,
-                    account_index = account,
-                    change_index = change,
-                ),
+            pubs = ArrayList(
+                pubs.map {
+                    PubKeyModel(
+                        pubKey = it.key,
+                        label = "pub",
+                        type = AddressTypes.BIP84,
+                        balance = 100L,
+                        account_index = it.account,
+                        change_index = it.change,
+                    )
+                },
             ),
         )
         collections().addNew(collection)
         return collection
     }
 
+    private fun assertCounters(collection: PubKeyCollection, key: String, account: Int, change: Int) {
+        val pub = collections().findById(collection.id)!!.pubs.first { it.pubKey == key }
+        assertEquals("account_index of $key", account, pub.account_index)
+        assertEquals("change_index of $key", change, pub.change_index)
+    }
+
+    private fun reloadedPub(collection: PubKeyCollection, key: String): PubKeyModel {
+        val fresh = CollectionRepository()
+        runBlocking { fresh.read() }
+        return fresh.findById(collection.id)!!.pubs.first { it.pubKey == key }
+    }
+
     /**
-     * The Dojo answers the /wallet call with this round's counters
-     * ([walletJson]) unless [walletFault] is set, which makes the pub
-     * fail and the round land Indeterminate. Every other route answers
-     * ok so the round is otherwise healthy.
+     * Each /wallet call is answered from [answers] by the pub it asks
+     * for. A pub in [failing] gets a Dojo status=error instead, so it
+     * fails alone. Every other route answers ok.
      */
     private fun answering(
-        account: Int,
-        change: Int,
-        walletFault: (() -> MockResponse)? = null,
-    ): Dispatcher = object : Dispatcher() {
-        override fun dispatch(request: RecordedRequest): MockResponse {
-            val path = request.path.orEmpty()
-            if (path.startsWith("/wallet")) {
-                walletFault?.let { return it() }
-                return MockResponse().setResponseCode(200).setBody(
-                    walletJson(account, change),
-                )
+        vararg answers: Pair<String, Answer>,
+        failing: Set<String> = emptySet(),
+    ): Dispatcher {
+        val byPub = answers.toMap()
+        return object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                if (path.startsWith("/wallet")) {
+                    val key = byPub.keys.first { path.contains("active=$it") }
+                    if (key in failing) {
+                        return MockResponse().setResponseCode(500).setBody(
+                            """{"status":"error","error":{"message":"rejected"}}""",
+                        )
+                    }
+                    return MockResponse().setResponseCode(200).setBody(walletJson(key, byPub.getValue(key)))
+                }
+                return MockResponse().setResponseCode(200).setBody("""{"status":"ok"}""")
             }
-            return MockResponse().setResponseCode(200).setBody("""{"status":"ok"}""")
         }
     }
 
-    private fun walletJson(account: Int, change: Int): String = """
-        {"info":{"latest_block":{"hash":"tip","height":100,"time":1700000000},"fees":null},
-        "addresses":[{"address":"$XPUB_A","account_index":$account,"change_index":$change,
-        "final_balance":100,"n_tx":1}],
-        "txs":[{"hash":"new-a","time":1700000000,"version":1,"locktime":0,
-        "result":100,"inputs":[],"out":[],"block_height":90}],
-        "wallet":{"final_balance":100},
-        "unspent_outputs":[{"tx_hash":"new-a","tx_output_n":0,"value":100}]}
-    """.trimIndent()
+    private fun walletJson(key: String, answer: Answer): String {
+        val counters = listOfNotNull(
+            answer.account?.let { """"account_index":$it""" },
+            answer.change?.let { """"change_index":$it""" },
+        ).joinToString(",")
+        val txs = if (answer.withTxs) {
+            """[{"hash":"new-$key","time":1700000000,"version":1,"locktime":0,
+            "result":100,"inputs":[],"out":[],"block_height":90}]"""
+        } else {
+            "[]"
+        }
+        val utxos = if (answer.withTxs) {
+            """[{"tx_hash":"new-$key","tx_output_n":0,"value":100}]"""
+        } else {
+            "[]"
+        }
+        return """
+            {"info":{"latest_block":{"hash":"tip","height":100,"time":1700000000},"fees":null},
+            "addresses":[{"address":"$key",$counters,"final_balance":100,"n_tx":1}],
+            "txs":$txs,
+            "wallet":{"final_balance":100},
+            "unspent_outputs":$utxos}
+        """.trimIndent()
+    }
 
     private fun collections(): CollectionRepository =
         org.koin.java.KoinJavaComponent.get(CollectionRepository::class.java)
 
-    private fun source(relative: String): String {
-        val file = sequenceOf(File(relative), File(relative.removePrefix("app/")))
-            .firstOrNull { it.isFile }
-            ?: error("missing $relative from ${File(".").absolutePath}")
-        return file.readText()
-    }
-
     private companion object {
         const val XPUB_A = "xpub-a"
+        const val XPUB_B = "xpub-b"
     }
 }

@@ -273,6 +273,35 @@ class SettingsPinGateTest {
     }
 
     @Test
+    fun `cleared PIN data with encrypted payloads keeps the export and erase gates`() {
+        storePinInVault()
+        SentinelCollectionStore().getCollectionStore().writeToFile("""{"collections":[]}""")
+        assertTrue(SentinelCollectionStore().getCollectionStore().file.readText().startsWith("sentinel-gcm-v1:"))
+        // The PIN data is cleared; the encrypted payload stays.
+        prefs.pinKeyMaterial = ""
+        prefs.pinHash = ""
+        access.clearDataKey()
+        assertTrue(prefs.isPinConfigured())
+
+        val settings = openSettings()
+        clickPref(settings, "export")
+        assertTrue(gatePadVisible(settings))
+        assertFalse(exportChooserVisible(settings))
+        enterGatePin(settings, RIGHT_PIN)
+        waitUntil("the missing PIN data is named") { gatePrompt(settings) == PinVault.PIN_DATA_MISSING }
+        assertFalse(exportChooserVisible(settings))
+
+        closeActivity()
+        ShadowDialog.reset()
+        val again = openSettings()
+        clickPref(again, "clear")
+        assertTrue(gatePadVisible(again))
+        enterGatePin(again, "00000")
+        waitUntil("the missing PIN data is named") { gatePrompt(again) == PinVault.PIN_DATA_MISSING }
+        assertFalse(eraseConfirmVisible(again))
+    }
+
+    @Test
     fun `PIN row warns while the stored wrap is not keystore sealed`() {
         // Robolectric has no AndroidKeyStore: the real deviceDefault() path
         // reports it unavailable and the wrap is stored unsealed.
@@ -714,6 +743,11 @@ class SettingsPinGateTest {
             bundleOf(LockScreenDialog.RESULT_PIN to pin),
         )
         idle()
+    }
+
+    private fun gatePrompt(activity: SettingsActivity): String? {
+        val pad = gatePad(activity) ?: return null
+        return pad.view?.findViewById<TextView>(R.id.lockScreenText)?.text?.toString()
     }
 
     private fun pinUnavailableShown(activity: SettingsActivity): Boolean {

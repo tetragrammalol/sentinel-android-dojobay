@@ -21,10 +21,12 @@ import androidx.preference.PreferenceFragmentCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.access.AccessFactory
+import com.samourai.sentinel.core.access.KeystoreSealMarker
 import com.samourai.sentinel.core.access.PinMaterialStore
 import com.samourai.sentinel.core.access.PinVault
 import com.samourai.sentinel.core.access.PrefsPinMaterialStore
 import com.samourai.sentinel.core.access.UnlockResult
+import com.samourai.sentinel.core.access.UnavailableReason
 import com.samourai.sentinel.data.db.SentinelRoomDb
 import com.samourai.sentinel.data.db.appWalletPayloads
 import com.samourai.sentinel.data.repository.Bip329Exporter
@@ -581,7 +583,14 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                                     }
                                     roomDb.eraseStoredRows()
                                     dojoUtility.clearDojo()
+                                    // #790: the encrypted payloads go before the
+                                    // PIN data, so a process death in between
+                                    // cannot leave encrypted files with no PIN
+                                    // (which keeps the app locked). The second
+                                    // pass below catches later empty writes.
+                                    erasePayloadFiles(payloadFilesDir)
                                     prefsUtil.clearAll()
+                                    KeystoreSealMarker().clear()
                                     // Clear the PIN state BEFORE reset() so the
                                     // resulting empty payload is written in the
                                     // same (plaintext) form it will be read back in.
@@ -717,7 +726,13 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                     dialog.showError()
                 }
                 is UnlockResult.Unavailable -> {
-                    val unavailable = getString(R.string.pin_unavailable)
+                    // #790: a lost keystore key or missing PIN data is not
+                    // worth a retry; say which layer failed.
+                    val unavailable = if (result.reason == UnavailableReason.TRY_AGAIN) {
+                        getString(R.string.pin_unavailable)
+                    } else {
+                        result.message
+                    }
                     dialog.resetPad(unavailable)
                     context?.let { Toast.makeText(it, unavailable, Toast.LENGTH_LONG).show() }
                 }

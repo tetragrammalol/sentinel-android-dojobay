@@ -32,11 +32,16 @@ import kotlin.coroutines.cancellation.CancellationException
  * warns about. The next successful unlock with a working keystore seals
  * the same wrap. A wrap that is already sealed is never rewritten
  * unsealed.
+ *
+ * Once a wrap has been sealed, [SealMarker] records that in the keystore,
+ * and an unsealed wrap is refused from then on (a copy of an earlier
+ * unsealed wrap written back). A PIN removal or a new first PIN clears it.
  */
 class PinVault(
     private val store: PinMaterialStore,
     private val access: AccessFactory = AccessFactory.getInstance(null),
-    private val sealer: AtRestSealer = AtRestSealers.deviceDefault()
+    private val sealer: AtRestSealer = AtRestSealers.deviceDefault(),
+    private val marker: SealMarker = KeystoreSealMarker()
 ) {
 
     constructor(prefs: PrefsUtil) : this(PrefsPinMaterialStore(prefs))
@@ -48,6 +53,7 @@ class PinVault(
             // second one, which would leave existing payload files unreadable.
             // #790: a sealed wrap is not replaced by an unsealed one.
             store.pinKeyMaterial = wrapDek(pin, current, allowUnsealed = !store.isWrapSealed())
+            markIfSealed()
             store.pinEnabled = true
             access.pin = pin
             access.setPinProtected(true)
@@ -58,6 +64,7 @@ class PinVault(
         if (!existing.isNullOrBlank()) {
             install(pin, openDek(pin, existing))
             resealIfUnsealed(existing)
+            markIfSealed()
             store.pinEnabled = true
             return
         }
@@ -74,6 +81,8 @@ class PinVault(
             dek.fill(0)
             throw e
         }
+        // A first PIN: any marker left from an earlier PIN does not apply.
+        markFreshWrap()
         store.pinEnabled = true
         access.dataKey = dek
         access.pin = pin
@@ -103,7 +112,7 @@ class PinVault(
      */
     fun verify(pin: String): UnlockResult {
         if (!store.isPinConfigured()) {
-            return UnlockResult.NotConfigured
+            return if (store.hasEncryptedPayloads()) pinDataMissing() else UnlockResult.NotConfigured
         }
         val material = store.pinKeyMaterial
         if (!material.isNullOrBlank()) {
@@ -111,6 +120,10 @@ class PinVault(
                 openDek(pin, material)
             } catch (e: WrongPinException) {
                 return UnlockResult.WrongPin
+            } catch (e: SealKeyLostException) {
+                return keyLost()
+            } catch (e: SealRemovedException) {
+                return sealRemoved()
             } catch (e: Exception) {
                 Timber.w(e, "PIN material could not be opened")
                 return UnlockResult.Unavailable(UNAVAILABLE)
@@ -123,7 +136,11 @@ class PinVault(
 
     fun unlock(pin: String, records: List<PayloadRecord> = emptyList()): UnlockResult {
         if (!store.isPinConfigured()) {
-            return UnlockResult.NotConfigured
+            return if (store.hasEncryptedPayloads() || encryptedPayloadOnDisk(records)) {
+                pinDataMissing()
+            } else {
+                UnlockResult.NotConfigured
+            }
         }
         val material = store.pinKeyMaterial
         if (!material.isNullOrBlank()) {
@@ -131,12 +148,17 @@ class PinVault(
                 openDek(pin, material)
             } catch (e: WrongPinException) {
                 return UnlockResult.WrongPin
+            } catch (e: SealKeyLostException) {
+                return keyLost()
+            } catch (e: SealRemovedException) {
+                return sealRemoved()
             } catch (e: Exception) {
                 Timber.w(e, "Unlock material could not be opened")
                 return UnlockResult.Unavailable(UNAVAILABLE)
             }
             install(pin, dek)
             resealIfUnsealed(material)
+            markIfSealed()
             // Also covers a PIN that was saved and then the process stopped
             // before payload files were rewritten, including a removal that
             // wrote plaintext and did not finish clearing the wrap.
@@ -157,6 +179,7 @@ class PinVault(
             store.pinKeyMaterial = wrapDek(pin, dek)
             store.pinEnabled = true
             access.dataKey = dek
+            markFreshWrap()
         } catch (e: Exception) {
             access.pin = null
             access.setPinProtected(false)
@@ -254,6 +277,7 @@ class PinVault(
             store.pinHash = ""
             store.pinKeyMaterial = ""
             store.pinEnabled = false
+            marker.clear()
             access.setIsLoggedIn(false)
             keep?.fill(0)
             true
@@ -265,6 +289,43 @@ class PinVault(
             upgradeExisting(records)
             false
         }
+    }
+
+    /**
+     * #790: a stored wrap that is sealed sets the marker. Also run after
+     * unlocking a sealed wrap, which repairs a marker lost to a process
+     * death between storing the wrap and setting it.
+     */
+    private fun markIfSealed() {
+        if (store.isWrapSealed()) {
+            marker.set()
+        }
+    }
+
+    /** #790: a wrap for a first PIN replaces whatever was stored before. */
+    private fun markFreshWrap() {
+        if (store.isWrapSealed()) marker.set() else marker.clear()
+    }
+
+    /**
+     * #790 tripwire: payloads on disk are encrypted but the PIN data is
+     * gone from the preferences. Not "no PIN": unlock and the in-session
+     * gates refuse, and this process will not write payloads in plaintext.
+     */
+    private fun pinDataMissing(): UnlockResult {
+        access.setPinProtected(true)
+        Timber.w("PIN data missing while payloads are encrypted")
+        return UnlockResult.Unavailable(PIN_DATA_MISSING, UnavailableReason.PIN_DATA_MISSING)
+    }
+
+    private fun keyLost(): UnlockResult {
+        Timber.w("Keystore key for the PIN wrap is gone")
+        return UnlockResult.Unavailable(SEAL_KEY_LOST, UnavailableReason.SEAL_KEY_LOST)
+    }
+
+    private fun sealRemoved(): UnlockResult {
+        Timber.w("Unsealed PIN wrap refused after a seal was recorded")
+        return UnlockResult.Unavailable(SEAL_REMOVED, UnavailableReason.SEAL_REMOVED)
     }
 
     private fun install(pin: String, dek: ByteArray) {
@@ -408,10 +469,17 @@ class PinVault(
             }
             try {
                 sealer.open(wrap)
+            } catch (e: SealKeyLostException) {
+                throw e
             } catch (e: Exception) {
                 throw SealUnavailableException(e)
             }
         } else {
+            // #790: an unsealed wrap after a seal was recorded is a copy
+            // of an earlier wrap written back. Refused, and not resealed.
+            if (marker.isSet()) {
+                throw SealRemovedException()
+            }
             wrap
         }
         val pinChars = pin.toCharArray()
@@ -447,6 +515,12 @@ class PinVault(
     companion object {
         private const val SALT_LEN = 16
         private const val UNAVAILABLE = "Could not open saved unlock data. Try again."
+        internal const val SEAL_KEY_LOST =
+            "Device keystore lost the key for your saved PIN data. Restore from a backup."
+        internal const val SEAL_REMOVED =
+            "Saved PIN data lost its device keystore seal and will not be opened. Restore from a backup."
+        internal const val PIN_DATA_MISSING =
+            "Saved PIN data is missing from app settings, but wallet data is encrypted. Restore from a backup."
         private val random = SecureRandom()
     }
 }
@@ -459,6 +533,9 @@ interface PinMaterialStore {
     fun isPinConfigured(): Boolean {
         return !pinKeyMaterial.isNullOrBlank() || !pinHash.isNullOrBlank()
     }
+
+    /** #790 tripwire input: payload files on disk are stored encrypted. */
+    fun hasEncryptedPayloads(): Boolean = false
 
     /**
      * #790: true when a PIN wrap is stored without the keystore seal.
@@ -501,19 +578,40 @@ class PrefsPinMaterialStore(private val prefs: PrefsUtil) : PinMaterialStore {
         set(value) {
             prefs.pinKeyMaterial = value ?: ""
         }
+
+    override fun hasEncryptedPayloads(): Boolean = prefs.hasEncryptedPayloads()
 }
 
 class MemoryPinMaterialStore : PinMaterialStore {
     override var pinHash: String? = ""
     override var pinEnabled: Boolean? = false
     override var pinKeyMaterial: String? = ""
+    var payloads: List<PayloadRecord> = emptyList()
+    override fun hasEncryptedPayloads(): Boolean = encryptedPayloadOnDisk(payloads)
 }
 
 sealed class UnlockResult {
     object Success : UnlockResult()
     object WrongPin : UnlockResult()
     object NotConfigured : UnlockResult()
-    data class Unavailable(val message: String) : UnlockResult()
+    data class Unavailable(
+        val message: String,
+        val reason: UnavailableReason = UnavailableReason.TRY_AGAIN,
+    ) : UnlockResult()
+}
+
+/** Why the PIN could not be checked. Only [TRY_AGAIN] can pass by itself. */
+enum class UnavailableReason {
+    /** A keystore or storage call failed; the next attempt may work. */
+    TRY_AGAIN,
+    /** The keystore key that sealed the PIN data is gone. */
+    SEAL_KEY_LOST,
+    /** An unsealed wrap after a seal was recorded (written back). */
+    SEAL_REMOVED,
+    /** Encrypted payloads on disk, but no PIN data in the preferences. */
+    PIN_DATA_MISSING,
 }
 
 private class WrongPinException : Exception()
+
+private class SealRemovedException : Exception()

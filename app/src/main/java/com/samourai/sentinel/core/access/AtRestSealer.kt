@@ -2,6 +2,7 @@ package com.samourai.sentinel.core.access
 
 import timber.log.Timber
 import java.security.GeneralSecurityException
+import java.security.SecureRandom
 import kotlin.coroutines.cancellation.CancellationException
 
 /**
@@ -34,6 +35,9 @@ class UnavailableAtRestSealer(val reason: String) : AtRestSealer {
 }
 
 object AtRestSealers {
+    private const val PROBE_TOKEN_LEN = 16
+    private val probeRandom = SecureRandom()
+
     /**
      * Android Keystore when this process can use it. Otherwise an
      * [UnavailableAtRestSealer], which callers see as `seals == false`:
@@ -75,7 +79,8 @@ object AtRestSealers {
         return try {
             val sealer = factory()
             val checked = tester(sealer)
-            val token = byteArrayOf(7, 7, 7)
+            // Random per probe, so the probe never seals a fixed value.
+            val token = ByteArray(PROBE_TOKEN_LEN).also { probeRandom.nextBytes(it) }
             val opened = checked.open(checked.seal(token))
             if (opened.contentEquals(token)) {
                 sealer

@@ -4,6 +4,7 @@ import android.content.Context
 import android.widget.Toast
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.access.PinMaterialStore
+import com.samourai.sentinel.core.access.UnavailableReason
 import com.samourai.sentinel.core.access.UnlockResult
 
 /**
@@ -59,6 +60,14 @@ internal suspend fun deliverUnlockResult(
         if (!leaves) clearBusy()
     }
 }
+
+/**
+ * #790: true for a refusal that a retry cannot clear (the seal was removed
+ * or does not verify, its key is gone, or the PIN data is missing). The
+ * lock screen then offers an erase, behind a confirmation. A transient
+ * failure ([UnavailableReason.TRY_AGAIN]) never does.
+ */
+internal fun UnavailableReason.offersErase(): Boolean = this != UnavailableReason.TRY_AGAIN
 
 /**
  * #790: after a successful unlock, which has already tried to seal the

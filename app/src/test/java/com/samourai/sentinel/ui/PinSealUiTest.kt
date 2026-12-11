@@ -1,7 +1,10 @@
 package com.samourai.sentinel.ui
 
 import android.app.Application
+import android.content.DialogInterface
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.lifecycleScope
 import androidx.core.os.bundleOf
 import androidx.test.core.app.ApplicationProvider
 import com.samourai.sentinel.R
@@ -10,10 +13,12 @@ import com.samourai.sentinel.core.access.AtRestSealer
 import com.samourai.sentinel.core.access.MemoryPinMaterialStore
 import com.samourai.sentinel.core.access.PinVault
 import com.samourai.sentinel.core.access.PrefsPinMaterialStore
+import com.samourai.sentinel.core.access.UnavailableReason
 import com.samourai.sentinel.data.db.PayloadCipher
 import com.samourai.sentinel.test.LiveActivities
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.views.LockScreenDialog
+import kotlinx.coroutines.cancelChildren
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,6 +36,7 @@ import org.koin.dsl.module
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowLooper
 import org.robolectric.shadows.ShadowToast
 import java.io.File
@@ -151,6 +157,99 @@ class PinSealUiTest {
         assertFalse(activity.isFinishing)
         assertTrue(access.dataKey == null)
         assertTrue(access.isPinProtected)
+    }
+
+    // The unlock warning, through the lock screen (not only the helper)
+
+    @Test
+    fun `a correct PIN on the lock screen warns while the wrap is not sealed`() {
+        // Robolectric has no AndroidKeyStore, so the wrap is stored unsealed.
+        PinVault(prefs).enable(PIN)
+        assertTrue(PrefsPinMaterialStore(prefs).isWrapUnsealed())
+        clearAccess()
+        val activity = launch()
+        ShadowToast.reset()
+        submitPin(activity, PIN)
+        val warning = app.getString(R.string.pin_unsealed_warning)
+        // The toast comes before the short delay that precedes navigation,
+        // which the paused test looper never runs.
+        waitUntil { ShadowToast.getTextOfLatestToast() == warning }
+        assertEquals(warning, ShadowToast.getTextOfLatestToast())
+    }
+
+    // Cancellation is not an unlock failure
+
+    @Test
+    fun `leaving the screen while the unlock runs delivers no verdict`() {
+        PinVault(prefs).enable(PIN)
+        clearAccess()
+        val activity = launch()
+        ShadowToast.reset()
+        submitPin(activity, PIN)
+        // The unlock is now running off the main thread. Cancel it, as
+        // leaving the screen does, and let it finish.
+        activity.lifecycleScope.coroutineContext.cancelChildren()
+        waitUntil { access.dataKey != null }
+        repeat(30) {
+            ShadowLooper.idleMainLooper()
+            Thread.sleep(10)
+        }
+        assertEquals("a cancelled unlock must not show a failure", 0, ShadowToast.shownToastCount())
+    }
+
+    // Recovery from a refusal a retry cannot clear
+
+    @Test
+    fun `a refusal that a retry cannot clear offers an erase behind a confirmation that names the data`() {
+        writeEncryptedPayload()
+        val payload = File(File(app.filesDir, "app_wallet"), "collections.payload")
+        val activity = launch()
+        submitPin(activity, "12345")
+        // The waiting-room overlay is a dialog too; wait for the offer itself.
+        waitUntil { shownMessage()?.contains(PinVault.PIN_DATA_MISSING) == true }
+
+        val offer = ShadowDialog.getLatestDialog() as AlertDialog
+        val erase = offer.getButton(DialogInterface.BUTTON_NEUTRAL)
+        assertEquals(app.getString(R.string.pin_recovery_erase), erase.text.toString())
+        assertEquals(app.getString(R.string.pin_recovery_close), offer.getButton(DialogInterface.BUTTON_POSITIVE).text.toString())
+
+        erase.performClick()
+        ShadowLooper.idleMainLooper()
+        val confirm = ShadowDialog.getLatestDialog() as AlertDialog
+        assertTrue(confirm !== offer)
+        assertTrue(confirm.isShowing)
+        val confirmText = confirm.findViewById<TextView>(android.R.id.message)!!.text.toString()
+        for (named in listOf("collections", "xpubs", "addresses", "Dojo", "tokens", "labels", "settings", "PIN", "cannot be undone")) {
+            assertTrue("the confirmation must name \"$named\"", confirmText.contains(named))
+        }
+        assertFalse(confirmText.contains("\u2014"))
+
+        // Nothing is deleted until the explicit yes; Cancel leaves everything.
+        assertTrue(payload.exists())
+        confirm.getButton(DialogInterface.BUTTON_NEGATIVE).performClick()
+        ShadowLooper.idleMainLooper()
+        assertTrue(payload.exists())
+        assertFalse(activity.isFinishing)
+    }
+
+    @Test
+    fun `only a transient failure is left without an erase offer`() {
+        for (reason in UnavailableReason.values()) {
+            assertEquals(reason != UnavailableReason.TRY_AGAIN, reason.offersErase())
+        }
+    }
+
+    private fun shownMessage(): String? {
+        val dialog = ShadowDialog.getLatestDialog() as? AlertDialog ?: return null
+        if (!dialog.isShowing) return null
+        return dialog.findViewById<TextView>(android.R.id.message)?.text?.toString()
+    }
+
+    private fun submitPin(activity: MainActivity, pin: String) {
+        activity.supportFragmentManager.setFragmentResult(
+            MainActivity.REQUEST_KEY_UNLOCK_PIN,
+            bundleOf(LockScreenDialog.RESULT_PIN to pin),
+        )
     }
 
     private fun writeEncryptedPayload() {

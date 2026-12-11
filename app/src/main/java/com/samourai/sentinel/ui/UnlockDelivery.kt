@@ -1,5 +1,9 @@
 package com.samourai.sentinel.ui
 
+import android.content.Context
+import android.widget.Toast
+import com.samourai.sentinel.R
+import com.samourai.sentinel.core.access.PinMaterialStore
 import com.samourai.sentinel.core.access.UnlockResult
 
 /**
@@ -54,4 +58,17 @@ internal suspend fun deliverUnlockResult(
     } finally {
         if (!leaves) clearBusy()
     }
+}
+
+/**
+ * #790: after a successful unlock, which has already tried to seal the
+ * stored PIN wrap, warn while it is still not sealed by the device
+ * keystore. Returns true when the warning was shown.
+ */
+internal fun warnIfPinWrapUnsealed(context: Context, store: PinMaterialStore): Boolean {
+    if (!store.isWrapUnsealed()) {
+        return false
+    }
+    Toast.makeText(context, R.string.pin_unsealed_warning, Toast.LENGTH_LONG).show()
+    return true
 }

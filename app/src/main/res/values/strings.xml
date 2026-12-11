@@ -60,8 +60,8 @@
     <!-- #415: wrong-PIN advisory swapped into the prompt slot. -->
     <string name="pin_incorrect" translatable="false">Incorrect PIN</string>
     <string name="pin_unavailable" translatable="false">PIN unavailable</string>
-    <!-- #790: the stored PIN data is not sealed by the device keystore. -->
-    <string name="pin_unsealed_warning" translatable="false">User PIN code enabled, but this device\'s keystore was unavailable, so the saved PIN data is not sealed to this device. Sentinel will seal it on a later unlock once the keystore works.</string>
+    <!-- #790: the stored PIN data is not sealed by the device keystore. Sealing later does not cover copies made before it. -->
+    <string name="pin_unsealed_warning" translatable="false">User PIN code enabled, but this device\'s keystore was unavailable, so the saved PIN data is not sealed to this device. Sentinel will seal it on a later unlock; the seal only protects it from then on. A longer PIN is recommended.</string>
     <!-- #420: a current-format restore carries no PIN. The offer is a dialog. -->
     <string name="restore_pin_offer_title" translatable="false">No PIN on this device</string>
     <string name="restore_pin_offer_message" translatable="false">This backup has no PIN on this device. Set a PIN now?</string>

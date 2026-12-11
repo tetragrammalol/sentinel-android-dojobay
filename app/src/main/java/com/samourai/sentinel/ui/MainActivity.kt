@@ -128,9 +128,7 @@ class MainActivity : AppCompatActivity() {
                 },
                 onSuccess = {
                     // #790: unlock tried to seal the PIN data; say so if it still could not.
-                    if (PrefsPinMaterialStore(prefsUtil).isWrapUnsealed()) {
-                        Toast.makeText(this@MainActivity, R.string.pin_unsealed_warning, Toast.LENGTH_LONG).show()
-                    }
+                    warnIfPinWrapUnsealed(this@MainActivity, PrefsPinMaterialStore(prefsUtil))
                     delay(100)
                     dojoUtil.read()
                     navigate()

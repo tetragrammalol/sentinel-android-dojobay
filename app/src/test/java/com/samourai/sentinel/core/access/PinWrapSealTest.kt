@@ -304,6 +304,57 @@ class PinWrapSealTest {
         assertEquals(UnlockResult.Success, PinVault(store, access, keystore).unlock("97531"))
     }
 
+    // Repeat unlocks of a sealed wrap, enable over an unsealed wrap, seal check
+
+    /** A second seal over a sealed wrap would make every later unlock a wrong PIN. */
+    @Test
+    fun sealedWrapUnlocksRepeatedlyWithoutBeingRewritten() {
+        val store = MemoryPinMaterialStore()
+        val keystore = SwitchableSealer()
+        PinVault(store, access, keystore).enable(PIN)
+        assertTrue(store.isWrapSealed())
+        val sealed = store.pinKeyMaterial
+        repeat(3) {
+            clearAccess()
+            assertEquals(UnlockResult.Success, PinVault(store, access, keystore).unlock(PIN))
+            assertTrue(access.dataKey != null)
+            assertEquals(sealed, store.pinKeyMaterial)
+        }
+        assertEquals(UnlockResult.Success, PinVault(store, access, keystore).verify(PIN))
+    }
+
+    @Test
+    fun enableWhileLockedOverAnUnsealedWrapSealsIt() {
+        val store = MemoryPinMaterialStore()
+        PinVault(store, access, UnavailableAtRestSealer("KeyStoreException")).enable(PIN)
+        assertTrue(store.isWrapUnsealed())
+        val salt = JSONObject(store.pinKeyMaterial!!).getString("salt")
+
+        clearAccess()
+        val keystore = SwitchableSealer()
+        PinVault(store, access, keystore).enable(PIN)
+        assertTrue(store.isWrapSealed())
+        assertEquals(salt, JSONObject(store.pinKeyMaterial!!).getString("salt"))
+        clearAccess()
+        assertEquals(UnlockResult.Success, PinVault(store, access, keystore).unlock(PIN))
+    }
+
+    @Test
+    fun aSealThatDoesNotRoundTripAtEnableIsStoredAsUnsealed() {
+        val store = MemoryPinMaterialStore()
+        val garbling = object : AtRestSealer {
+            override val seals: Boolean = true
+            override fun seal(plain: ByteArray): ByteArray = plain.reversedArray() + byteArrayOf(1)
+            override fun open(sealed: ByteArray): ByteArray = sealed.copyOf()
+        }
+        PinVault(store, access, garbling).enable(PIN)
+        assertFalse(sealedField(store))
+        assertTrue(store.isWrapUnsealed())
+        clearAccess()
+        assertEquals(UnlockResult.Success, PinVault(store, access, garbling).unlock(PIN))
+        assertTrue(store.isWrapUnsealed())
+    }
+
     @Test
     fun noPinAndDamagedMaterialAreNotReportedAsUnsealed() {
         val store = MemoryPinMaterialStore()

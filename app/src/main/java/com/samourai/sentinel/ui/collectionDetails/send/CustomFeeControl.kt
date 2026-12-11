@@ -72,6 +72,14 @@ class CustomFeeControl(
         note.visibility = if (text == null) View.GONE else View.VISIBLE
     }
 
+    /**
+     * #784 L2: the cue that a refresh moved the slider's tiers after the
+     * screen was laid out. The text is fixed and names no amount.
+     */
+    fun showUpdatedCue(show: Boolean) {
+        feeSelector.feeUpdatedCue.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
     private fun setActive(value: Boolean) {
         active = value
         onActiveChanged(value)

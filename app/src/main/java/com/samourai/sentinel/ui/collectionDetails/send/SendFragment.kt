@@ -1483,7 +1483,11 @@ class SendFragment : Fragment() {
         val nbBlocks = 6
         fragmentSpendBinding.fragmentComposeTx.feeSelector.feeSlider.addOnChangeListener { slider, sliderVal, fromUser ->
             // #784: a slider the user moved is their own rate.
-            if (fromUser) userChoseFeeRate = true
+            if (fromUser) {
+                userChoseFeeRate = true
+                // The rate is the user's now: the "updated" cue no longer applies.
+                customFeeControl?.showUpdatedCue(false)
+            }
             // #77: a typed rate owns the fee while Custom is on.
             if (customFeeControl?.active == true) return@addOnChangeListener
             val value = (sliderVal + multiplier) / multiplier
@@ -1524,7 +1528,12 @@ class SendFragment : Fragment() {
                 showEstimatedBlocks(CustomFee.estimatedBlocks(value, feeLow, feeMed, feeHigh))
                 viewModel.setFee(value * 1000)
             },
-            onActiveChanged = { active -> if (active) userChoseFeeRate = true },
+            onActiveChanged = { active ->
+                if (active) {
+                    userChoseFeeRate = true
+                    customFeeControl?.showUpdatedCue(false)
+                }
+            },
         ).also {
             it.attach()
             it.showFreshness(appliedTiersFreshness)
@@ -1586,6 +1595,10 @@ class SendFragment : Fragment() {
         val rate = sliderRate()
         showEstimatedBlocks(CustomFee.estimatedBlocks(rate, feeLow, feeMed, feeHigh))
         viewModel.setFee(rate * 1000)
+        // #784 L2: once the screen has been laid out, the user may have seen
+        // (and be about to review) the old rate. Say that it moved. Before
+        // the first layout nothing was shown yet, so no cue.
+        customFeeControl?.showUpdatedCue(slider.isLaidOut)
     }
 
     /** The slider's top, 1.5 x High, floored so every payload is usable (#348). */

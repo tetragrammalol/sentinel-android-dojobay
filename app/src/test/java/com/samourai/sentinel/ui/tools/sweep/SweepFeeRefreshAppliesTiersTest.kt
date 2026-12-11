@@ -27,6 +27,7 @@ import com.samourai.sentinel.tor.TorState
 import com.samourai.sentinel.ui.dojo.DojoPairing
 import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.utils.PrefsUtil
+import com.samourai.sentinel.util.BalanceDisplayFormatter
 import com.samourai.wallet.api.backend.beans.UnspentOutput
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -34,6 +35,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -169,6 +171,7 @@ class SweepFeeRefreshAppliesTiersTest {
         assertTrue(note.text.toString().contains("old"))
     }
 
+
     @Test
     fun `a sweep slider the user dragged by touch keeps its rate when a fresh answer lands`() {
         seedStaleAndPair()
@@ -193,6 +196,7 @@ class SweepFeeRefreshAppliesTiersTest {
         assertEquals(chosenSlider, slider.value)
         assertEquals(ceilingBefore, slider.valueTo)
         assertEquals(80L, longField(preview, "feeMed"))
+        assertEquals(View.GONE, root.findViewById<View>(R.id.feeUpdatedCue).visibility)
     }
 
     @Test
@@ -213,6 +217,82 @@ class SweepFeeRefreshAppliesTiersTest {
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(80L, longField(preview, "feeMed"))
         assertNotEquals(View.GONE, root.findViewById<View>(R.id.feeFreshnessNote).visibility)
+        assertEquals(View.GONE, root.findViewById<View>(R.id.feeUpdatedCue).visibility)
+    }
+
+    @Test
+    fun `the sweep cue is hidden on initial layout and shown when a refresh moves the slider after it`() {
+        seedStaleAndPair()
+        serveFreshFees()
+        val preview = showPreview()
+        val root = preview.requireView()
+        val cue = root.findViewById<TextView>(R.id.feeUpdatedCue)
+        assertTrue(root.findViewById<Slider>(R.id.feeSlider).isLaidOut)
+        assertEquals(View.GONE, cue.visibility)
+        waitUntil { feesHits.get() == 1 }
+        release.countDown()
+
+        waitUntil { longField(preview, "feeMed") == 32L }
+
+        assertEquals(View.VISIBLE, cue.visibility)
+        assertEquals(root.context.getString(R.string.fee_updated_to_current_estimate), cue.text.toString())
+        assertFalse(cue.text.toString().any { it.isDigit() })
+    }
+
+    @Test
+    fun `under Street Mode the sweep cue shows and the cost stays masked`() {
+        prefs.streetMode = true
+        seedStaleAndPair()
+        serveFreshFees()
+        val preview = showPreview()
+        val root = preview.requireView()
+        waitUntil { feesHits.get() == 1 }
+        release.countDown()
+
+        waitUntil { longField(preview, "feeMed") == 32L }
+
+        val cue = root.findViewById<TextView>(R.id.feeUpdatedCue)
+        assertEquals(View.VISIBLE, cue.visibility)
+        assertFalse(cue.text.toString().any { it.isDigit() })
+        val cost = root.findViewById<TextView>(R.id.totalMinerFee).text.toString()
+        assertEquals(BalanceDisplayFormatter.MASKED_TEXT, cost)
+    }
+
+
+    @Test
+    fun `a sweep refresh applied before the first layout shows no cue`() {
+        seedStaleAndPair()
+        serveFreshFees()
+        val preview = showPreview()
+        val root = preview.requireView()
+        val slider = root.findViewById<Slider>(R.id.feeSlider)
+        val cue = root.findViewById<View>(R.id.feeUpdatedCue)
+        waitUntil { feesHits.get() == 1 }
+        // Hold the main thread so the fresh answer cannot be applied yet,
+        // and put the slider back to its not-yet-laid-out state.
+        val looper = shadowOf(Looper.getMainLooper())
+        looper.pause()
+        release.countDown()
+        val deadline = System.nanoTime() + 10_000_000_000L
+        while (!(feeRepository.freshness() is FeeFreshness.Fresh) && System.nanoTime() < deadline) Thread.sleep(10)
+        assertTrue(feeRepository.freshness() is FeeFreshness.Fresh)
+        clearLaidOut(slider)
+        assertFalse(slider.isLaidOut)
+        assertEquals(80L, longField(preview, "feeMed"))
+
+        PreviewBottomSheet::class.java.getDeclaredMethod("onFeeEstimatesChanged")
+            .apply { isAccessible = true }.invoke(preview)
+
+        assertFalse(slider.isLaidOut)
+        assertEquals(32L, longField(preview, "feeMed"))
+        assertEquals(View.GONE, cue.visibility)
+        looper.idle()
+    }
+
+    /** Clears View's PFLAG3_IS_LAID_OUT so the view reads as not yet laid out. */
+    private fun clearLaidOut(v: View) {
+        val f = View::class.java.getDeclaredField("mPrivateFlags3").apply { isAccessible = true }
+        f.setInt(v, f.getInt(v) and 4.inv())
     }
 
     //

@@ -1112,7 +1112,11 @@ class PreviewBottomSheet : GenericBottomSheet() {
         var nbBlocks = 6
         binding.feeSelector.feeSlider.addOnChangeListener { slider, sliderVal, fromUser ->
             // #784: a slider the user moved is their own rate.
-            if (fromUser) userChoseFeeRate = true
+            if (fromUser) {
+                userChoseFeeRate = true
+                // The rate is the user's now: the "updated" cue no longer applies.
+                customFeeControl?.showUpdatedCue(false)
+            }
             // #77: a typed rate owns the fee while Custom is on.
             if (customFeeControl?.active == true) return@addOnChangeListener
             val value = (sliderVal + multiplier) / multiplier
@@ -1182,7 +1186,12 @@ class PreviewBottomSheet : GenericBottomSheet() {
                 showCost(computeFee(bipFormat, utxoList, SweepFee.feePerVb(selectedFee)))
                 setSweepEnabled(true)
             },
-            onActiveChanged = { active -> if (active) userChoseFeeRate = true },
+            onActiveChanged = { active ->
+                if (active) {
+                    userChoseFeeRate = true
+                    customFeeControl?.showUpdatedCue(false)
+                }
+            },
         ).also {
             it.attach()
             it.showFreshness(appliedTiersFreshness)
@@ -1249,6 +1258,11 @@ class PreviewBottomSheet : GenericBottomSheet() {
         val rate = (slider.value + multiplier) / multiplier
         selectedFee = (rate * 1000).toLong()
         showCost(computeFee(bipFormat, utxoList, SweepFee.feePerVb(selectedFee)))
+        // #784 L2: this preview is the confirm screen. Once it has been laid
+        // out, the user may be about to tap Sweep on the old cost, so say
+        // that the estimate moved. Before the first layout nothing was
+        // shown yet, so no cue. The cue names no amount (Street Mode).
+        customFeeControl?.showUpdatedCue(slider.isLaidOut)
     }
 
     private fun normalizeFeeTiers() {

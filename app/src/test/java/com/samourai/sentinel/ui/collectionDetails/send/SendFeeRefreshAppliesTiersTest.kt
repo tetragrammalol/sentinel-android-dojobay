@@ -37,6 +37,7 @@ import org.bitcoinj.crypto.ChildNumber
 import org.bitcoinj.crypto.HDKeyDerivation
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -237,6 +238,7 @@ class SendFeeRefreshAppliesTiersTest {
         assertNotEquals(View.GONE, root.findViewById<View>(R.id.feeFreshnessNote).visibility)
     }
 
+
     @Test
     fun `a slider the user dragged by touch keeps its rate when a fresh answer lands`() {
         seedStaleAndPair()
@@ -261,6 +263,63 @@ class SendFeeRefreshAppliesTiersTest {
         assertEquals(chosenSlider, slider.value)
         assertEquals(ceilingBefore, slider.valueTo)
         assertEquals(80L, longField(fragment, "feeMed"))
+        assertEquals(View.GONE, root.findViewById<View>(R.id.feeUpdatedCue).visibility)
+    }
+
+    @Test
+    fun `the cue is hidden on initial layout and shown when a refresh moves the slider after it`() {
+        seedStaleAndPair()
+        serveFreshFees()
+        val fragment = launchFragment()
+        val root = fragment.requireView()
+        val cue = root.findViewById<TextView>(R.id.feeUpdatedCue)
+        assertTrue(root.findViewById<Slider>(R.id.feeSlider).isLaidOut)
+        assertEquals(View.GONE, cue.visibility)
+        waitUntil { feesHits.get() == 1 }
+        release.countDown()
+
+        waitUntil { longField(fragment, "feeMed") == 32L }
+
+        assertEquals(View.VISIBLE, cue.visibility)
+        assertEquals(root.context.getString(R.string.fee_updated_to_current_estimate), cue.text.toString())
+        assertFalse(cue.text.toString().any { it.isDigit() })
+    }
+
+
+    @Test
+    fun `a refresh applied before the first layout shows no cue`() {
+        seedStaleAndPair()
+        serveFreshFees()
+        val fragment = launchFragment()
+        val root = fragment.requireView()
+        val slider = root.findViewById<Slider>(R.id.feeSlider)
+        val cue = root.findViewById<View>(R.id.feeUpdatedCue)
+        waitUntil { feesHits.get() == 1 }
+        // Hold the main thread so the fresh answer cannot be applied yet,
+        // and put the slider back to its not-yet-laid-out state.
+        val looper = shadowOf(Looper.getMainLooper())
+        looper.pause()
+        release.countDown()
+        val deadline = System.nanoTime() + 10_000_000_000L
+        while (!(feeRepository.freshness() is FeeFreshness.Fresh) && System.nanoTime() < deadline) Thread.sleep(10)
+        assertTrue(feeRepository.freshness() is FeeFreshness.Fresh)
+        clearLaidOut(slider)
+        assertFalse(slider.isLaidOut)
+        assertEquals(80L, longField(fragment, "feeMed"))
+
+        SendFragment::class.java.getDeclaredMethod("onFeeEstimatesChanged")
+            .apply { isAccessible = true }.invoke(fragment)
+
+        assertFalse(slider.isLaidOut)
+        assertEquals(32L, longField(fragment, "feeMed"))
+        assertEquals(View.GONE, cue.visibility)
+        looper.idle()
+    }
+
+    /** Clears View's PFLAG3_IS_LAID_OUT so the view reads as not yet laid out. */
+    private fun clearLaidOut(v: View) {
+        val f = View::class.java.getDeclaredField("mPrivateFlags3").apply { isAccessible = true }
+        f.setInt(v, f.getInt(v) and 4.inv())
     }
 
     //

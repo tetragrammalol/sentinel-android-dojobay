@@ -517,6 +517,17 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
      * completed wipe into a reported error.
      */
     private fun erasePayloadFiles(filesDir: File) {
+        // #786: the PIN settings are gone, so the folder is no longer
+        // marked as protected. Left behind, the marker would refuse every
+        // plaintext write of the next wallet. It goes before the payloads:
+        // while they are still encrypted, they set the floor themselves.
+        try {
+            if (appWalletPayloads(filesDir).firstOrNull()?.clearProtectionMarker() == false) {
+                Timber.w("Erase: the protection marker remains on disk")
+            }
+        } catch (e: Exception) {
+            Timber.e(e, "Erase: could not clear the protection marker")
+        }
         appWalletPayloads(filesDir).forEach { record ->
             try {
                 if (!record.deleteAll()) {
@@ -529,11 +540,6 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         // #786: the PIN settings are gone, so the folder is no longer
         // marked as protected. Left behind, the marker would refuse every
         // plaintext write of the next wallet.
-        try {
-            appWalletPayloads(filesDir).firstOrNull()?.clearProtectionMarker()
-        } catch (e: Exception) {
-            Timber.e(e, "Erase: could not clear the protection marker")
-        }
     }
 
     private fun clearWallet() {

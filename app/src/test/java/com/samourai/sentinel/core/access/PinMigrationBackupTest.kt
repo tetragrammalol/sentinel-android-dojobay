@@ -965,7 +965,12 @@ class PinMigrationBackupTest {
         } catch (e: PayloadReadException) {
             // expected
         }
-        assertEquals("derived from the encrypted primary", '2', marker(dir).readText()[0])
+        // The encrypted primary alone refuses it; a read never writes the marker.
+        assertFalse("a read does not create the marker", marker(dir).exists())
+
+        // The first unlock writes it.
+        assertEquals(UnlockResult.Success, PinVault(store, access, NoAtRestSealer).unlock(PIN, records))
+        assertEquals('2', marker(dir).readText()[0])
     }
 
     @Test
@@ -996,7 +1001,8 @@ class PinMigrationBackupTest {
 
         val recovered: HashMap<String, Any>? = collections.readOrThrow()
         assertEquals("old", label(recovered))
-        assertEquals("previous format", '1', marker(dir).readText()[0])
+        // The previous-format sibling sets the floor; the read itself writes nothing.
+        assertFalse(marker(dir).exists())
 
         // A plaintext .bak is still refused.
         writeRaw(bak(collections), COLLECTIONS_V1)
@@ -1198,6 +1204,104 @@ class PinMigrationBackupTest {
         assertTrue(events.toString(), staged in 0 until rename)
     }
 
+
+    // A write attempt during PIN removal does not bring the marker back (M1)
+
+    @Test(timeout = 60_000)
+    fun writeAttemptDuringPinRemovalDoesNotRecreateTheMarker() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        val fee = records[3]
+        writeRaw(collections.file, COLLECTIONS_V2)
+        writeRaw(fee.file, FEE)
+        val store = MemoryPinMaterialStore()
+        val vault = PinVault(store, access, NoAtRestSealer)
+        enablePinOnKeylessInstall(vault, PIN, records)
+        assertTrue(marker(dir).exists())
+
+        var fired = false
+        var refused = false
+        io.hook = { step, file ->
+            if (!fired && step == RewriteStep.STAGE_WRITE && file == collections.file) {
+                fired = true
+                // A background writer (fee refresh) while the data key is already cleared.
+                try {
+                    fee.writeToFile(FEE)
+                } catch (e: PayloadReadException) {
+                    refused = true
+                }
+            }
+        }
+        assertTrue(vault.disable(PIN, records))
+        io.reset()
+        assertTrue(fired)
+        assertTrue("the concurrent write is refused while fee is encrypted", refused)
+        assertFalse("no marker after PIN removal", marker(dir).exists())
+
+        // Everything can be saved again.
+        fee.writeToFile("""{"low":4,"med":5,"high":6}""")
+        collections.writeToFile(COLLECTIONS_V1)
+        assertEquals(COLLECTIONS_V1, collections.file.readText())
+        assertFalse(marker(dir).exists())
+    }
+
+    @Test
+    fun recoveryReadDoesNotCreateTheMarker() {
+        val dir = tempDir()
+        val records = records(dir)
+        val (collections, _, _, fee) = records
+        val store = MemoryPinMaterialStore()
+        PinVault(store, access, NoAtRestSealer).enable(PIN)
+        fee.writeToFile(FEE)
+        writeRaw(collections.file, "")
+        writeRaw(bak(collections), COLLECTIONS_V1)
+        assertTrue(marker(dir).delete())
+
+        // The encrypted sibling refuses the plaintext .bak; the read writes nothing.
+        try {
+            collections.readOrThrow<HashMap<String, Any>>()
+            fail("served the plaintext .bak")
+        } catch (e: PayloadReadException) {
+            // expected
+        }
+        assertFalse("a read does not create the marker", marker(dir).exists())
+    }
+
+    // Erase clears the marker before the payloads (L-A)
+
+    @Test
+    fun eraseClearsTheMarkerBeforeThePayloads() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        writeRaw(collections.file, COLLECTIONS_V2)
+        enablePinOnKeylessInstall(PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer), PIN, records)
+        assertTrue(marker(dir).exists())
+
+        val order = ArrayList<String>()
+        io.deleteOverride = { file ->
+            if (file.name == ".protected" || file.name.endsWith(".payload")) order.add(file.name)
+            null
+        }
+        assertTrue(clearProtectionMarkerLikeErase(records))
+        io.reset()
+        assertEquals(".protected", order.first())
+        assertFalse(marker(dir).exists())
+    }
+
+    @Test
+    fun eraseReportsAMarkerThatCannotBeRemoved() {
+        val dir = tempDir()
+        val records = records(dir)
+        writeRaw(records[0].file, COLLECTIONS_V2)
+        enablePinOnKeylessInstall(PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer), PIN, records)
+        io.deleteOverride = { file -> if (file.name == ".protected") false else null }
+        assertFalse(clearProtectionMarkerLikeErase(records))
+        io.reset()
+        assertTrue(marker(dir).exists())
+    }
+
     // Helpers
 
     private fun dieAt(step: RewriteStep, target: File) {
@@ -1248,6 +1352,13 @@ class PinMigrationBackupTest {
 
     private fun label(map: Map<String, Any>?): Any? =
         ((map!!["collections"] as List<*>)[0] as Map<*, *>)["label"]
+
+    /** The same call Erase makes on the payload records. */
+    private fun clearProtectionMarkerLikeErase(records: List<PayloadRecord>): Boolean {
+        val cleared = records.firstOrNull()?.clearProtectionMarker()
+        records.forEach { it.deleteAll() }
+        return cleared != false
+    }
 
     private fun marker(dir: File) = File(dir, ".protected")
 

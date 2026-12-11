@@ -285,11 +285,9 @@ class PayloadRecord internal constructor(
                 }
             }
         }
-        if (floor > marked) {
-            // Existing installs have no marker yet: it is derived from what
-            // is on disk, so no protection they have today is lost.
-            markProtectedQuietly(floor)
-        }
+        // A pure read: the marker is written where protection is put in
+        // place (protected rewrite, encrypted write, unlock), never here, so
+        // a read or write attempt cannot bring it back after PIN removal.
         return floor
     }
 

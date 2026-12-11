@@ -54,10 +54,23 @@ class TokenAuthenticatorRepairTest {
 
     private val refreshAnswer = """{"authorizations":{"access_token":"access-a-new"}}"""
 
+    /** Paths each mock Dojo was asked for, in order. */
+    private val seenByA = java.util.Collections.synchronizedList(mutableListOf<String>())
+    private val seenByB = java.util.Collections.synchronizedList(mutableListOf<String>())
+
     @Before
     fun setUp() {
         dojoA = MockWebServer().apply { start(InetAddress.getByName("127.0.0.1"), 0) }
         dojoB = MockWebServer().apply { start(InetAddress.getByName("127.0.0.1"), 0) }
+        dojoB.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                seenByB += request.path.orEmpty()
+                return MockResponse().setResponseCode(200)
+                    .setBody("""{"authorizations":{"access_token":"access-b-login"}}""")
+            }
+        }
+        seenByA.clear()
+        seenByB.clear()
         GlobalContext.getOrNull()?.let { stopKoin() }
         val app = ApplicationProvider.getApplicationContext<Application>()
         prefs = PrefsUtil(app)
@@ -108,6 +121,7 @@ class TokenAuthenticatorRepairTest {
     private fun answerRefreshWith(body: String = refreshAnswer, duringCall: () -> Unit) {
         dojoA.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                seenByA += request.path.orEmpty()
                 duringCall()
                 return MockResponse().setResponseCode(200).setBody(body)
             }
@@ -130,6 +144,10 @@ class TokenAuthenticatorRepairTest {
         assertNull("retried: ${retried?.url?.host}", retried)
         assertEquals("access-b-secret", prefs.authorization)
         assertEquals("refresh-b", prefs.refreshToken)
+        // A dropped refresh does not fall through to a login: neither
+        // Dojo is asked for /auth/login.
+        assertEquals(listOf("/v2/auth/refresh"), seenByA.toList())
+        assertEquals(emptyList<String>(), seenByB.toList())
     }
 
     @Test
@@ -137,6 +155,8 @@ class TokenAuthenticatorRepairTest {
         answerRefreshWith { dojo.clearDojo() }
         assertNull(TokenAuthenticator(api).authenticate(null, unauthorizedFromA()))
         assertEquals("", prefs.authorization)
+        assertEquals(listOf("/v2/auth/refresh"), seenByA.toList())
+        assertEquals(emptyList<String>(), seenByB.toList())
     }
 
     @Test

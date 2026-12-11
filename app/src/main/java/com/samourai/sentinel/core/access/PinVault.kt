@@ -1,5 +1,6 @@
 package com.samourai.sentinel.core.access
 
+import com.samourai.sentinel.data.db.PayloadChangedException
 import com.samourai.sentinel.data.db.PayloadCipher
 import com.samourai.sentinel.data.db.PayloadRecord
 import com.samourai.sentinel.data.db.isLegacyOpenSslPayload
@@ -180,47 +181,58 @@ class PinVault(
     fun upgradeExisting(records: List<PayloadRecord>): Boolean {
         var complete = true
         for (record in records) {
-            val target = record.file
-            if (!target.exists() || target.length() == 0L) {
-                continue
+            // #786: the rewrite only replaces the bytes it was derived from.
+            // If a newer write landed in between, read again once.
+            var outcome = upgradeOne(record)
+            if (outcome == Upgrade.CHANGED) {
+                outcome = upgradeOne(record)
             }
-            val raw = try {
-                target.readText()
-            } catch (e: Exception) {
-                Timber.w(e, "Could not read %s", record.name)
-                complete = false
-                continue
-            }
-            if (PayloadCipher.isModern(raw)) {
-                try {
-                    record.decrypt(raw)
-                } catch (e: Exception) {
-                    Timber.w(e, "Current payload %s did not open", record.name)
-                    complete = false
-                    continue
-                }
-                if (!record.dropUnprotectedLeftovers()) {
-                    Timber.w("Leftover copy of %s not removed yet", record.name)
-                }
-                continue
-            }
-            val plain = try {
-                if (isLegacyOpenSslPayload(raw)) record.decrypt(raw) else raw
-            } catch (e: Exception) {
-                Timber.w(e, "Previous payload %s left unchanged", record.name)
-                complete = false
-                continue
-            }
-            try {
-                // Verifies the replacement before the old bytes go, and
-                // drops the old .bak only after that (keepBackup=false).
-                record.rewriteProtected(plain)
-            } catch (e: Exception) {
-                Timber.w(e, "Could not rewrite %s", record.name)
+            if (outcome != Upgrade.DONE) {
                 complete = false
             }
         }
         return complete
+    }
+
+    private enum class Upgrade { DONE, FAILED, CHANGED }
+
+    private fun upgradeOne(record: PayloadRecord): Upgrade {
+        val raw = try {
+            record.readRaw() ?: return Upgrade.DONE
+        } catch (e: Exception) {
+            Timber.w(e, "Could not read %s", record.name)
+            return Upgrade.FAILED
+        }
+        if (PayloadCipher.isModern(raw)) {
+            try {
+                record.decrypt(raw)
+            } catch (e: Exception) {
+                Timber.w(e, "Current payload %s did not open", record.name)
+                return Upgrade.FAILED
+            }
+            if (!record.dropUnprotectedLeftovers()) {
+                Timber.w("Leftover copy of %s not removed yet", record.name)
+            }
+            return Upgrade.DONE
+        }
+        val plain = try {
+            if (isLegacyOpenSslPayload(raw)) record.decrypt(raw) else raw
+        } catch (e: Exception) {
+            Timber.w(e, "Previous payload %s left unchanged", record.name)
+            return Upgrade.FAILED
+        }
+        return try {
+            // Verifies the replacement before the old bytes go, and
+            // drops the old .bak only after that (keepBackup=false).
+            record.rewriteProtected(raw, plain)
+            Upgrade.DONE
+        } catch (e: PayloadChangedException) {
+            Timber.w("%s changed while it was being rewritten", record.name)
+            Upgrade.CHANGED
+        } catch (e: Exception) {
+            Timber.w(e, "Could not rewrite %s", record.name)
+            Upgrade.FAILED
+        }
     }
 
     fun disable(pin: String, records: List<PayloadRecord>): Boolean {
@@ -247,7 +259,7 @@ class PinVault(
         access.setPinProtected(false)
         return try {
             for ((record, plain) in plains) {
-                record.writeToFile(plain, keepBackup = false)
+                record.writeToFile(plain, keepBackup = false, removingProtection = true)
             }
             store.pinHash = ""
             store.pinKeyMaterial = ""

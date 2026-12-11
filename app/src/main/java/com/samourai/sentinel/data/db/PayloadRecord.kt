@@ -9,6 +9,8 @@ import com.samourai.wallet.crypto.AESUtil
 import com.samourai.wallet.util.CharSequenceX
 import timber.log.Timber
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
@@ -22,14 +24,27 @@ import kotlin.concurrent.withLock
  * exactly like "the user has zero collections", and that empty state was then
  * written back over the real data.
  */
-class PayloadReadException(message: String, cause: Throwable? = null) : Exception(message, cause)
+open class PayloadReadException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+/**
+ * #786: the payload on disk is no longer the bytes a protected rewrite was
+ * derived from (another writer landed in between). Nothing was replaced; the
+ * caller re-reads and tries again.
+ */
+class PayloadChangedException(message: String) : PayloadReadException(message)
 
 /**
  * For managing encrypted and non encrypted app payload files
  * this includes info like collections and its related pubKeys
  * Class itself will handle encryption and decryption when the pin code is set
  */
-class PayloadRecord(private val location: String, val name: String) {
+class PayloadRecord internal constructor(
+    private val location: String,
+    val name: String,
+    private val io: PayloadRecordIo,
+) {
+
+    constructor(location: String, name: String) : this(location, name, PlatformPayloadRecordIo)
 
     companion object {
         /**
@@ -42,14 +57,18 @@ class PayloadRecord(private val location: String, val name: String) {
         private fun lockFor(target: File): ReentrantLock =
             fileLocks.computeIfAbsent(target.absolutePath) { ReentrantLock() }
 
-        /**
-         * Test-only fault injection for [rewriteProtected] and
-         * [dropUnprotectedLeftovers]. Called with the step that is about to
-         * run, so a test can throw there to model a failed disk operation or
-         * an abrupt stop. Always null outside tests.
-         */
-        @Volatile
-        internal var faultHookForTest: ((RewriteStep, File) -> Unit)? = null
+        private const val SUFFIX = ".payload"
+
+        private const val RANK_PLAIN = 0
+        private const val RANK_PREVIOUS = 1
+        private const val RANK_CURRENT = 2
+
+        /** Format rank of stored bytes: plaintext, previous format, current format. */
+        private fun rankOf(raw: String): Int = when {
+            PayloadCipher.isModern(raw) -> RANK_CURRENT
+            isLegacyOpenSslPayload(raw) -> RANK_PREVIOUS
+            else -> RANK_PLAIN
+        }
     }
 
     /** Steps of a protected rewrite, in order. */
@@ -64,7 +83,7 @@ class PayloadRecord(private val location: String, val name: String) {
     }
 
     private fun fault(step: RewriteStep) {
-        faultHookForTest?.invoke(step, file)
+        io.beforeStep(step, file)
     }
 
     val file = File("${this.location}${File.separatorChar}$name")
@@ -183,13 +202,78 @@ class PayloadRecord(private val location: String, val name: String) {
 
     /** @suppress internal helper for [readOrThrow] */
     inline fun <reified T> tryReadBackup(itemType: java.lang.reflect.Type): T? {
-        val backup = File("${location()}${File.separatorChar}$name.bak")
-        if (!backup.exists()) return null
         return try {
-            fromJSON<T>(decrypt(backup.readText()), itemType)
+            val text = readBackupForRecovery() ?: return null
+            fromJSON<T>(text, itemType)
         } catch (e: Exception) {
             Timber.e(e, "Backup for $name also unreadable")
             null
+        }
+    }
+
+    /**
+     * #786: decrypted `.bak` for recovery, or null when there is none.
+     *
+     * The decision uses what is on disk, not only the in-memory PIN state,
+     * which is empty before the lock screen has been passed. A `.bak` in an
+     * older format than the protection already on disk is never served: a
+     * current-format primary rules out a plaintext or previous-format `.bak`,
+     * and a previous-format primary rules out a plaintext one. When the
+     * primary gives no answer (empty or unreadable), the other payloads in
+     * the same folder set the floor. Throws [PayloadReadException] when a
+     * `.bak` exists but is refused.
+     */
+    fun readBackupForRecovery(): String? {
+        lockFor(file).withLock {
+            if (!backupFile.exists()) return null
+            val raw = try {
+                backupFile.readText()
+            } catch (e: IOException) {
+                throw PayloadReadException("Unable to read the backup of $name", e)
+            }
+            if (raw.isBlank()) return null
+            val floor = protectionFloor()
+            if (rankOf(raw) < floor) {
+                throw PayloadReadException(
+                    "Refusing a backup of $name in an older format than the payloads on disk"
+                )
+            }
+            return decrypt(raw)
+        }
+    }
+
+    /** Lowest format a recovery copy may have, from the files on disk. */
+    private fun protectionFloor(): Int {
+        val primary = try {
+            if (file.isFile) file.readText() else ""
+        } catch (e: IOException) {
+            ""
+        }
+        val primaryRank = if (primary.isBlank()) RANK_PLAIN else rankOf(primary)
+        if (primaryRank > RANK_PLAIN) return primaryRank
+        val siblings = file.parentFile
+            ?.listFiles { f -> f.isFile && f.name.endsWith(SUFFIX) && f.name != name }
+            .orEmpty()
+        var floor = RANK_PLAIN
+        for (sibling in siblings) {
+            val rank = try {
+                rankOf(sibling.readText())
+            } catch (e: IOException) {
+                RANK_PLAIN
+            }
+            if (rank > floor) floor = rank
+        }
+        return floor
+    }
+
+    /**
+     * Raw bytes of the primary, read under the per-file lock, or null when
+     * there is no payload. Pair with [rewriteProtected] as its expected value.
+     */
+    fun readRaw(): String? {
+        lockFor(file).withLock {
+            if (!file.exists() || file.length() == 0L) return null
+            return file.readText()
         }
     }
 
@@ -207,14 +291,24 @@ class PayloadRecord(private val location: String, val name: String) {
      * [keepBackup] copies the current file to `.bak` first. PIN removal
      * passes false so the previous ciphertext is not left beside the
      * plaintext file.
+     *
+     * #786: without the data key, plaintext is never written over a primary
+     * that is encrypted on disk, whatever the in-memory PIN state says (it
+     * is empty before the lock screen). Only PIN removal, which decrypts
+     * every payload first, passes [removingProtection].
      */
-    fun writeToFile(value: String, keepBackup: Boolean = true) {
+    fun writeToFile(value: String, keepBackup: Boolean = true, removingProtection: Boolean = false) {
         // Serialize all writers to the same file. Without this, two
         // concurrent writers share the fixed-name tmp file: one rename
         // consumes it and the other's fallback copy then crashes with
         // NoSuchFileException (seen post-update on fee.payload).
         lockFor(file).withLock {
             val encrypted = encrypt(value)
+            if (!removingProtection && rankOf(encrypted) == RANK_PLAIN && primaryIsProtected()) {
+                throw PayloadReadException(
+                    "Refusing to write $name unprotected over an encrypted payload"
+                )
+            }
 
             if (!file.parentFile.exists()) {
                 file.parentFile.mkdirs()
@@ -277,14 +371,25 @@ class PayloadRecord(private val location: String, val name: String) {
      * 4. Only then remove `.bak` (it may hold the old plaintext or
      *    previous-format bytes) and any stale `.tmp`.
      *
+     * The staged file is synced before the rename, and the folder is synced
+     * after it, before `.bak` goes, so the order also holds across a power
+     * cut and not only a process death.
+     *
+     * [expectedRaw] is the primary [value] was derived from (see [readRaw]).
+     * If the primary no longer holds those bytes, a newer write landed in
+     * between: nothing is replaced and [PayloadChangedException] is thrown,
+     * so the caller can re-read instead of writing back a stale value.
+     *
      * A failure in steps 1 to 3 throws [PayloadReadException] and leaves
-     * `.bak` untouched. A failure to remove `.bak` in step 4 is logged and
-     * retried by [dropUnprotectedLeftovers] on the next unlock.
+     * `.bak` untouched. If `.bak` cannot be unlinked in step 4 it is emptied
+     * in place and the unlink retried; anything left is retried by
+     * [dropUnprotectedLeftovers] on the next unlock.
      *
      * Ordinary writes keep using [writeToFile] and its `.bak` rotation.
      */
-    fun rewriteProtected(value: String) {
+    fun rewriteProtected(expectedRaw: String, value: String) {
         lockFor(file).withLock {
+            checkUnchanged(expectedRaw)
             val encrypted = encrypt(value)
             if (!PayloadCipher.isModern(encrypted)) {
                 throw PayloadReadException("Refusing to rewrite $name without the data key")
@@ -292,14 +397,19 @@ class PayloadRecord(private val location: String, val name: String) {
             try {
                 file.parentFile?.mkdirs()
                 fault(RewriteStep.STAGE_WRITE)
-                tempFile.writeText(encrypted)
+                FileOutputStream(tempFile).use { out ->
+                    out.write(encrypted.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                    out.fd.sync()
+                }
                 fault(RewriteStep.STAGE_VERIFY)
                 val staged = tempFile.readText()
                 if (staged != encrypted || decrypt(staged) != value) {
                     throw PayloadReadException("Verification of staged rewrite for $name failed")
                 }
+                checkUnchanged(expectedRaw)
                 fault(RewriteStep.REPLACE)
-                if (!tempFile.renameTo(file)) {
+                if (!io.rename(tempFile, file)) {
                     throw PayloadReadException("Unable to replace $name")
                 }
             } catch (e: Exception) {
@@ -316,18 +426,68 @@ class PayloadRecord(private val location: String, val name: String) {
             if (written != value) {
                 throw PayloadReadException("Rewritten $name did not read back")
             }
+            if (!syncFolder()) {
+                // The rename may not be on the medium yet; keep .bak as the
+                // other copy. The next unlock syncs and removes it.
+                return
+            }
             try {
                 fault(RewriteStep.DROP_BACKUP)
-                if (backupFile.exists() && !backupFile.delete()) {
+                if (!removeBackup()) {
                     Timber.w("Could not remove the previous backup of $name")
                 }
                 tempFile.delete()
+                syncFolder()
             } catch (e: IOException) {
                 Timber.w(e, "Could not remove the previous backup of $name")
             } catch (e: SecurityException) {
                 Timber.w(e, "Could not remove the previous backup of $name")
             }
         }
+    }
+
+    private fun checkUnchanged(expectedRaw: String) {
+        val current = if (file.exists()) file.readText() else ""
+        if (current != expectedRaw) {
+            throw PayloadChangedException("$name changed since it was read; not replaced")
+        }
+    }
+
+    private fun primaryIsProtected(): Boolean {
+        return try {
+            file.isFile && file.length() > 0 && rankOf(file.readText()) > RANK_PLAIN
+        } catch (e: IOException) {
+            false
+        }
+    }
+
+    /** Syncs the folder entry (rename or unlink). False when it could not be confirmed. */
+    private fun syncFolder(): Boolean {
+        val dir = file.absoluteFile.parentFile ?: return false
+        return try {
+            io.syncDirectory(dir)
+            true
+        } catch (e: IOException) {
+            Timber.w(e, "Could not sync the folder of $name")
+            false
+        }
+    }
+
+    /**
+     * Unlinks `.bak`. When the unlink fails, the file is emptied in place
+     * (that needs write access to the file only, while an unlink needs it on
+     * the folder) and the unlink is tried again. Returns true when no `.bak`
+     * with content is left.
+     */
+    private fun removeBackup(): Boolean {
+        if (!backupFile.exists() || io.delete(backupFile)) return true
+        try {
+            FileOutputStream(backupFile, false).use { it.fd.sync() }
+        } catch (e: IOException) {
+            Timber.w(e, "Could not empty the previous backup of $name")
+        }
+        if (io.delete(backupFile)) return true
+        return !backupFile.exists() || backupFile.length() == 0L
     }
 
     /**
@@ -364,15 +524,25 @@ class PayloadRecord(private val location: String, val name: String) {
                 if (tempFile.exists()) tempFile.delete()
                 fault(RewriteStep.SWEEP_BACKUP)
                 if (backupFile.exists() && !isCurrentFormat(backupFile)) {
-                    backupFile.delete()
+                    // The live file may come from a rewrite whose folder
+                    // sync did not complete: make it durable first.
+                    FileInputStream(file).use { it.fd.sync() }
+                    if (syncFolder()) {
+                        removeBackup()
+                        syncFolder()
+                    }
                 }
             } catch (e: IOException) {
                 Timber.w(e, "Could not remove leftovers of $name")
             } catch (e: SecurityException) {
                 Timber.w(e, "Could not remove leftovers of $name")
             }
-            return !tempFile.exists() && !(backupFile.exists() && !isCurrentFormat(backupFile))
+            return !tempFile.exists() && !hasUnprotectedBackup()
         }
+    }
+
+    private fun hasUnprotectedBackup(): Boolean {
+        return backupFile.exists() && backupFile.length() > 0 && !isCurrentFormat(backupFile)
     }
 
     private fun isCurrentFormat(target: File): Boolean {

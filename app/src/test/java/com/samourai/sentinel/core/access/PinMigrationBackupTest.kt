@@ -1,9 +1,11 @@
 package com.samourai.sentinel.core.access
 
+import com.samourai.sentinel.data.db.PayloadChangedException
 import com.samourai.sentinel.data.db.PayloadCipher
 import com.samourai.sentinel.data.db.PayloadReadException
 import com.samourai.sentinel.data.db.PayloadRecord
 import com.samourai.sentinel.data.db.PayloadRecord.RewriteStep
+import com.samourai.sentinel.data.db.TestPayloadRecordIo
 import com.samourai.sentinel.data.db.isLegacyOpenSslPayload
 import com.samourai.sentinel.ui.settings.enablePinOnKeylessInstall
 import com.samourai.sentinel.util.Hash
@@ -20,6 +22,8 @@ import org.junit.Test
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * #786: PIN enable and migration must not leave the plaintext or
@@ -36,19 +40,21 @@ class PinMigrationBackupTest {
 
     private val access = AccessFactory.getInstance(null)
 
+    private val io = TestPayloadRecordIo()
+
     /** Models the process being killed: not an Exception, so no catch(Exception) handles it. */
     private class SimulatedProcessDeath : Error("simulated process death")
 
     @Before
     fun reset() {
         AccessFactory.setClockForTest { 0L }
-        PayloadRecord.faultHookForTest = null
+        io.reset()
         clearAccess()
     }
 
     @After
     fun cleanup() {
-        PayloadRecord.faultHookForTest = null
+        io.reset()
         clearAccess()
         AccessFactory.setClockForTest(null)
     }
@@ -210,7 +216,7 @@ class PinMigrationBackupTest {
         writeRaw(record.file, COLLECTIONS_V1)
         writeRaw(bak(record), COLLECTIONS_V1)
         try {
-            record.rewriteProtected(COLLECTIONS_V2)
+            record.rewriteProtected(COLLECTIONS_V1, COLLECTIONS_V2)
             fail("rewrote without a data key")
         } catch (e: PayloadReadException) {
             assertTrue(e.message!!.contains("data key"))
@@ -239,7 +245,7 @@ class PinMigrationBackupTest {
             } catch (e: SimulatedProcessDeath) {
                 // expected
             }
-            PayloadRecord.faultHookForTest = null
+            io.reset()
             val key = access.dataKey!!.copyOf()
             assertEquals("$step", COLLECTIONS_V2, readAnyFormat(collections.file.readText(), key))
             if (step != RewriteStep.DROP_BACKUP) {
@@ -275,7 +281,7 @@ class PinMigrationBackupTest {
             } catch (e: SimulatedProcessDeath) {
                 // expected
             }
-            PayloadRecord.faultHookForTest = null
+            io.reset()
             val key = access.dataKey!!.copyOf()
             assertEquals("$step", COLLECTIONS_V2, readAnyFormat(collections.file.readText(), key))
             if (step != RewriteStep.DROP_BACKUP) {
@@ -312,7 +318,7 @@ class PinMigrationBackupTest {
             } catch (e: SimulatedProcessDeath) {
                 // expected
             }
-            PayloadRecord.faultHookForTest = null
+            io.reset()
             assertCurrent(collections, access.dataKey!!.copyOf(), COLLECTIONS_V2)
 
             clearAccess()
@@ -337,7 +343,7 @@ class PinMigrationBackupTest {
 
             failAt(step, collections.file)
             assertEquals("$step", UnlockResult.Success, PinVault(store, access, NoAtRestSealer).unlock(PIN, records))
-            PayloadRecord.faultHookForTest = null
+            io.reset()
             val key = access.dataKey!!.copyOf()
             assertEquals("$step", COLLECTIONS_V2, readAnyFormat(collections.file.readText(), key))
             assertFalse("$step: no staged copy left behind", tmp(collections).exists())
@@ -371,14 +377,14 @@ class PinMigrationBackupTest {
         vault.enable(PIN)
 
         // The disk filled up partway through the staged write.
-        PayloadRecord.faultHookForTest = { step, file ->
+        io.hook = { step, file ->
             if (step == RewriteStep.STAGE_VERIFY && file == collections.file) {
                 val staged = tmp(collections)
                 staged.writeText(staged.readText().take(20))
             }
         }
         assertFalse(vault.upgradeExisting(records))
-        PayloadRecord.faultHookForTest = null
+        io.reset()
         assertEquals(COLLECTIONS_V2, collections.file.readText())
         assertEquals(COLLECTIONS_V1, bak(collections).readText())
         assertFalse(tmp(collections).exists())
@@ -388,16 +394,438 @@ class PinMigrationBackupTest {
         assertNoUnprotectedLeftover(records)
     }
 
+    // A plaintext or older .bak is never served over newer protection (M2, L1)
+
+    @Test
+    fun plaintextBackupIsNotServedBeforeUnlockAndNoPlaintextIsWrittenOverTheEncryptedPrimary() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        writeRaw(collections.file, COLLECTIONS_V2)
+        writeRaw(bak(collections), COLLECTIONS_V1)
+        val store = MemoryPinMaterialStore()
+        // The .bak removal fails after a verified rewrite, so the plaintext
+        // .bak stays beside the encrypted primary.
+        failAt(RewriteStep.DROP_BACKUP, collections.file)
+        enablePinOnKeylessInstall(PinVault(store, access, NoAtRestSealer), PIN, records)
+        io.reset()
+        val primary = collections.file.readText()
+        assertTrue(PayloadCipher.isModern(primary))
+        assertEquals(COLLECTIONS_V1, bak(collections).readText())
+
+        // New process, lock screen not passed yet: nothing in memory.
+        clearAccess()
+        try {
+            collections.readOrThrow<HashMap<String, Any>>()
+            fail("served the plaintext .bak before unlock")
+        } catch (e: PayloadReadException) {
+            // expected
+        }
+        try {
+            collections.writeToFile("""{"collections":[]}""")
+            fail("wrote plaintext over the encrypted primary")
+        } catch (e: PayloadReadException) {
+            assertTrue(e.message!!.contains("unprotected"))
+        }
+        assertEquals("primary untouched", primary, collections.file.readText())
+        assertFalse(tmp(collections).exists())
+
+        // The next unlock removes the leftover.
+        assertEquals(UnlockResult.Success, PinVault(store, access, NoAtRestSealer).unlock(PIN, records))
+        assertFalse(bak(collections).exists())
+        assertCurrent(collections, access.dataKey!!.copyOf(), COLLECTIONS_V2)
+    }
+
+    @Test
+    fun previousFormatPrimaryIsNotOverwrittenWithPlaintextBeforeUnlock() {
+        val dir = tempDir()
+        val collections = records(dir)[0]
+        val previous = legacy(COLLECTIONS_V2)
+        writeRaw(collections.file, previous)
+        try {
+            collections.writeToFile(COLLECTIONS_V1)
+            fail("wrote plaintext over a previous-format primary")
+        } catch (e: PayloadReadException) {
+            // expected
+        }
+        assertEquals(previous, collections.file.readText())
+        assertFalse(bak(collections).exists())
+    }
+
+    @Test
+    fun emptyPrimaryUsesTheOtherPayloadsToRefuseAPlaintextBackup() {
+        val dir = tempDir()
+        val records = records(dir)
+        val (collections, dojo, _, _) = records
+        val store = MemoryPinMaterialStore()
+        PinVault(store, access, NoAtRestSealer).enable(PIN)
+        dojo.writeToFile(DOJO)
+        // Primary emptied (a lost write), plaintext .bak from an earlier version.
+        writeRaw(collections.file, "")
+        writeRaw(bak(collections), COLLECTIONS_V1)
+
+        clearAccess()
+        try {
+            collections.readOrThrow<HashMap<String, Any>>()
+            fail("served a plaintext .bak while the other payloads are encrypted")
+        } catch (e: PayloadReadException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun installWithoutPinStillRecoversFromItsPlaintextBackup() {
+        val dir = tempDir()
+        val records = records(dir)
+        val (collections, dojo, _, _) = records
+        dojo.writeToFile(DOJO)
+        collections.writeToFile(COLLECTIONS_V1)
+        collections.writeToFile(COLLECTIONS_V2)
+        assertEquals(COLLECTIONS_V1, bak(collections).readText())
+        writeRaw(collections.file, "")
+
+        val recovered: HashMap<String, Any>? = collections.readOrThrow()
+        assertEquals("old", label(recovered))
+        // Ordinary plaintext writes still work without a PIN.
+        collections.writeToFile(COLLECTIONS_V2)
+        assertEquals(COLLECTIONS_V2, collections.file.readText())
+    }
+
+    @Test
+    fun pinRemovalStillWritesPlaintextOverTheEncryptedFiles() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        writeRaw(collections.file, COLLECTIONS_V2)
+        val store = MemoryPinMaterialStore()
+        val vault = PinVault(store, access, NoAtRestSealer)
+        enablePinOnKeylessInstall(vault, PIN, records)
+        assertTrue(PayloadCipher.isModern(collections.file.readText()))
+
+        assertTrue(vault.disable(PIN, records))
+        assertEquals(COLLECTIONS_V2, collections.file.readText())
+        assertFalse(bak(collections).exists())
+    }
+
+    @Test
+    fun previousFormatBackupIsNotServedWhenTheCurrentPrimaryIsDamaged() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        writeRaw(collections.file, legacy(COLLECTIONS_V2))
+        writeRaw(bak(collections), legacy(COLLECTIONS_V1))
+        val store = legacyStore()
+        failAt(RewriteStep.DROP_BACKUP, collections.file)
+        assertEquals(UnlockResult.Success, PinVault(store, access, NoAtRestSealer).unlock(PIN, records))
+        io.reset()
+        assertTrue(store.pinHash.isNullOrBlank())
+        assertTrue(isLegacyOpenSslPayload(bak(collections).readText()))
+
+        // One damaged block in the primary, in session.
+        val raw = collections.file.readText()
+        writeRaw(collections.file, raw.dropLast(3) + "AAA")
+        try {
+            collections.readOrThrow<HashMap<String, Any>>()
+            fail("rolled back to the previous-format .bak")
+        } catch (e: PayloadReadException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun previousFormatPrimaryStillRecoversFromAPreviousFormatBackupInSession() {
+        val dir = tempDir()
+        val collections = records(dir)[0]
+        writeRaw(collections.file, legacy(COLLECTIONS_V2).dropLast(8) + "AAAAAAA=")
+        writeRaw(bak(collections), legacy(COLLECTIONS_V1))
+        access.pin = PIN
+        access.setPinProtected(true)
+
+        val recovered: HashMap<String, Any>? = collections.readOrThrow()
+        assertEquals("old", label(recovered))
+    }
+
+    // A write that lands during the upgrade is never lost (M1)
+
+    @Test
+    fun writeLandingDuringTheRewriteIsKept() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        writeRaw(collections.file, COLLECTIONS_V1)
+        val vault = PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer)
+        vault.enable(PIN)
+        var fired = false
+        io.hook = { step, file ->
+            if (!fired && step == RewriteStep.STAGE_WRITE && file == collections.file) {
+                fired = true
+                collections.writeToFile(COLLECTIONS_NEWEST)
+            }
+        }
+        assertTrue(vault.upgradeExisting(records))
+        io.reset()
+        assertTrue(fired)
+        assertCurrent(collections, access.dataKey!!.copyOf(), COLLECTIONS_NEWEST)
+        assertNoUnprotectedLeftover(records)
+    }
+
+    @Test
+    fun writerOnAnotherThreadWaitsForTheRewriteAndItsValueIsKept() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        writeRaw(collections.file, COLLECTIONS_V1)
+        val vault = PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer)
+        vault.enable(PIN)
+        val started = CountDownLatch(1)
+        var writer: Thread? = null
+        var writerError: Throwable? = null
+        io.hook = { step, file ->
+            if (writer == null && step == RewriteStep.STAGE_WRITE && file == collections.file) {
+                writer = Thread {
+                    started.countDown()
+                    try {
+                        collections.writeToFile(COLLECTIONS_NEWEST)
+                    } catch (t: Throwable) {
+                        writerError = t
+                    }
+                }.also { it.start() }
+                assertTrue(started.await(5, TimeUnit.SECONDS))
+                // Give the writer time to reach the file lock.
+                Thread.sleep(100)
+            }
+        }
+        assertTrue(vault.upgradeExisting(records))
+        writer!!.join(10_000)
+        io.reset()
+        assertEquals(null, writerError)
+        assertCurrent(collections, access.dataKey!!.copyOf(), COLLECTIONS_NEWEST)
+        // The writer rotated the rewritten (encrypted) bytes into .bak.
+        assertEquals(COLLECTIONS_V1, PayloadCipher.decrypt(bak(collections).readText(), access.dataKey!!))
+        assertNoUnprotectedLeftover(records)
+    }
+
+    @Test
+    fun rewriteRefusesWhenThePrimaryChangedSinceItWasRead() {
+        val dir = tempDir()
+        val collections = records(dir)[0]
+        PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer).enable(PIN)
+        writeRaw(collections.file, COLLECTIONS_V2)
+        writeRaw(bak(collections), COLLECTIONS_V1)
+        val steps = ArrayList<RewriteStep>()
+        io.hook = { step, _ -> steps.add(step) }
+        try {
+            collections.rewriteProtected(COLLECTIONS_V1, COLLECTIONS_V1)
+            fail("replaced bytes it was not derived from")
+        } catch (e: PayloadChangedException) {
+            // expected
+        }
+        assertTrue("refused before staging anything: $steps", steps.isEmpty())
+        assertEquals(COLLECTIONS_V2, collections.file.readText())
+        assertEquals(COLLECTIONS_V1, bak(collections).readText())
+        assertFalse(tmp(collections).exists())
+    }
+
+    @Test
+    fun repeatedConcurrentWritesStopAfterOneRetryWithoutWritingAStaleValue() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        writeRaw(collections.file, COLLECTIONS_V1)
+        val vault = PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer)
+        vault.enable(PIN)
+        var writes = 0
+        io.hook = { step, file ->
+            if (step == RewriteStep.STAGE_WRITE && file == collections.file) {
+                writes++
+                // Lands plaintext each time, as an older writer would.
+                writeRaw(collections.file, """{"collections":[{"id":"synthetic-a","label":"w$writes"}]}""")
+            }
+        }
+        assertFalse(vault.upgradeExisting(records))
+        io.reset()
+        assertEquals("one try and one retry", 2, writes)
+        assertEquals("""{"collections":[{"id":"synthetic-a","label":"w2"}]}""", collections.file.readText())
+        assertFalse(tmp(collections).exists())
+
+        // The next upgrade finishes the job with the newest value.
+        assertTrue(vault.upgradeExisting(records))
+        assertCurrent(collections, access.dataKey!!.copyOf(), """{"collections":[{"id":"synthetic-a","label":"w2"}]}""")
+    }
+
+    // Durability order (M3) and a .bak that cannot be unlinked (L2)
+
+    @Test
+    fun folderIsSyncedAfterTheRenameAndBeforeTheBackupIsRemoved() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        writeRaw(collections.file, COLLECTIONS_V2)
+        writeRaw(bak(collections), COLLECTIONS_V1)
+        enablePinOnKeylessInstall(PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer), PIN, records)
+        val events = io.events.toList()
+        val rename = events.indexOf("rename collections.payload.tmp -> collections.payload true")
+        val sync = events.indexOf("sync folder")
+        val drop = events.indexOf("delete collections.payload.bak true")
+        assertTrue(events.toString(), rename >= 0 && sync > rename && drop > sync)
+        assertEquals("folder synced again after the unlink", "sync folder", events.last())
+        assertFalse(bak(collections).exists())
+    }
+
+    @Test
+    fun failedFolderSyncKeepsTheBackupUntilTheNextUnlock() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        writeRaw(collections.file, COLLECTIONS_V2)
+        writeRaw(bak(collections), COLLECTIONS_V1)
+        val store = MemoryPinMaterialStore()
+        io.failDirectorySync = true
+        enablePinOnKeylessInstall(PinVault(store, access, NoAtRestSealer), PIN, records)
+        assertTrue(PayloadCipher.isModern(collections.file.readText()))
+        assertEquals("other copy kept while the rename is not durable", COLLECTIONS_V1, bak(collections).readText())
+        assertFalse(io.events.any { it.startsWith("delete collections.payload.bak") })
+
+        io.reset()
+        clearAccess()
+        assertEquals(UnlockResult.Success, PinVault(store, access, NoAtRestSealer).unlock(PIN, records))
+        assertFalse(bak(collections).exists())
+        val events = io.events.toList()
+        assertTrue(events.toString(), events.indexOf("sync folder") < events.indexOf("delete collections.payload.bak true"))
+        assertCurrent(collections, access.dataKey!!.copyOf(), COLLECTIONS_V2)
+    }
+
+    @Test
+    fun backupThatCannotBeUnlinkedIsEmptiedAndUnlinkRetried() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        writeRaw(collections.file, COLLECTIONS_V2)
+        writeRaw(bak(collections), COLLECTIONS_V1)
+        var attempts = 0
+        var lengthAtRetry = -1L
+        io.deleteOverride = { file ->
+            if (file.name == "collections.payload.bak") {
+                attempts++
+                if (attempts == 1) false else {
+                    lengthAtRetry = file.length()
+                    null
+                }
+            } else {
+                null
+            }
+        }
+        enablePinOnKeylessInstall(PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer), PIN, records)
+        assertEquals(2, attempts)
+        assertEquals("emptied before the retry", 0L, lengthAtRetry)
+        assertFalse(bak(collections).exists())
+    }
+
+    @Test
+    fun backupThatCannotBeUnlinkedAtAllIsLeftEmpty() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        writeRaw(collections.file, COLLECTIONS_V2)
+        writeRaw(bak(collections), COLLECTIONS_V1)
+        val store = MemoryPinMaterialStore()
+        io.deleteOverride = { file -> if (file.name == "collections.payload.bak") false else null }
+        enablePinOnKeylessInstall(PinVault(store, access, NoAtRestSealer), PIN, records)
+        assertTrue(bak(collections).exists())
+        assertEquals("no plaintext left in the .bak", 0L, bak(collections).length())
+        assertTrue(collections.dropUnprotectedLeftovers())
+
+        // Nothing to recover from it before unlock either.
+        clearAccess()
+        writeRaw(collections.file, "")
+        try {
+            collections.readOrThrow<HashMap<String, Any>>()
+            fail("served something from an emptied .bak")
+        } catch (e: PayloadReadException) {
+            // expected
+        }
+    }
+
+    // The rename and the read-back each stop the rewrite on their own (L4)
+
+    @Test
+    fun failedRenameStopsTheRewriteAndCleansTheStagedFile() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        writeRaw(collections.file, COLLECTIONS_V2)
+        writeRaw(bak(collections), COLLECTIONS_V1)
+        val vault = PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer)
+        vault.enable(PIN)
+        io.renameOverride = { from, _ -> if (from.name == "collections.payload.tmp") false else null }
+        try {
+            collections.rewriteProtected(COLLECTIONS_V2, COLLECTIONS_V2)
+            fail("a failed rename was ignored")
+        } catch (e: PayloadReadException) {
+            assertTrue(e.message, e.message!!.contains("Unable to replace"))
+        }
+        assertEquals(COLLECTIONS_V2, collections.file.readText())
+        assertEquals(COLLECTIONS_V1, bak(collections).readText())
+        assertFalse("staged file removed", tmp(collections).exists())
+    }
+
+    @Test
+    fun primaryWithOtherContentAfterTheRenameKeepsTheBackup() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        writeRaw(collections.file, COLLECTIONS_V2)
+        writeRaw(bak(collections), COLLECTIONS_V1)
+        val vault = PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer)
+        vault.enable(PIN)
+        io.hook = { step, file ->
+            if (step == RewriteStep.REPLACE_VERIFY && file == collections.file) {
+                // Opens with the key, but is not what was staged.
+                writeRaw(file, PayloadCipher.encrypt(COLLECTIONS_NEWEST, access.dataKey!!))
+            }
+        }
+        try {
+            collections.rewriteProtected(COLLECTIONS_V2, COLLECTIONS_V2)
+            fail("a replacement with other content was accepted")
+        } catch (e: PayloadReadException) {
+            assertTrue(e.message, e.message!!.contains("did not read back"))
+        }
+        assertEquals("the .bak is kept", COLLECTIONS_V1, bak(collections).readText())
+    }
+
+    @Test
+    fun primaryThatDoesNotReadBackAfterTheRenameKeepsTheBackup() {
+        val dir = tempDir()
+        val records = records(dir)
+        val collections = records[0]
+        writeRaw(collections.file, COLLECTIONS_V2)
+        writeRaw(bak(collections), COLLECTIONS_V1)
+        val vault = PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer)
+        vault.enable(PIN)
+        io.hook = { step, file ->
+            if (step == RewriteStep.REPLACE_VERIFY && file == collections.file) {
+                writeRaw(file, file.readText().dropLast(6) + "AAAAAA")
+            }
+        }
+        try {
+            collections.rewriteProtected(COLLECTIONS_V2, COLLECTIONS_V2)
+            fail("an unreadable replacement was accepted")
+        } catch (e: PayloadReadException) {
+            assertTrue(e.message, e.message!!.contains("read back"))
+        }
+        assertEquals("the .bak is the readable copy", COLLECTIONS_V1, bak(collections).readText())
+    }
+
     // Helpers
 
     private fun dieAt(step: RewriteStep, target: File) {
-        PayloadRecord.faultHookForTest = { s, file ->
+        io.hook = { s, file ->
             if (s == step && file == target) throw SimulatedProcessDeath()
         }
     }
 
     private fun failAt(step: RewriteStep, target: File) {
-        PayloadRecord.faultHookForTest = { s, file ->
+        io.hook = { s, file ->
             if (s == step && file == target) throw IOException("No space left on device")
         }
     }
@@ -430,11 +858,14 @@ class PinMigrationBackupTest {
     }
 
     private fun records(dir: File): List<PayloadRecord> = listOf(
-        PayloadRecord(dir.absolutePath, "collections.payload"),
-        PayloadRecord(dir.absolutePath, "dojo.payload"),
-        PayloadRecord(dir.absolutePath, "utxo.meta.payload"),
-        PayloadRecord(dir.absolutePath, "fee.payload"),
+        io.record("collections.payload", dir),
+        io.record("dojo.payload", dir),
+        io.record("utxo.meta.payload", dir),
+        io.record("fee.payload", dir),
     )
+
+    private fun label(map: Map<String, Any>?): Any? =
+        ((map!!["collections"] as List<*>)[0] as Map<*, *>)["label"]
 
     private fun bak(record: PayloadRecord) = File(record.file.path + ".bak")
 
@@ -484,6 +915,7 @@ class PinMigrationBackupTest {
         private const val DOJO = """{"pairing":{"url":"http://dojo.invalid","apikey":"synthetic-key"}}"""
         private const val UTXO = """{"blocked":["synthetic-utxo-0"]}"""
         private const val UTXO_V2 = """{"blocked":["synthetic-utxo-1"]}"""
+        private const val COLLECTIONS_NEWEST = """{"collections":[{"id":"synthetic-a","label":"newest"}]}"""
         private const val FEE = """{"low":1,"med":2,"high":3}"""
     }
 }

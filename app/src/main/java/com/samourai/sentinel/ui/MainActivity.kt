@@ -98,6 +98,9 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.IO) {
                     PinVault(prefsUtil).unlock(pin, appWalletPayloads(filesDir))
                 }
+            } catch (e: CancellationException) {
+                // The activity is gone; nothing below may touch its UI.
+                throw e
             } catch (e: Exception) {
                 Timber.e(e, "Unlock failed")
                 UnlockResult.Unavailable("Could not open saved unlock data. Try again.")

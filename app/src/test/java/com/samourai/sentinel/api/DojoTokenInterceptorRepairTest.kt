@@ -71,6 +71,13 @@ class DojoTokenInterceptorRepairTest {
         }
     }
 
+    private lateinit var payloadField: java.lang.reflect.Field
+    private var savedPayload: Any? = null
+    private var savedStatePayload: Any? = null
+    private var stateDojo: Any? = null
+    private var savedProxy: Any? = null
+    private var savedTorState: TorState? = null
+
     @Before
     fun setUp() {
         dojoA = MockWebServer().apply { start(InetAddress.getByName("127.0.0.1"), 0) }
@@ -102,16 +109,27 @@ class DojoTokenInterceptorRepairTest {
         DojoReportedVersion.clear(prefs)
         shadowOf(Looper.getMainLooper()).idle()
         // A pairing is loaded, so the interceptor attaches tokens at all.
-        val payload = DojoUtility::class.java.getDeclaredField("dojoPayload").apply { isAccessible = true }
-        payload.set(dojo, DojoPairing())
+        // The loaded pairing, the proxy and the Tor state are process-wide,
+        // so they are saved here and put back in tearDown. Left behind,
+        // the pairing makes later test classes see Tor as required.
+        payloadField = DojoUtility::class.java.getDeclaredField("dojoPayload").apply { isAccessible = true }
+        savedPayload = payloadField.get(dojo)
+        payloadField.set(dojo, DojoPairing())
         val lazy = SentinelState::class.java.getDeclaredField("dojoUtility\$delegate").apply { isAccessible = true }
-        (lazy.get(null) as kotlin.Lazy<*>).takeIf { it.isInitialized() }?.let { payload.set(it.value, DojoPairing()) }
-        SentinelTorManager::class.java.getDeclaredField("proxy").apply { isAccessible = true }
-            .set(SentinelTorManager, Proxy.NO_PROXY)
+        stateDojo = (lazy.get(null) as kotlin.Lazy<*>).takeIf { it.isInitialized() }?.value
+        stateDojo?.let {
+            savedStatePayload = payloadField.get(it)
+            payloadField.set(it, DojoPairing())
+        }
+        val proxy = SentinelTorManager::class.java.getDeclaredField("proxy").apply { isAccessible = true }
+        savedProxy = proxy.get(SentinelTorManager)
+        proxy.set(SentinelTorManager, Proxy.NO_PROXY)
+        @Suppress("UNCHECKED_CAST")
         val torState = SentinelTorManager::class.java.getDeclaredField("torStateLiveDataPrivate").apply { isAccessible = true }
         @Suppress("UNCHECKED_CAST")
-        (torState.get(SentinelTorManager) as MutableLiveData<TorState>).value =
-            TorState().apply { state = EnumTorState.ON; progressIndicator = 100 }
+        val live = torState.get(SentinelTorManager) as MutableLiveData<TorState>
+        savedTorState = live.value
+        live.value = TorState().apply { state = EnumTorState.ON; progressIndicator = 100 }
         dojoA.dispatcher = recording(seenByA)
         dojoB.dispatcher = recording(seenByB)
     }
@@ -119,6 +137,14 @@ class DojoTokenInterceptorRepairTest {
     @After
     fun tearDown() {
         api.beforeNewCall = null
+        payloadField.set(dojo, savedPayload)
+        stateDojo?.let { payloadField.set(it, savedStatePayload) }
+        SentinelTorManager::class.java.getDeclaredField("proxy").apply { isAccessible = true }
+            .set(SentinelTorManager, savedProxy)
+        @Suppress("UNCHECKED_CAST")
+        val live = SentinelTorManager::class.java.getDeclaredField("torStateLiveDataPrivate")
+            .apply { isAccessible = true }.get(SentinelTorManager) as MutableLiveData<TorState>
+        live.value = savedTorState
         DojoReportedVersion.clear(prefs)
         GlobalContext.getOrNull()?.let { stopKoin() }
         dojoA.shutdown()

@@ -12,6 +12,7 @@ import com.samourai.sentinel.BuildConfig
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.access.AccessFactory
 import com.samourai.sentinel.core.access.PinVault
+import com.samourai.sentinel.core.access.PrefsPinMaterialStore
 import com.samourai.sentinel.core.access.UnlockResult
 import com.samourai.sentinel.data.db.appWalletPayloads
 import com.samourai.sentinel.data.repository.FeeRepository
@@ -123,6 +124,10 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
                 },
                 onSuccess = {
+                    // #790: unlock tried to seal the PIN data; say so if it still could not.
+                    if (PrefsPinMaterialStore(prefsUtil).isWrapUnsealed()) {
+                        Toast.makeText(this@MainActivity, R.string.pin_unsealed_warning, Toast.LENGTH_LONG).show()
+                    }
                     delay(100)
                     dojoUtil.read()
                     navigate()

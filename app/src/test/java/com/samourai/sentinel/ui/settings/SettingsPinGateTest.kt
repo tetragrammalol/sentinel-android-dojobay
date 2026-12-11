@@ -273,6 +273,30 @@ class SettingsPinGateTest {
     }
 
     @Test
+    fun `PIN row warns while the stored wrap is not keystore sealed`() {
+        // Robolectric has no AndroidKeyStore: the real deviceDefault() path
+        // reports it unavailable and the wrap is stored unsealed.
+        storePinInVault()
+        assertTrue(PrefsPinMaterialStore(prefs).isWrapUnsealed())
+        val settings = openSettings()
+        val row = settingsFragment(settings).findPreference<CheckBoxPreference>("pinEnabled")!!
+        assertTrue(row.isChecked)
+        assertEquals(settings.getString(R.string.pin_unsealed_warning), row.summaryOn.toString())
+
+        // Once the wrap is sealed the usual text comes back.
+        val keystoreSealer = object : AtRestSealer {
+            override val seals: Boolean = true
+            override fun seal(plain: ByteArray): ByteArray = plain.reversedArray()
+            override fun open(sealed: ByteArray): ByteArray = sealed.reversedArray()
+        }
+        PinVault(PrefsPinMaterialStore(prefs), access, keystoreSealer).enable(RIGHT_PIN)
+        assertTrue(PrefsPinMaterialStore(prefs).isWrapSealed())
+        val again = openSettings()
+        val sealedRow = settingsFragment(again).findPreference<CheckBoxPreference>("pinEnabled")!!
+        assertEquals(PIN_ENABLED_SUMMARY, sealedRow.summaryOn.toString())
+    }
+
+    @Test
     fun `double tapping the check button shows the overlay and ignores the second submit`() {
         storePinInVault()
         val settings = openSettings()

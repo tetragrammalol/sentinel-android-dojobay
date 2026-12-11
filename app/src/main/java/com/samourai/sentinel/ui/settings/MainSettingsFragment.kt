@@ -21,7 +21,9 @@ import androidx.preference.PreferenceFragmentCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.access.AccessFactory
+import com.samourai.sentinel.core.access.PinMaterialStore
 import com.samourai.sentinel.core.access.PinVault
+import com.samourai.sentinel.core.access.PrefsPinMaterialStore
 import com.samourai.sentinel.core.access.UnlockResult
 import com.samourai.sentinel.data.db.SentinelRoomDb
 import com.samourai.sentinel.data.db.appWalletPayloads
@@ -185,6 +187,17 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         super.onResume()
         // Pairing can change while this screen is underneath the sheet.
         if (preferenceManager != null) setExplorerSettings()
+        if (preferenceManager != null) refreshPinSealSummary()
+    }
+
+    /**
+     * #790: while the stored PIN wrap is not sealed by the device keystore,
+     * the PIN row says so. The state comes from the stored wrap, so the
+     * warning stays until a later unlock seals it.
+     */
+    private fun refreshPinSealSummary() {
+        val box = findPreference<CheckBoxPreference>("pinEnabled") ?: return
+        box.summaryOn = pinEnabledSummary(PrefsPinMaterialStore(prefsUtil), requireContext().getString(R.string.pin_unsealed_warning))
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -216,6 +229,7 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         setExplorerSettings()
 
         val pineEntryCheckBox = findPreference<CheckBoxPreference>("pinEnabled")
+        refreshPinSealSummary()
         pineEntryCheckBox?.let {
             it.setOnPreferenceChangeListener { _, newValue ->
                 val enabling = newValue == true
@@ -832,6 +846,10 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
             if (enabled) {
                 it.isChecked = true
                 prefsUtil.pinEnabled = true
+                refreshPinSealSummary()
+                if (PrefsPinMaterialStore(prefsUtil).isWrapUnsealed()) {
+                    Toast.makeText(context, R.string.pin_unsealed_warning, Toast.LENGTH_LONG).show()
+                }
             } else {
                 Toast.makeText(context, "Could not save PIN", Toast.LENGTH_LONG).show()
             }
@@ -1102,3 +1120,12 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         const val TAG_EXPLORER_OPTIONS = "explorer_options"
     }
 }
+
+/**
+ * #790: summary for the enabled PIN row. [unsealedWarning] replaces the
+ * usual text while the stored wrap is not sealed by the device keystore.
+ */
+internal fun pinEnabledSummary(store: PinMaterialStore, unsealedWarning: String): String =
+    if (store.isWrapUnsealed()) unsealedWarning else PIN_ENABLED_SUMMARY
+
+internal const val PIN_ENABLED_SUMMARY = "User PIN code enabled"

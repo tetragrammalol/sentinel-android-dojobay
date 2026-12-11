@@ -13,6 +13,7 @@ import com.samourai.sentinel.helpers.JsonSource
 import com.samourai.sentinel.helpers.SafeJson
 import timber.log.Timber
 import java.security.SecureRandom
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * PIN material for the payload key.
@@ -23,6 +24,14 @@ import java.security.SecureRandom
  * that were written open. A previous install that still has [pinHash] is
  * rewritten on the next successful unlock; the verifier is removed only
  * after the payload files are in the current format.
+ *
+ * #790: when the keystore cannot seal, the wrap is stored with
+ * `"sealed": false`. That field is written in the same preference write
+ * as the wrap, so it cannot fall out of step with it; it is the durable
+ * record of the fallback ([PinMaterialStore.isWrapUnsealed]) that the app
+ * warns about. The next successful unlock with a working keystore seals
+ * the same wrap. A wrap that is already sealed is never rewritten
+ * unsealed.
  */
 class PinVault(
     private val store: PinMaterialStore,
@@ -37,7 +46,8 @@ class PinVault(
         if (current != null && current.isNotEmpty()) {
             // Already unlocked. Wrap this key again instead of minting a
             // second one, which would leave existing payload files unreadable.
-            store.pinKeyMaterial = wrapDek(pin, current)
+            // #790: a sealed wrap is not replaced by an unsealed one.
+            store.pinKeyMaterial = wrapDek(pin, current, allowUnsealed = !store.isWrapSealed())
             store.pinEnabled = true
             access.pin = pin
             access.setPinProtected(true)
@@ -47,6 +57,7 @@ class PinVault(
         val existing = store.pinKeyMaterial
         if (!existing.isNullOrBlank()) {
             install(pin, openDek(pin, existing))
+            resealIfUnsealed(existing)
             store.pinEnabled = true
             return
         }
@@ -125,6 +136,7 @@ class PinVault(
                 return UnlockResult.Unavailable(UNAVAILABLE)
             }
             install(pin, dek)
+            resealIfUnsealed(material)
             // Also covers a PIN that was saved and then the process stopped
             // before payload files were rewritten, including a removal that
             // wrote plaintext and did not finish clearing the wrap.
@@ -274,7 +286,60 @@ class PinVault(
         }
     }
 
-    private fun wrapDek(pin: String, dek: ByteArray): String {
+    /**
+     * #790: seals an unsealed wrap once the keystore works again, after
+     * [material] has just opened with the PIN. Only the outer layer
+     * changes: salt, KDF parameters and the inner wrap stay as they are,
+     * so no second key derivation runs and the format is unchanged. The
+     * new value is written only after it has been opened again. Any
+     * failure leaves the unsealed wrap (still flagged) for the next unlock.
+     */
+    private fun resealIfUnsealed(material: String) {
+        if (!sealer.seals) {
+            return
+        }
+        try {
+            val json = SafeJson.parseObject(material, JsonSource.LOCAL)
+            if (json.optBoolean("sealed", false)) {
+                return
+            }
+            val inner = decode(json.optString("wrap"))
+            val sealed = sealer.seal(inner)
+            check(sealer.open(sealed).contentEquals(inner)) { "seal did not round-trip" }
+            json.put("sealed", true)
+            json.put("wrap", Base64.toBase64String(sealed))
+            store.pinKeyMaterial = json.toString()
+            Timber.i("PIN wrap is now sealed by the device keystore")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w("PIN wrap still unsealed: %s", e.javaClass.simpleName)
+        }
+    }
+
+    /**
+     * Outer keystore seal for [inner], or null when it cannot be applied.
+     * A null result is stored as `"sealed": false`, never silently.
+     */
+    private fun trySeal(inner: ByteArray): ByteArray? {
+        if (!sealer.seals) {
+            val reason = (sealer as? UnavailableAtRestSealer)?.reason ?: "no seal"
+            Timber.w("PIN wrap stored without the keystore seal: %s", reason)
+            return null
+        }
+        return try {
+            val stored = sealer.seal(inner)
+            check(sealer.open(stored).contentEquals(inner)) { "seal did not round-trip" }
+            stored
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w("PIN wrap stored without the keystore seal: %s", e.javaClass.simpleName)
+            null
+        }
+    }
+
+    private fun wrapDek(pin: String, dek: ByteArray, allowUnsealed: Boolean = true): String {
         val salt = ByteArray(SALT_LEN)
         random.nextBytes(salt)
         val pinChars = pin.toCharArray()
@@ -288,12 +353,13 @@ class PinVault(
         )
         try {
             val inner = AesGcm.encrypt(kek, dek)
-            val sealed = sealer.seals
-            val stored = if (sealed) sealer.seal(inner) else inner
-            if (sealed) {
-                val opened = sealer.open(stored)
-                check(opened.contentEquals(inner)) { "seal did not round-trip" }
+            val sealedWrap = trySeal(inner)
+            if (sealedWrap == null && !allowUnsealed) {
+                // #790: keep the sealed wrap already stored.
+                throw SealUnavailableException()
             }
+            val sealed = sealedWrap != null
+            val stored = sealedWrap ?: inner
             val back = AesGcm.decrypt(kek, inner)
             check(back.contentEquals(dek)) { "wrap did not round-trip" }
             back.fill(0)
@@ -392,6 +458,30 @@ interface PinMaterialStore {
 
     fun isPinConfigured(): Boolean {
         return !pinKeyMaterial.isNullOrBlank() || !pinHash.isNullOrBlank()
+    }
+
+    /**
+     * #790: true when a PIN wrap is stored without the keystore seal.
+     * Read from the wrap's own `"sealed"` field, so it is durable across
+     * process death and always matches what is stored.
+     */
+    fun isWrapUnsealed(): Boolean = sealedField() == false
+
+    /** True when a PIN wrap is stored and sealed. */
+    fun isWrapSealed(): Boolean = sealedField() == true
+
+    private fun sealedField(): Boolean? {
+        val material = pinKeyMaterial
+        if (material.isNullOrBlank()) {
+            return null
+        }
+        return try {
+            SafeJson.parseObject(material, JsonSource.LOCAL).optBoolean("sealed", false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
     }
 }
 

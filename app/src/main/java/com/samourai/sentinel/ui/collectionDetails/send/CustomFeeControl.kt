@@ -30,6 +30,8 @@ class CustomFeeControl(
     private val onRate: (perKb: Float) -> Unit,
     private val onUnusable: () -> Unit,
     private val onBackToSlider: () -> Unit,
+    /** Called when Custom is turned on or off (#784: a typed rate is the user's own choice). */
+    private val onActiveChanged: (active: Boolean) -> Unit = {},
 ) {
 
     /** True while a typed rate owns the fee; the slider must then stay out. */
@@ -72,6 +74,7 @@ class CustomFeeControl(
 
     private fun setActive(value: Boolean) {
         active = value
+        onActiveChanged(value)
         feeSelector.customFeeLayout.visibility = if (value) View.VISIBLE else View.GONE
         feeSelector.feeSlider.isEnabled = !value
         feeSelector.feeSlider.alpha = if (value) 0.4f else 1f

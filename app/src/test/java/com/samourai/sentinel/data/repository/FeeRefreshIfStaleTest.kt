@@ -181,7 +181,8 @@ class FeeRefreshIfStaleTest {
         for ((screen, text) in listOf("send" to send, "sweep" to sweep)) {
             val setup = text.substringAfter("private fun setUpCustomFee").substringBefore("\n    }\n")
             assertTrue(
-                "$screen paints the freshness note", setup.contains("it.showFreshness(feeRepository.freshness())"),
+                "$screen paints the freshness note for the tiers it is built on",
+                setup.contains("it.showFreshness(appliedTiersFreshness)"),
             )
             assertTrue(
                 "$screen asks for a refresh when the cache is not fresh",

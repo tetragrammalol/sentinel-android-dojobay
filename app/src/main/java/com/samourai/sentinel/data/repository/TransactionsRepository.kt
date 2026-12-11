@@ -187,15 +187,18 @@ class TransactionsRepository {
         var roundProven = false
         // #769: account/change counters a /wallet answer carried this
         // round, held until the answer's history is on disk. Applied below
-        // as a monotonic max, never a plain write, and a jump past the
-        // receive gap needs a second round to confirm it.
+        // as a monotonic max, never a plain write; a jump past the receive
+        // gap applies at once and is announced to the user.
         val pendingIndexes = ArrayList<Triple<String, Int, Int>>()
         // #769: saveTx wrote the healthy pubs' history this round, so
         // their own /wallet answers are on disk. A failed sibling pub does
         // not undo that, which is why this is separate from roundProven.
         var historyWritten = false
-        // #769: the counters may move: the history write and the utxo save
-        // both completed. Set at the end of the try, never earlier.
+        // #769: the counters may move. Assigned at the end of the try,
+        // after the utxo save, as `roundProven || historyWritten`: the
+        // round's proof, or the history write alone when a sibling pub
+        // failed (a partial round). A throw or an early return before
+        // that point leaves it false and nothing moves.
         var indexesProven = false
         try {
             logThreadInfo("fetchFromServer")
@@ -810,10 +813,11 @@ class TransactionsRepository {
             // freeze the healthy pubs, whose counters Receive and the
             // change walk read. Applied as a monotonic max under a lock,
             // so a buggy or hostile answer can never walk a counter
-            // backwards past the addresses already handed out, and a
-            // jump larger than the receive gap needs a second round to
-            // confirm it (a restore from seed only searches inside the
-            // gap, and funds past it can be missed).
+            // backwards past the addresses already handed out. A jump
+            // larger than the receive gap applies at once (a lagging
+            // counter would hand out used addresses) and is announced
+            // to the user, because a restore from seed only searches
+            // inside the gap.
             if (indexesProven) {
                 applyProvenIndexes(collectionId, pendingIndexes)
             }
@@ -826,88 +830,72 @@ class TransactionsRepository {
      * read-compare-write runs under the live pub's monitor because two
      * rounds for one collection can finish at once on that object.
      *
-     * An advance of up to [INDEX_JUMP_FLAG_LIMIT] applies at once. A
-     * larger one is held and applied only when the next proven round
-     * answers past the gap again (the lower of the two answers wins), so
-     * a one-off bad answer cannot park Receive far outside any restore
-     * gap, while a genuinely deep wallet is applied one round later.
-     * Log lines carry the pub's position, never its key.
+     * A proven answer applies at once, however far it is ahead. A counter
+     * that lags what the Dojo has already seen used hands out a used
+     * address, and that privacy loss cannot be undone, while an advance
+     * past the restore gap only needs a larger gap on restore. An advance
+     * of more than [INDEX_JUMP_FLAG_LIMIT] is therefore applied and then
+     * announced through [IndexJumpNotice], so the user can see it. The
+     * first fetch after an import starts from the import's initial
+     * counters and is expected to jump, so it raises no notice. Log lines
+     * name the pub's position, never its key.
      */
     internal fun applyProvenIndexes(collectionId: String, pending: List<Triple<String, Int, Int>>) {
         if (pending.isEmpty()) return
         val collection = collectionRepository.findById(collectionId) ?: return
         var changed = false
+        var jumped = false
         for ((pubKey, accIndex, changeIndex) in pending) {
-            val pubPosition = collection.pubs.indexOfFirst { it.pubKey == pubKey }
-            if (pubPosition < 0 || collection.pubs.count { it.pubKey == pubKey } != 1) continue
-            val pub = collection.pubs[pubPosition]
-            synchronized(pub) {
-                val nextAccount = nextCounter(
-                    heldKey = "$collectionId/$pubKey/account",
-                    current = pub.account_index,
-                    answer = accIndex,
-                    describe = "account_index of pub $pubPosition in $collectionId",
-                )
-                if (nextAccount != pub.account_index) {
-                    pub.account_index = nextAccount
-                    changed = true
-                }
-                val nextChange = nextCounter(
-                    heldKey = "$collectionId/$pubKey/change",
-                    current = pub.change_index,
-                    answer = changeIndex,
-                    describe = "change_index of pub $pubPosition in $collectionId",
-                )
-                if (nextChange != pub.change_index) {
-                    pub.change_index = nextChange
-                    changed = true
+            // A key stored twice in one collection describes one wallet:
+            // every copy advances.
+            collection.pubs.forEachIndexed { pubPosition, pub ->
+                if (pub.pubKey != pubKey) return@forEachIndexed
+                synchronized(pub) {
+                    val firstFetch = pub.account_index == IMPORT_ACCOUNT_INDEX &&
+                        pub.change_index <= IMPORT_CHANGE_INDEX
+                    val account = maxOf(pub.account_index, accIndex)
+                    val change = maxOf(pub.change_index, changeIndex)
+                    val bigJump = account.toLong() - pub.account_index > INDEX_JUMP_FLAG_LIMIT ||
+                        change.toLong() - pub.change_index > INDEX_JUMP_FLAG_LIMIT
+                    if (bigJump && !firstFetch) {
+                        jumped = true
+                        Timber.w(
+                            "fetchFromServer: counters of pub $pubPosition in $collectionId " +
+                                "advanced past the receive gap"
+                        )
+                    }
+                    if (account != pub.account_index) {
+                        pub.account_index = account
+                        changed = true
+                    }
+                    if (change != pub.change_index) {
+                        pub.change_index = change
+                        changed = true
+                    }
                 }
             }
         }
+        // Recorded before the update, so the observer the update wakes
+        // already finds the notice.
+        if (jumped) IndexJumpNotice.record(collectionId)
         if (changed) {
             collectionRepository.update(collection)
         }
     }
 
-    /** Caller holds the pub's monitor, which also guards that pub's [heldJumps] keys. */
-    private fun nextCounter(heldKey: String, current: Int, answer: Int, describe: String): Int {
-        if (answer <= current) {
-            heldJumps.remove(heldKey)
-            return current
-        }
-        if (answer.toLong() - current <= INDEX_JUMP_FLAG_LIMIT) {
-            heldJumps.remove(heldKey)
-            return answer
-        }
-        val held = heldJumps.remove(heldKey)
-        if (held == null) {
-            heldJumps[heldKey] = answer
-            Timber.w(
-                "fetchFromServer: $describe: answer $answer is past the receive gap " +
-                    "from $current; held until a second proven round confirms it"
-            )
-            return current
-        }
-        val confirmed = maxOf(current, minOf(held, answer))
-        Timber.w(
-            "fetchFromServer: $describe: jump from $current to $confirmed confirmed by a second " +
-                "proven round (past the receive gap)"
-        )
-        return confirmed
-    }
-
-    /** #769: over-gap counter answers awaiting a second proven round. In memory only. */
-    private val heldJumps = java.util.concurrent.ConcurrentHashMap<String, Int>()
-
     /**
-     * #769: how far a counter may advance in one round before the jump
-     * needs a second proven round to confirm it. The receive walk itself
-     * gives up at 100 indexes (RECEIVE_WALK_CEILING); a single round
-     * leaping further than that is not organic use. A jump of exactly
-     * this many indexes still applies at once.
+     * #769: how far a counter may advance in one round before the user is
+     * told. The receive walk itself gives up at 100 indexes
+     * (RECEIVE_WALK_CEILING); a single round leaping further than that is
+     * not organic use. A jump of exactly this many indexes raises no
+     * notice. Every jump applies at once.
      */
     private companion object {
         const val INDEX_JUMP_FLAG_LIMIT = 100
+
+        /** The counters a fresh import starts from (AddNewPubKeyBottomSheet). */
+        const val IMPORT_ACCOUNT_INDEX = 0
+        const val IMPORT_CHANGE_INDEX = 1
     }
 
     /**

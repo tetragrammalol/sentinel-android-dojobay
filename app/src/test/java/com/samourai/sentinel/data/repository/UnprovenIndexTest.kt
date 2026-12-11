@@ -51,8 +51,9 @@ import timber.log.Timber
  *
  * The counters now move per pub, once that pub's own answer and history
  * are on disk (a failed sibling pub does not freeze the healthy ones), as
- * a monotonic max under a lock. A jump larger than the receive gap is held
- * until a second proven round confirms it. These tests go through the real
+ * a monotonic max under a lock. A proven jump larger than the receive gap
+ * applies at once and raises a user notice (not on the first fetch after
+ * an import). These tests go through the real
  * [TransactionsRepository.fetchFromServer] against a [MockWebServer] Dojo
  * on loopback, the PubSyncIsolationTest harness shape. Synthetic keys only.
  */
@@ -79,6 +80,7 @@ class UnprovenIndexTest {
         Timber.plant(tree)
         logs.clear()
         storedReadFailsFor.clear()
+        IndexJumpNotice.clearAll()
         server = MockWebServer()
         server.start(InetAddress.getByName("127.0.0.1"), 0)
         if (GlobalContext.getOrNull() != null) stopKoin()
@@ -268,9 +270,12 @@ class UnprovenIndexTest {
         assertCounters(collection, XPUB_A, 9, 12)
     }
 
-    /** Info: exactly the receive gap applies at once; one more is held (M4). */
+    /**
+     * Info: exactly the receive gap raises no notice (the boundary, M4).
+     * Every jump applies at once; only a larger one is announced.
+     */
     @Test(timeout = 60_000)
-    fun `an advance of exactly the receive gap applies at once`() {
+    fun `an advance of exactly the receive gap applies without a notice`() {
         val collection = seed(Pub(XPUB_A, 5, 7))
         server.dispatcher = answering(XPUB_A to Answer(5 + 100, 7 + 100))
 
@@ -278,81 +283,150 @@ class UnprovenIndexTest {
 
         assertTrue(result is CollectionTxSyncResult.Fetched)
         assertCounters(collection, XPUB_A, 105, 107)
+        assertFalse(IndexJumpNotice.consume(collection.id))
         assertTrue(logs.none { it.contains("receive gap") })
     }
 
     /**
-     * L2: a jump past the gap is held, then applied when the next proven
-     * round answers past the gap again. The lower of the two wins. Log
-     * lines name the pub's position, never its key.
+     * L2: a proven jump past the gap applies at once, and the user is told
+     * once. The log line names the pub's position, never its key.
      */
     @Test(timeout = 60_000)
-    fun `a jump past the receive gap waits for a second proven round`() {
+    fun `a proven jump past the receive gap applies at once and raises a notice`() {
         val collection = seed(Pub(XPUB_A, 5, 7))
-        server.dispatcher = answering(XPUB_A to Answer(5 + 101, 7 + 101))
+        server.dispatcher = answering(XPUB_A to Answer(5 + 101, 7 + 1))
 
         runBlocking { repo.fetchFromServer(collection.id) }
 
-        assertCounters(collection, XPUB_A, 5, 7)
-        assertTrue(logs.any { it.contains("account_index") && it.contains("receive gap") })
-        assertTrue(logs.any { it.contains("change_index") && it.contains("receive gap") })
-
-        // the second round answers higher: the lower first answer applies
-        server.dispatcher = answering(XPUB_A to Answer(5 + 150, 7 + 150))
-        runBlocking { repo.fetchFromServer(collection.id) }
-
-        assertCounters(collection, XPUB_A, 5 + 101, 7 + 101)
-        assertTrue(logs.any { it.contains("confirmed by a second proven round") })
+        assertCounters(collection, XPUB_A, 5 + 101, 7 + 1)
+        assertTrue(logs.any { it.contains("receive gap") })
         assertTrue(
             "jump logs never carry the pub key",
-            logs.filter { it.contains("receive gap") || it.contains("confirmed by") }
-                .none { it.contains(XPUB_A) },
+            logs.filter { it.contains("receive gap") }.none { it.contains(XPUB_A) },
         )
+        assertTrue("the notice is raised", IndexJumpNotice.consume(collection.id))
+        assertFalse("and only once", IndexJumpNotice.consume(collection.id))
     }
 
     @Test(timeout = 60_000)
-    fun `a second answer that is lower than the first applies the lower one`() {
+    fun `a change counter jump alone raises the notice`() {
         val collection = seed(Pub(XPUB_A, 5, 7))
-        server.dispatcher = answering(XPUB_A to Answer(5 + 200, 7 + 200))
-        runBlocking { repo.fetchFromServer(collection.id) }
-        assertCounters(collection, XPUB_A, 5, 7)
+        server.dispatcher = answering(XPUB_A to Answer(5 + 1, 7 + 101))
 
-        server.dispatcher = answering(XPUB_A to Answer(5 + 120, 7 + 120))
         runBlocking { repo.fetchFromServer(collection.id) }
 
-        assertCounters(collection, XPUB_A, 5 + 120, 7 + 120)
+        assertCounters(collection, XPUB_A, 6, 7 + 101)
+        assertTrue(IndexJumpNotice.consume(collection.id))
     }
 
+    /**
+     * M1 of the re-review, the PoC scenario: a wallet with a deep history
+     * is imported (the pub starts at 0/1) and the Dojo's next index is far
+     * past the gap. Receive and the change walk read these counters
+     * directly, so the first proven round must apply them, with no notice
+     * (a jump on the first fetch is expected), and a restart must still
+     * see them.
+     */
     @Test(timeout = 60_000)
-    fun `a one-off jump is dropped when the next round is ordinary`() {
+    fun `the first fetch after an import applies a deep wallet at once`() {
+        runBlocking { collections().read() }
+        val collection = seed(Pub(XPUB_A, 0, 1))
+        runBlocking { collections().syncNow() }
+        server.dispatcher = answering(XPUB_A to Answer(500, 501))
+
+        val result = runBlocking { repo.fetchFromServer(collection.id) }
+
+        assertTrue(result is CollectionTxSyncResult.Fetched)
+        assertCounters(collection, XPUB_A, 500, 501)
+        assertFalse("no notice for the expected first jump", IndexJumpNotice.consume(collection.id))
+        assertTrue(logs.none { it.contains("receive gap") })
+
+        val deadline = System.currentTimeMillis() + 15_000
+        while (reloadedPub(collection, XPUB_A).account_index != 500 &&
+            System.currentTimeMillis() < deadline
+        ) {
+            Thread.sleep(50)
+        }
+        // a restart reads the same counters: Receive shows past 500 again
+        val restarted = reloadedPub(collection, XPUB_A)
+        assertEquals(500, restarted.account_index)
+        assertEquals(501, restarted.change_index)
+    }
+
+    /**
+     * The "first fetch" test is the import's own starting point: the
+     * account counter at 0 and the change counter at 0 or 1. Any other
+     * stored counters make a jump a real anomaly.
+     */
+    @Test(timeout = 60_000)
+    fun `only the import's starting counters count as a first fetch`() {
+        val starts = listOf(Pub(XPUB_A, 0, 0), Pub(XPUB_A, 0, 1))
+        for (start in starts) {
+            val first = seed(start)
+            server.dispatcher = answering(XPUB_A to Answer(300, 301))
+            runBlocking { repo.fetchFromServer(first.id) }
+            assertCounters(first, XPUB_A, 300, 301)
+            assertFalse("no notice from ${start.change}", IndexJumpNotice.consume(first.id))
+        }
+        val notFirst = listOf(Pub(XPUB_A, 1, 1), Pub(XPUB_A, 0, 2))
+        for (start in notFirst) {
+            val later = seed(start)
+            server.dispatcher = answering(XPUB_A to Answer(300, 301))
+            runBlocking { repo.fetchFromServer(later.id) }
+            assertCounters(later, XPUB_A, 300, 301)
+            assertTrue("notice from ${start.account}/${start.change}", IndexJumpNotice.consume(later.id))
+        }
+    }
+
+    /** A notice names its own collection, not another one. */
+    @Test(timeout = 60_000)
+    fun `a notice is raised for the collection that jumped only`() {
+        val jumper = seed(Pub(XPUB_A, 5, 7))
+        val other = seed(Pub(XPUB_B, 5, 7))
+        server.dispatcher = answering(XPUB_A to Answer(5 + 200, 7), XPUB_B to Answer(6, 8))
+
+        runBlocking { repo.fetchFromServer(jumper.id) }
+        runBlocking { repo.fetchFromServer(other.id) }
+
+        assertFalse(IndexJumpNotice.consume(other.id))
+        assertTrue(IndexJumpNotice.consume(jumper.id))
+    }
+
+    /** An unproven round applies nothing and raises no notice. */
+    @Test(timeout = 60_000)
+    fun `an unproven round with a far answer raises no notice`() {
         val collection = seed(Pub(XPUB_A, 5, 7))
-        server.dispatcher = answering(XPUB_A to Answer(5 + 5000, 7 + 5000))
+        server.dispatcher = answering(XPUB_A to Answer(5 + 300, 7 + 300, withTxs = false))
+
         runBlocking { repo.fetchFromServer(collection.id) }
+
         assertCounters(collection, XPUB_A, 5, 7)
-
-        // an ordinary answer clears the held jump
-        server.dispatcher = answering(XPUB_A to Answer(6, 8))
-        runBlocking { repo.fetchFromServer(collection.id) }
-        assertCounters(collection, XPUB_A, 6, 8)
-
-        // the same far answer is held again, not applied on sight
-        server.dispatcher = answering(XPUB_A to Answer(5 + 5000, 7 + 5000))
-        runBlocking { repo.fetchFromServer(collection.id) }
-        assertCounters(collection, XPUB_A, 6, 8)
+        assertFalse(IndexJumpNotice.consume(collection.id))
     }
 
+    /** A lower answer after a jump never walks the counters back. */
     @Test(timeout = 60_000)
-    fun `an unproven round does not confirm a held jump`() {
+    fun `a lower answer after a jump keeps the jump`() {
         val collection = seed(Pub(XPUB_A, 5, 7))
         server.dispatcher = answering(XPUB_A to Answer(5 + 300, 7 + 300))
         runBlocking { repo.fetchFromServer(collection.id) }
-
-        // same far answer, but the round is not proven: no txs, no fee
-        // table, and no stored rows left for the reconcile to keep
-        db.clearAllTables()
-        server.dispatcher = answering(XPUB_A to Answer(5 + 300, 7 + 300, withTxs = false))
+        server.dispatcher = answering(XPUB_A to Answer(6, 8))
         runBlocking { repo.fetchFromServer(collection.id) }
-        assertCounters(collection, XPUB_A, 5, 7)
+
+        assertCounters(collection, XPUB_A, 5 + 300, 7 + 300)
+    }
+
+    /** A key stored twice in one collection is one wallet: every copy advances. */
+    @Test(timeout = 60_000)
+    fun `a key stored twice advances every copy`() {
+        val collection = seed(Pub(XPUB_A, 5, 7), Pub(XPUB_A, 5, 7))
+        server.dispatcher = answering(XPUB_A to Answer(9, 12))
+
+        runBlocking { repo.fetchFromServer(collection.id) }
+
+        val pubs = collections().findById(collection.id)!!.pubs
+        assertEquals(listOf(9, 9), pubs.map { it.account_index })
+        assertEquals(listOf(12, 12), pubs.map { it.change_index })
     }
 
     /**

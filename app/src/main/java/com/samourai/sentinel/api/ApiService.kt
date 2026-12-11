@@ -344,7 +344,15 @@ open class ApiService {
                 val response = refreshDojoToken(refreshToken)
                 val body = response.body?.string()
                 if (response.isSuccessful && body != null && body.contains("authorizations")) {
-                    dojoUtility.setAuthTokenIfCurrent(body, sentGeneration)
+                    // #709: a dropped answer is not a refresh. Reporting
+                    // success here made TokenAuthenticator retry the old
+                    // Dojo's request with whatever token the new pairing
+                    // had stored. No fallback login either: the pairing
+                    // it would run under is gone.
+                    if (!dojoUtility.setAuthTokenIfCurrent(body, sentGeneration)) {
+                        Timber.w("Dojo /auth/refresh answer dropped: the pairing changed")
+                        return false
+                    }
                     Timber.i("Dojo token refreshed via /auth/refresh")
                     return true
                 }
@@ -367,7 +375,10 @@ open class ApiService {
             val response = authenticateDojo(apiKey)
             val body = response.body?.string()
             if (response.isSuccessful && body != null && body.contains("authorizations")) {
-                dojoUtility.setAuthTokenIfCurrent(body, sentGeneration)
+                if (!dojoUtility.setAuthTokenIfCurrent(body, sentGeneration)) {
+                    Timber.w("Dojo /auth/login answer dropped: the pairing changed")
+                    return false
+                }
                 Timber.i("Dojo token refreshed via /auth/login")
                 return true
             }

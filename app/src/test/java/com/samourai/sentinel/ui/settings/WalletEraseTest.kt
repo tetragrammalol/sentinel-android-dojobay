@@ -91,4 +91,73 @@ class WalletEraseTest {
         assertFalse(prefs.isPinConfigured())
         assertFalse(access.isPinProtected)
     }
+
+    /**
+     * #786 with #790: the lock screen erase clears the protection marker
+     * before it deletes the payload files, as the Settings erase does. Left
+     * behind, the marker would refuse the plaintext writes of the next wallet.
+     */
+    @Test
+    fun lockScreenEraseClearsTheProtectionMarkerBeforeDeletingThePayloadFiles() {
+        val records = appWalletPayloads(app.filesDir)
+        records.forEach { record ->
+            record.file.parentFile!!.mkdirs()
+            record.file.writeText(PayloadCipher.PREFIX + "c3ludGhldGlj")
+        }
+        val protection = File(File(app.filesDir, "app_wallet"), ".protected")
+        protection.writeBytes(byteArrayOf('2'.code.toByte()))
+        assertTrue(protection.isFile)
+
+        // Watch the folder so the order of the deletes is observed, not
+        // only the end state.
+        val watcher = protection.parentFile!!.toPath().fileSystem.newWatchService()
+        protection.parentFile!!.toPath().register(
+            watcher,
+            java.nio.file.StandardWatchEventKinds.ENTRY_DELETE,
+        )
+        eraseWalletData(
+            payloadFilesDir = app.filesDir,
+            noBackupDir = app.noBackupFilesDir,
+            prefsUtil = prefs,
+            eraseStoredRows = {},
+            erasePayloadFiles = { eraseWalletPayloadFiles(app.filesDir) },
+            clearDojo = {},
+            resetCollections = {},
+            marker = MemorySealMarker(),
+        )
+        val deleted = ArrayList<String>()
+        while (true) {
+            val key = watcher.poll(2, java.util.concurrent.TimeUnit.SECONDS) ?: break
+            key.pollEvents().forEach { deleted += it.context().toString() }
+            key.reset()
+        }
+        watcher.close()
+        val markerAt = deleted.indexOf(".protected")
+        val firstPayloadAt = deleted.indexOfFirst { it.endsWith(".payload") }
+        assertTrue("the marker delete was not seen: $deleted", markerAt >= 0)
+        assertTrue("no payload delete was seen: $deleted", firstPayloadAt >= 0)
+        assertTrue("the marker must go before the payloads: $deleted", markerAt < firstPayloadAt)
+
+        assertFalse("the protection marker must be gone", protection.exists())
+        records.forEach { assertFalse(it.file.exists()) }
+    }
+
+    /** A marker that cannot be removed is reported, and the payloads are still deleted. */
+    @Test
+    fun aProtectionMarkerThatCannotBeRemovedDoesNotStopTheErase() {
+        val records = appWalletPayloads(app.filesDir)
+        records.forEach { record ->
+            record.file.parentFile!!.mkdirs()
+            record.file.writeText(PayloadCipher.PREFIX + "c3ludGhldGlj")
+        }
+        // A non-empty directory in place of the marker file cannot be deleted.
+        val protection = File(File(app.filesDir, "app_wallet"), ".protected")
+        protection.mkdirs()
+        File(protection, "child").writeText("x")
+
+        eraseWalletPayloadFiles(app.filesDir)
+
+        assertTrue(protection.exists())
+        records.forEach { assertFalse(it.file.exists()) }
+    }
 }

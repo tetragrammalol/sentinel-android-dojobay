@@ -82,15 +82,25 @@ internal fun eraseWalletData(
  * #298: deletes every on-disk copy of every payload under app_wallet:
  * primary, rotated .bak and any staged .tmp, for all four stores
  * (collections, dojo, utxo.meta, fee). Same deletes as the Settings
- * fragment's own `erasePayloadFiles`, which stays where it is so a change
- * to it on another branch still applies; the lock screen erase has no
- * fragment, so it uses this one.
+ * fragment's own `erasePayloadFiles`, including clearing the protection
+ * marker first; the lock screen erase has no fragment, so it uses this one.
  *
  * Failures are logged, not propagated: the data is already gone
  * logically at this point, and a failed delete must not turn a
  * completed wipe into a reported error.
  */
 internal fun eraseWalletPayloadFiles(filesDir: File) {
+    // #786: the PIN settings are gone, so the folder is no longer
+    // marked as protected. Left behind, the marker would refuse every
+    // plaintext write of the next wallet. It goes before the payloads:
+    // while they are still encrypted, they set the floor themselves.
+    try {
+        if (appWalletPayloads(filesDir).firstOrNull()?.clearProtectionMarker() == false) {
+            Timber.w("Erase: the protection marker remains on disk")
+        }
+    } catch (e: Exception) {
+        Timber.e(e, "Erase: could not clear the protection marker")
+    }
     appWalletPayloads(filesDir).forEach { record ->
         try {
             if (!record.deleteAll()) {

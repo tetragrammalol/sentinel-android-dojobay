@@ -550,9 +550,6 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                 Timber.e(e, "Erase: could not delete payload ${record.name}")
             }
         }
-        // #786: the PIN settings are gone, so the folder is no longer
-        // marked as protected. Left behind, the marker would refuse every
-        // plaintext write of the next wallet.
     }
 
     private fun clearWallet() {

@@ -142,13 +142,13 @@ class PinSealUiTest {
         writeEncryptedPayload()
         val activity = launch()
         val pad = activity.supportFragmentManager
-            .findFragmentByTag(MainActivity.TAG_UNLOCK_PIN) as LockScreenDialog?
+            .findFragmentByTag(EntryActivity.TAG_UNLOCK_PIN) as LockScreenDialog?
         assertNotNull("the lock screen was skipped", pad?.view)
         assertFalse(activity.isFinishing)
 
         ShadowToast.reset()
         activity.supportFragmentManager.setFragmentResult(
-            MainActivity.REQUEST_KEY_UNLOCK_PIN,
+            EntryActivity.REQUEST_KEY_UNLOCK_PIN,
             bundleOf(LockScreenDialog.RESULT_PIN to "12345"),
         )
         val prompt = pad!!.requireView().findViewById<TextView>(R.id.lockScreenText)
@@ -245,9 +245,9 @@ class PinSealUiTest {
         return dialog.findViewById<TextView>(android.R.id.message)?.text?.toString()
     }
 
-    private fun submitPin(activity: MainActivity, pin: String) {
+    private fun submitPin(activity: EntryActivity, pin: String) {
         activity.supportFragmentManager.setFragmentResult(
-            MainActivity.REQUEST_KEY_UNLOCK_PIN,
+            EntryActivity.REQUEST_KEY_UNLOCK_PIN,
             bundleOf(LockScreenDialog.RESULT_PIN to pin),
         )
     }
@@ -257,8 +257,8 @@ class PinSealUiTest {
         File(dir, "collections.payload").writeText(PayloadCipher.PREFIX + "c3ludGhldGljIGNpcGhlcnRleHQ=")
     }
 
-    private fun launch(): MainActivity {
-        val controller = activities.track(Robolectric.buildActivity(MainActivity::class.java))
+    private fun launch(): EntryActivity {
+        val controller = activities.track(Robolectric.buildActivity(EntryActivity::class.java))
         controller.get().setTheme(R.style.AppThemeV3)
         val activity = controller.setup().get()
         ShadowLooper.idleMainLooper()

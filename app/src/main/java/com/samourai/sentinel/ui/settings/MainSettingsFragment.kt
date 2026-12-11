@@ -8,8 +8,11 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.fragment.app.FragmentManager
@@ -35,6 +38,9 @@ import java.io.StringReader
 import com.samourai.sentinel.data.repository.ImportResult
 import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.data.repository.ExchangeRateRepository
+import com.samourai.sentinel.disguise.DisguiseController
+import com.samourai.sentinel.disguise.DisguiseCoordinator
+import com.samourai.sentinel.disguise.TaskCloser
 import com.samourai.sentinel.tor.SentinelTorManager
 import com.samourai.sentinel.ui.SentinelActivity
 import com.samourai.sentinel.ui.dojo.DojoUtility
@@ -49,6 +55,7 @@ import com.samourai.sentinel.ui.views.KdfProgressOverlay
 import com.samourai.sentinel.ui.views.LockScreenDialog
 import com.samourai.sentinel.ui.views.alertWithInput
 import com.samourai.sentinel.ui.views.applyScreenshotPolicy
+import com.samourai.sentinel.ui.views.screenshotsBlocked
 import com.samourai.sentinel.ui.views.confirm
 import com.samourai.sentinel.ui.webview.ExplorerBinding
 import com.samourai.sentinel.ui.webview.ExplorerOpener
@@ -108,13 +115,33 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         { pin, filesDir -> PinVault(prefsUtil).disable(pin, appWalletPayloads(filesDir)) }
 
     /**
+     * Hide as Tasks: the launcher switch, the stored setting, the to-do
+     * list and payment notifications. Tests replace it to inject a failing
+     * package manager.
+     */
+    internal var disguiseCoordinatorProvider: () -> DisguiseCoordinator =
+        { DisguiseCoordinator.forApp(requireContext(), prefsUtil) }
+
+    /** Closes Sentinel's task after the switch. Tests replace it. */
+    internal var taskCloser: (Activity) -> Unit = { TaskCloser.closeWholeTask(it) }
+
+    /** The countdown on the first Hide as Tasks confirmation. */
+    private val countdownHandler = Handler(Looper.getMainLooper())
+    private var hideCountdown: Runnable? = null
+
+    private fun cancelHideCountdown() {
+        hideCountdown?.let { countdownHandler.removeCallbacks(it) }
+        hideCountdown = null
+    }
+
+    /**
      * #220: first pin of a set-pin flow. Memory of this fragment instance
      * only. A recreated fragment has none, and the confirm pad is closed.
      */
     private var pendingNewPin: String? = null
 
     /** #288: the destructive actions that ask for the PIN first. */
-    private enum class GatedAction { EXPORT, ERASE }
+    private enum class GatedAction { EXPORT, ERASE, HIDE_ON, HIDE_OFF }
 
     /**
      * #288: which action a successful PIN entry should run. Memory of this
@@ -174,6 +201,7 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
 
     override fun onDestroyView() {
         kdfOverlay.dismiss()
+        cancelHideCountdown()
         gateBusy = false
         parentFragmentManager.removeOnBackStackChangedListener(padBackStackListener)
         // Leaving the screen with the flag still set would keep Settings
@@ -232,6 +260,11 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         pineEntryCheckBox?.let {
             it.setOnPreferenceChangeListener { _, newValue ->
                 val enabling = newValue == true
+                // Hide as Tasks needs the PIN: the way in is a public gesture.
+                if (!enabling && prefsUtil.hideAsTasks == true) {
+                    showHideNeedsPin(R.string.pin_remove_blocked_hidden)
+                    return@setOnPreferenceChangeListener false
+                }
                 showPinDialog(
                     message = if (enabling) "Enter new pin code" else "Enter current pin code",
                     requestKey = REQUEST_KEY_PIN_ENTER,
@@ -258,6 +291,15 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                 prefsUtil.streetMode = pref.isChecked
                 true
             }
+        }
+
+        // Hide as Tasks: the box only changes after the switch worked, so
+        // the change is vetoed here and the flow below sets it.
+        val hideAsTasksPref = findPreference<CheckBoxPreference>("hideAsTasks")
+        hideAsTasksPref?.isChecked = prefsUtil.hideAsTasks == true
+        hideAsTasksPref?.setOnPreferenceChangeListener { _, newValue ->
+            if (newValue == true) confirmHide() else confirmShow()
+            false
         }
 
         // Home reads PrefsUtil, not the checkbox widget. Copy the new
@@ -394,7 +436,9 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
      * (off) until the next resume. [SentinelActivity.onResume] still
      * owns the value at every other entry.
      */
-    private fun applyDisplaySecurePreference(enabled: Boolean) {
+    private fun applyDisplaySecurePreference(newValue: Boolean) {
+        // Hide as Tasks keeps the window secure whatever this switch says.
+        val enabled = screenshotsBlocked(newValue, prefsUtil.hideAsTasks)
         activity?.window?.applyScreenshotPolicy(enabled)
     }
 
@@ -553,8 +597,14 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
     }
 
     private fun clearWallet() {
+        val disguise = disguiseCoordinatorProvider()
+        var message = "All collections will be erased, Dojo/server disconnected and settings reset"
+        // The Tasks list lives outside the wallet data and goes with it.
+        if (disguise.eraseWarningNeeded()) {
+            message += "\n\n" + getString(R.string.erase_tasks_warning)
+        }
         (activity as AppCompatActivity).confirm(label = "Are you sure?",
-                message = "All collections will be erased, Dojo/server disconnected and settings reset",
+                message = message,
                 positiveText = "Yes",
                 negativeText = "No",
                 onConfirm = { confirmed ->
@@ -570,6 +620,18 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                                 // must not leave the next wallet in this
                                 // process inheriting the previous skips.
                                 RecentlyPaidOwnAddresses.reset()
+                                // The Sentinel icon comes back and the Tasks list
+                                // goes before anything is wiped. If the icon can't
+                                // be restored nothing is erased, so the user is not
+                                // left with a hidden, empty app.
+                                val restored = withContext(Dispatchers.IO) { disguise.restoreForErase() }
+                                if (!restored) {
+                                    (activity as AppCompatActivity).showFloatingSnackBar(
+                                            parent_view = requireView(),
+                                            text = getString(R.string.erase_icon_failed)
+                                    )
+                                    return@launch
+                                }
                                 SentinelTorManager.stop()
                                 withContext(Dispatchers.IO) {
                                     eraseWalletData(
@@ -721,6 +783,137 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         when (action) {
             GatedAction.EXPORT -> export()
             GatedAction.ERASE -> clearWallet()
+            // The PIN could have been removed since the confirmations.
+            GatedAction.HIDE_ON ->
+                if (prefsUtil.isPinConfigured()) confirmClosing(true)
+                else showHideNeedsPin(R.string.hide_as_tasks_pin_required_message)
+            GatedAction.HIDE_OFF -> confirmClosing(false)
+        }
+    }
+
+    /**
+     * Turning Hide as Tasks on: the full confirmation with a 5-second
+     * countdown on Continue, then a final confirm that repeats the gesture,
+     * then the User PIN, then the switch. With no User PIN set it stops
+     * at a dialog that says to set one first, and nothing changes.
+     */
+    private fun confirmHide() {
+        if (!prefsUtil.isPinConfigured()) {
+            showHideNeedsPin(R.string.hide_as_tasks_pin_required_message)
+            return
+        }
+        val pinLine = getString(R.string.hide_as_tasks_pin_set)
+        val dialog = MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.hide_as_tasks_confirm_title)
+            .setMessage(
+                getString(R.string.hide_as_tasks_confirm_message, pinLine, requireContext().packageName)
+            )
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.hide_as_tasks_continue) { _, _ -> confirmHideFinal() }
+            .create()
+        dialog.setOnShowListener { startHideCountdown(dialog) }
+        dialog.setOnDismissListener { cancelHideCountdown() }
+        dialog.show()
+    }
+
+    /** Hide as Tasks and the User PIN go together; this says why nothing changed. */
+    private fun showHideNeedsPin(message: Int) {
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.hide_as_tasks_pin_required_title)
+            .setMessage(message)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    private fun startHideCountdown(dialog: AlertDialog) {
+        val button = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        var left = (HIDE_COUNTDOWN_MS / 1_000).toInt()
+        button.isEnabled = false
+        button.text = getString(R.string.hide_as_tasks_continue_countdown, left)
+        cancelHideCountdown()
+        val tick = object : Runnable {
+            override fun run() {
+                left--
+                if (left > 0) {
+                    button.text = getString(R.string.hide_as_tasks_continue_countdown, left)
+                    countdownHandler.postDelayed(this, 1_000)
+                } else {
+                    hideCountdown = null
+                    button.text = getString(R.string.hide_as_tasks_continue)
+                    button.isEnabled = true
+                }
+            }
+        }
+        hideCountdown = tick
+        countdownHandler.postDelayed(tick, 1_000)
+    }
+
+    private fun confirmHideFinal() {
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.hide_as_tasks_final_title)
+            .setMessage(R.string.hide_as_tasks_final_message)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.hide_as_tasks_final_confirm) { _, _ -> requirePin(GatedAction.HIDE_ON) }
+            .show()
+    }
+
+    /**
+     * Turning it off: one short confirm, then the User PIN, then the switch.
+     * No PIN is asked when none is set (a hide from before the PIN was
+     * required), so the way back always works.
+     */
+    private fun confirmShow() {
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.show_sentinel_confirm_title)
+            .setMessage(R.string.show_sentinel_confirm_message)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.show_sentinel_confirm) { _, _ -> requirePin(GatedAction.HIDE_OFF) }
+            .show()
+    }
+
+    /**
+     * The last step before the switch: a dialog that can't be dismissed says
+     * Sentinel will close. OK runs the switch and closes Sentinel's task.
+     *
+     * It comes first because the switch can end the screen under the user:
+     * when Sentinel was opened from its own icon, disabling that launcher
+     * entry makes Android 11 and later finish the whole task, with no dialog
+     * to show afterwards. Asking first ends the toggle in a known state
+     * whichever icon started it. Cancelling earlier, or never getting here,
+     * leaves the icon and the setting as they were.
+     */
+    private fun confirmClosing(hidden: Boolean) {
+        MaterialAlertDialogBuilder(requireContext())
+            .setMessage(if (hidden) R.string.disguise_closing_hidden else R.string.disguise_closing_shown)
+            .setCancelable(false)
+            .setPositiveButton(R.string.disguise_closing_ok) { _, _ -> switchAndClose(hidden) }
+            .show()
+    }
+
+    /**
+     * Runs the switch off the main thread, then closes Sentinel's whole task.
+     * If the switch fails nothing changed and Sentinel stays open. Closing the
+     * task doesn't stop Tor or end the process.
+     */
+    private fun switchAndClose(hidden: Boolean) {
+        val host = requireActivity()
+        val coordinator = disguiseCoordinatorProvider()
+        settingsScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    coordinator.setHidden(hidden)
+                } catch (e: Exception) {
+                    Timber.e(e, "Hide as Tasks: switch failed")
+                    DisguiseController.Result.FAILED
+                }
+            }
+            if (result == DisguiseController.Result.FAILED) {
+                if (isAdded) Toast.makeText(requireContext(), R.string.disguise_switch_failed, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            if (isAdded) findPreference<CheckBoxPreference>("hideAsTasks")?.isChecked = hidden
+            // The system may already have finished the screens; closing again is harmless.
+            taskCloser(host)
         }
     }
 
@@ -1110,6 +1303,7 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         const val TAG_PIN_GATE = "lock_screen_pin_gate"
         const val REQUEST_KEY_PIN_GATE = "lock_screen_pin_gate_result"
         const val TAG_EXPLORER_OPTIONS = "explorer_options"
+        const val HIDE_COUNTDOWN_MS = 5_000L
     }
 }
 

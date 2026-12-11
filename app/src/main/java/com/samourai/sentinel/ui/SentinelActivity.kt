@@ -18,6 +18,7 @@ import com.samourai.sentinel.ui.fragments.AddNewPubKeyBottomSheet
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.views.applyScreenshotPolicy
 import com.samourai.sentinel.ui.views.hasShowingLockScreen
+import com.samourai.sentinel.ui.views.screenshotsBlocked
 import com.samourai.sentinel.ui.views.swipeLayout.SwipeBackLayout
 import com.samourai.sentinel.ui.views.swipeLayout.app.SwipeBackActivityBase
 import com.samourai.sentinel.ui.views.swipeLayout.app.SwipeBackActivityHelper
@@ -55,14 +56,14 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
      * process died. That activity used to read the PIN-encrypted
      * payloads (Home's "Could not load collections", #300), export
      * the still-empty in-memory list (#289), or crash on a null
-     * collection (#291) before MainActivity's lock ever ran.
+     * collection (#291) before EntryActivity's lock ever ran.
      * Subclasses implement [onCreateAdmitted], which is not called
      * until this process has been admitted.
      */
     final override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (shouldBounceUnadmittedSession(accessFactory.isSessionAdmitted)) {
-            startActivity(Intent(this, MainActivity::class.java).apply {
+            startActivity(Intent(this, EntryActivity::class.java).apply {
                 // #528: CLEAR_TASK is ignored unless NEW_TASK is set too.
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK or Intent.FLAG_ACTIVITY_NEW_TASK)
             })
@@ -118,7 +119,7 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
         // window. A showing pad keeps the flag until it leaves; its
         // own teardown puts the window back to the setting.
         if (!hasShowingLockScreen()) {
-            window.applyScreenshotPolicy(prefsUtil.displaySecure == true)
+            window.applyScreenshotPolicy(screenshotsBlocked(prefsUtil.displaySecure, prefsUtil.hideAsTasks))
         }
         onAdmittedResume()
     }
@@ -139,7 +140,7 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
     private fun lockInPlace() {
         if (relocking) return
         relocking = true
-        startActivity(MainActivity.relockIntent(this))
+        startActivity(EntryActivity.relockIntent(this))
     }
 
     /**
@@ -149,7 +150,7 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
      * refreshes the timestamp; the wall still applies in full after
      * real inactivity, and every onResume still enforces it.
      *
-     * MainActivity is a plain AppCompatActivity - not a
+     * EntryActivity is a plain AppCompatActivity - not a
      * SentinelActivity - so this can never fire on the lock pad
      * itself. updatePin() touches only the timestamp: never
      * sessionAdmitted, never the payload key.

@@ -67,6 +67,7 @@ class WalletEraseTest {
             noBackupDir = app.noBackupFilesDir,
             prefsUtil = prefs,
             eraseStoredRows = { events += "rows" },
+            erasePayloadFiles = { eraseWalletPayloadFiles(app.filesDir) },
             clearDojo = { events += "dojo" },
             resetCollections = {
                 // reset() persists, so by now nothing encrypted may be left

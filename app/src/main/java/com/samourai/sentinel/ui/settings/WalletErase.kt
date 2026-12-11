@@ -3,41 +3,12 @@ package com.samourai.sentinel.ui.settings
 import com.samourai.sentinel.core.access.AccessFactory
 import com.samourai.sentinel.core.access.KeystoreSealMarker
 import com.samourai.sentinel.core.access.SealMarker
-import com.samourai.sentinel.data.db.appWalletPayloads
 import com.samourai.sentinel.ui.dojo.CommunityDojoCache
 import com.samourai.sentinel.ui.dojo.PayNymCache
+import com.samourai.sentinel.data.db.appWalletPayloads
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import timber.log.Timber
 import java.io.File
-
-/**
- * #298: deletes every on-disk copy of every payload under app_wallet:
- * primary, rotated .bak and any staged .tmp, for all four stores
- * (collections, dojo, utxo.meta, fee).
- *
- * Every payload write rotates the previous file to <name>.bak, so
- * before this, a wipe left collections.payload.bak holding the real
- * xpubs encrypted under the old PIN, plus fee.payload.bak and
- * utxo.meta.payload.bak - recoverable by anyone who later learns the
- * old PIN or pulls the files out of a device backup. The Dojo leg is
- * already owned by clearDojo()'s #208 deleteAll; the sweep includes
- * the dojo payload again because absent files count as gone.
- *
- * Failures are logged, not propagated: the data is already gone
- * logically at this point, and a failed delete must not turn a
- * completed wipe into a reported error.
- */
-internal fun erasePayloadFiles(filesDir: File) {
-    appWalletPayloads(filesDir).forEach { record ->
-        try {
-            if (!record.deleteAll()) {
-                Timber.w("Erase: copies of ${record.name} remain on disk")
-            }
-        } catch (e: Exception) {
-            Timber.e(e, "Erase: could not delete payload ${record.name}")
-        }
-    }
-}
 
 /**
  * The wipe behind Settings > Erase, and behind the lock screen's erase
@@ -47,6 +18,7 @@ internal fun erasePayloadFiles(filesDir: File) {
  * those stores supplies them.
  *
  * @param eraseStoredRows removes the Room rows.
+ * @param erasePayloadFiles deletes the payload files, primary, .bak and .tmp.
  * @param clearDojo disconnects the Dojo and deletes its stored payload.
  * @param resetCollections resets the in-memory collections and UTXO notes.
  */
@@ -55,6 +27,8 @@ internal fun eraseWalletData(
     noBackupDir: File,
     prefsUtil: PrefsUtil,
     eraseStoredRows: () -> Unit,
+    /** Deletes every on-disk copy of the payload files (`erasePayloadFiles`). */
+    erasePayloadFiles: () -> Unit,
     clearDojo: () -> Unit,
     resetCollections: () -> Unit,
     marker: SealMarker = KeystoreSealMarker(),
@@ -84,7 +58,7 @@ internal fun eraseWalletData(
     // cannot leave encrypted files with no PIN
     // (which keeps the app locked). The second
     // pass below catches later empty writes.
-    erasePayloadFiles(payloadFilesDir)
+    erasePayloadFiles()
     prefsUtil.clearAll()
     marker.clear()
     // Clear the PIN state BEFORE reset() so the
@@ -101,5 +75,29 @@ internal fun eraseWalletData(
     // primary, and by now there is none. What
     // reappears is the cleared state with nothing
     // behind it.
-    erasePayloadFiles(payloadFilesDir)
+    erasePayloadFiles()
+}
+
+/**
+ * #298: deletes every on-disk copy of every payload under app_wallet:
+ * primary, rotated .bak and any staged .tmp, for all four stores
+ * (collections, dojo, utxo.meta, fee). Same deletes as the Settings
+ * fragment's own `erasePayloadFiles`, which stays where it is so a change
+ * to it on another branch still applies; the lock screen erase has no
+ * fragment, so it uses this one.
+ *
+ * Failures are logged, not propagated: the data is already gone
+ * logically at this point, and a failed delete must not turn a
+ * completed wipe into a reported error.
+ */
+internal fun eraseWalletPayloadFiles(filesDir: File) {
+    appWalletPayloads(filesDir).forEach { record ->
+        try {
+            if (!record.deleteAll()) {
+                Timber.w("Erase: copies of ${record.name} remain on disk")
+            }
+        } catch (e: Exception) {
+            Timber.e(e, "Erase: could not delete payload ${record.name}")
+        }
+    }
 }

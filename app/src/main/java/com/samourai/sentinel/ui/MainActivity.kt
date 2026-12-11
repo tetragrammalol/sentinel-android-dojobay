@@ -21,6 +21,7 @@ import com.samourai.sentinel.data.repository.FeeRepository
 import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.home.HomeActivity
 import com.samourai.sentinel.ui.settings.eraseWalletData
+import com.samourai.sentinel.ui.settings.eraseWalletPayloadFiles
 import com.samourai.sentinel.util.UtxoMetaUtil
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.views.KdfProgressOverlay
@@ -191,6 +192,7 @@ class MainActivity : AppCompatActivity() {
                         payloadFilesDir = filesDir,
                         noBackupDir = noBackupDir,
                         prefsUtil = prefsUtil,
+                        erasePayloadFiles = { eraseWalletPayloadFiles(filesDir) },
                         eraseStoredRows = {
                             // A database that cannot be opened holds nothing
                             // readable; the rest of the erase must still run.

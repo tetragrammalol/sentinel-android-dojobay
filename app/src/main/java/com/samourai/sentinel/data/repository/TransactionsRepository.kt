@@ -820,6 +820,7 @@ class TransactionsRepository {
             // inside the gap.
             if (indexesProven) {
                 applyProvenIndexes(collectionId, pendingIndexes)
+                markProvenRoundSeen(collectionId, appliedPubs.map { it.first })
             }
         }
     }
@@ -835,10 +836,19 @@ class TransactionsRepository {
      * address, and that privacy loss cannot be undone, while an advance
      * past the restore gap only needs a larger gap on restore. An advance
      * of more than [INDEX_JUMP_FLAG_LIMIT] is therefore applied and then
-     * announced through [IndexJumpNotice], so the user can see it. The
-     * first fetch after an import starts from the import's initial
-     * counters and is expected to jump, so it raises no notice. Log lines
-     * name the pub's position, never its key.
+     * announced through [IndexJumpNotice], so the user can see it.
+     *
+     * "First fetch" is a persisted per-pub flag ([PubKeyModel.provenRoundSeen]),
+     * not a guess from the counters: a wallet that stays at its import
+     * counters and later jumps still gets the notice. The first proven round
+     * of a pub sets the flag, even when the answer carries no counters.
+     *
+     * A counter answer outside 0..[MAX_DERIVATION_INDEX] cannot be a BIP32
+     * index, so it is not applied and the refusal is announced (unless it is
+     * the pub's first proven round). An applied answer above
+     * [INDEX_SANITY_LIMIT] is announced whatever the jump, because a restore
+     * would have to search that far. Log lines name the pub's position,
+     * never its key.
      */
     internal fun applyProvenIndexes(collectionId: String, pending: List<Triple<String, Int, Int>>) {
         if (pending.isEmpty()) return
@@ -851,13 +861,26 @@ class TransactionsRepository {
             collection.pubs.forEachIndexed { pubPosition, pub ->
                 if (pub.pubKey != pubKey) return@forEachIndexed
                 synchronized(pub) {
-                    val firstFetch = pub.account_index == IMPORT_ACCOUNT_INDEX &&
-                        pub.change_index <= IMPORT_CHANGE_INDEX
-                    val account = maxOf(pub.account_index, accIndex)
-                    val change = maxOf(pub.change_index, changeIndex)
+                    val firstFetch = pub.provenRoundSeen != true
+                    if (firstFetch) {
+                        pub.provenRoundSeen = true
+                        changed = true
+                    }
+                    val accountOk = accIndex in 0..MAX_DERIVATION_INDEX
+                    val changeOk = changeIndex in 0..MAX_DERIVATION_INDEX
+                    if (!accountOk || !changeOk) {
+                        if (!firstFetch) jumped = true
+                        Timber.w(
+                            "fetchFromServer: pub $pubPosition in $collectionId answered a counter " +
+                                "outside the derivation index range; not applied"
+                        )
+                    }
+                    val account = if (accountOk) maxOf(pub.account_index, accIndex) else pub.account_index
+                    val change = if (changeOk) maxOf(pub.change_index, changeIndex) else pub.change_index
                     val bigJump = account.toLong() - pub.account_index > INDEX_JUMP_FLAG_LIMIT ||
                         change.toLong() - pub.change_index > INDEX_JUMP_FLAG_LIMIT
-                    if (bigJump && !firstFetch) {
+                    val farAhead = account > INDEX_SANITY_LIMIT || change > INDEX_SANITY_LIMIT
+                    if ((bigJump || farAhead) && !firstFetch) {
                         jumped = true
                         Timber.w(
                             "fetchFromServer: counters of pub $pubPosition in $collectionId " +
@@ -884,6 +907,28 @@ class TransactionsRepository {
     }
 
     /**
+     * #769: records that each of [pubKeys] completed a proven round, so a
+     * later jump is announced even when the pub's answers carried no
+     * counters. Written only when a flag changes.
+     */
+    internal fun markProvenRoundSeen(collectionId: String, pubKeys: List<String>) {
+        val collection = collectionRepository.findById(collectionId) ?: return
+        var changed = false
+        for (pubKey in pubKeys) {
+            for (pub in collection.pubs) {
+                if (pub.pubKey != pubKey) continue
+                synchronized(pub) {
+                    if (pub.provenRoundSeen != true) {
+                        pub.provenRoundSeen = true
+                        changed = true
+                    }
+                }
+            }
+        }
+        if (changed) collectionRepository.update(collection)
+    }
+
+    /**
      * #769: how far a counter may advance in one round before the user is
      * told. The receive walk itself gives up at 100 indexes
      * (RECEIVE_WALK_CEILING); a single round leaping further than that is
@@ -893,9 +938,19 @@ class TransactionsRepository {
     private companion object {
         const val INDEX_JUMP_FLAG_LIMIT = 100
 
-        /** The counters a fresh import starts from (AddNewPubKeyBottomSheet). */
-        const val IMPORT_ACCOUNT_INDEX = 0
-        const val IMPORT_CHANGE_INDEX = 1
+        /**
+         * The highest non-hardened BIP32 index (2^31 - 1). A counter above
+         * it, or below 0, cannot name an address and is not applied.
+         */
+        const val MAX_DERIVATION_INDEX = Int.MAX_VALUE - 1
+
+        /**
+         * A counter above this is announced even when the round's advance is
+         * small. Far beyond any wallet in normal use, so an honest answer
+         * never reaches it, while a restore from seed would have to search
+         * that far to find the funds.
+         */
+        const val INDEX_SANITY_LIMIT = 1_000_000
     }
 
     /**

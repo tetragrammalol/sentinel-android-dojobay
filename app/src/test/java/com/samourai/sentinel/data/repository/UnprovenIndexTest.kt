@@ -277,6 +277,7 @@ class UnprovenIndexTest {
     @Test(timeout = 60_000)
     fun `an advance of exactly the receive gap applies without a notice`() {
         val collection = seed(Pub(XPUB_A, 5, 7))
+        seenProvenRound()
         server.dispatcher = answering(XPUB_A to Answer(5 + 100, 7 + 100))
 
         val result = runBlocking { repo.fetchFromServer(collection.id) }
@@ -294,6 +295,7 @@ class UnprovenIndexTest {
     @Test(timeout = 60_000)
     fun `a proven jump past the receive gap applies at once and raises a notice`() {
         val collection = seed(Pub(XPUB_A, 5, 7))
+        seenProvenRound()
         server.dispatcher = answering(XPUB_A to Answer(5 + 101, 7 + 1))
 
         runBlocking { repo.fetchFromServer(collection.id) }
@@ -311,6 +313,7 @@ class UnprovenIndexTest {
     @Test(timeout = 60_000)
     fun `a change counter jump alone raises the notice`() {
         val collection = seed(Pub(XPUB_A, 5, 7))
+        seenProvenRound()
         server.dispatcher = answering(XPUB_A to Answer(5 + 1, 7 + 101))
 
         runBlocking { repo.fetchFromServer(collection.id) }
@@ -354,34 +357,155 @@ class UnprovenIndexTest {
     }
 
     /**
-     * The "first fetch" test is the import's own starting point: the
-     * account counter at 0 and the change counter at 0 or 1. Any other
-     * stored counters make a jump a real anomaly.
+     * L1: "first fetch" is the persisted per-pub flag, not the counters. A
+     * wallet that stayed at its import counters through earlier rounds and
+     * later gets a far answer still raises the notice.
      */
     @Test(timeout = 60_000)
-    fun `only the import's starting counters count as a first fetch`() {
-        val starts = listOf(Pub(XPUB_A, 0, 0), Pub(XPUB_A, 0, 1))
-        for (start in starts) {
-            val first = seed(start)
-            server.dispatcher = answering(XPUB_A to Answer(300, 301))
-            runBlocking { repo.fetchFromServer(first.id) }
-            assertCounters(first, XPUB_A, 300, 301)
-            assertFalse("no notice from ${start.change}", IndexJumpNotice.consume(first.id))
+    fun `a wallet still at its import counters raises the notice on a later jump`() {
+        val collection = seed(Pub(XPUB_A, 0, 1))
+        server.dispatcher = answering(XPUB_A to Answer(0, 1))
+        runBlocking { repo.fetchFromServer(collection.id) }
+        runBlocking { repo.fetchFromServer(collection.id) }
+        assertFalse(IndexJumpNotice.consume(collection.id))
+        assertEquals(true, collections().findById(collection.id)!!.pubs[0].provenRoundSeen)
+
+        server.dispatcher = answering(XPUB_A to Answer(5000, 5001))
+        runBlocking { repo.fetchFromServer(collection.id) }
+
+        assertCounters(collection, XPUB_A, 5000, 5001)
+        assertTrue(IndexJumpNotice.consume(collection.id))
+    }
+
+    /** A counter that moved past the import values on the very first round is still a first fetch. */
+    @Test(timeout = 60_000)
+    fun `the counters no longer decide what a first fetch is`() {
+        val collection = seed(Pub(XPUB_A, 5, 7))
+        server.dispatcher = answering(XPUB_A to Answer(5 + 300, 7))
+        runBlocking { repo.fetchFromServer(collection.id) }
+        assertCounters(collection, XPUB_A, 5 + 300, 7)
+        assertFalse(IndexJumpNotice.consume(collection.id))
+
+        server.dispatcher = answering(XPUB_A to Answer(5 + 600, 7))
+        runBlocking { repo.fetchFromServer(collection.id) }
+        assertTrue(IndexJumpNotice.consume(collection.id))
+    }
+
+    /** L1: the flag survives a restart, and stored data without the field reads as "not seen". */
+    @Test(timeout = 60_000)
+    fun `the proven round flag is persisted and absent data reads as not seen`() {
+        runBlocking { collections().read() }
+        val collection = seed(Pub(XPUB_A, 0, 1))
+        runBlocking { collections().syncNow() }
+        assertEquals(false, reloadedPub(collection, XPUB_A).provenRoundSeen ?: false)
+
+        server.dispatcher = answering(XPUB_A to Answer(0, 1))
+        runBlocking { repo.fetchFromServer(collection.id) }
+
+        val deadline = System.currentTimeMillis() + 15_000
+        while (reloadedPub(collection, XPUB_A).provenRoundSeen != true &&
+            System.currentTimeMillis() < deadline
+        ) {
+            Thread.sleep(50)
         }
-        val notFirst = listOf(Pub(XPUB_A, 1, 1), Pub(XPUB_A, 0, 2))
-        for (start in notFirst) {
-            val later = seed(start)
-            server.dispatcher = answering(XPUB_A to Answer(300, 301))
-            runBlocking { repo.fetchFromServer(later.id) }
-            assertCounters(later, XPUB_A, 300, 301)
-            assertTrue("notice from ${start.account}/${start.change}", IndexJumpNotice.consume(later.id))
-        }
+        assertEquals(true, reloadedPub(collection, XPUB_A).provenRoundSeen)
+
+        // a payload written before the field existed has no provenRoundSeen key
+        val legacy = com.samourai.sentinel.helpers.gson.fromJson(
+            """{"pubKey":"xpub-a","label":"a","account_index":0,"change_index":1}""",
+            PubKeyModel::class.java,
+        )
+        assertTrue(legacy.provenRoundSeen != true)
+    }
+
+    /**
+     * L2: an answer that cannot be a BIP32 index is not applied, so it can
+     * never pin the counter at Int.MAX_VALUE, and the refusal is announced.
+     */
+    @Test(timeout = 60_000)
+    fun `an impossible counter answer is not applied and is announced`() {
+        val collection = seed(Pub(XPUB_A, 5, 7))
+        seenProvenRound()
+        server.dispatcher = answering(XPUB_A to Answer(Int.MAX_VALUE, -1))
+
+        runBlocking { repo.fetchFromServer(collection.id) }
+
+        assertCounters(collection, XPUB_A, 5, 7)
+        assertTrue(IndexJumpNotice.consume(collection.id))
+        // an honest answer afterwards still applies
+        server.dispatcher = answering(XPUB_A to Answer(9, 12))
+        runBlocking { repo.fetchFromServer(collection.id) }
+        assertCounters(collection, XPUB_A, 9, 12)
+    }
+
+    @Test(timeout = 60_000)
+    fun `a negative counter answer alone is refused and announced`() {
+        val collection = seed(Pub(XPUB_A, 5, 7))
+        seenProvenRound()
+        server.dispatcher = answering(XPUB_A to Answer(6, -1))
+
+        runBlocking { repo.fetchFromServer(collection.id) }
+
+        assertCounters(collection, XPUB_A, 6, 7)
+        assertTrue(IndexJumpNotice.consume(collection.id))
+
+        // and a negative account answer on its own
+        server.dispatcher = answering(XPUB_A to Answer(-1, 8))
+        runBlocking { repo.fetchFromServer(collection.id) }
+
+        assertCounters(collection, XPUB_A, 6, 8)
+        assertTrue(IndexJumpNotice.consume(collection.id))
+    }
+
+    /**
+     * A proven round whose answer carries no counters still marks the pub as
+     * seen, so a later far answer raises the notice.
+     */
+    @Test(timeout = 60_000)
+    fun `a proven round without counters still ends the first fetch`() {
+        val collection = seed(Pub(XPUB_A, 0, 1))
+        server.dispatcher = answering(XPUB_A to Answer(null, null))
+        runBlocking { repo.fetchFromServer(collection.id) }
+        assertEquals(true, collections().findById(collection.id)!!.pubs[0].provenRoundSeen)
+
+        server.dispatcher = answering(XPUB_A to Answer(5000, 5001))
+        runBlocking { repo.fetchFromServer(collection.id) }
+
+        assertCounters(collection, XPUB_A, 5000, 5001)
+        assertTrue(IndexJumpNotice.consume(collection.id))
+    }
+
+    @Test(timeout = 60_000)
+    fun `the highest usable derivation index is still applied`() {
+        val collection = seed(Pub(XPUB_A, Int.MAX_VALUE - 2, 7))
+        seenProvenRound()
+        server.dispatcher = answering(XPUB_A to Answer(Int.MAX_VALUE - 1, 7))
+        runBlocking { repo.fetchFromServer(collection.id) }
+        assertCounters(collection, XPUB_A, Int.MAX_VALUE - 1, 7)
+    }
+
+    /** L2: a counter far beyond normal use is announced even when the step is small. */
+    @Test(timeout = 60_000)
+    fun `a counter above the sanity limit raises the notice on a small step`() {
+        val collection = seed(Pub(XPUB_A, 1_000_000, 7))
+        seenProvenRound()
+        server.dispatcher = answering(XPUB_A to Answer(1_000_001, 7))
+        runBlocking { repo.fetchFromServer(collection.id) }
+        assertCounters(collection, XPUB_A, 1_000_001, 7)
+        assertTrue(IndexJumpNotice.consume(collection.id))
+
+        val atLimit = seed(Pub(XPUB_B, 999_999, 7))
+        seenProvenRound()
+        server.dispatcher = answering(XPUB_B to Answer(1_000_000, 7))
+        runBlocking { repo.fetchFromServer(atLimit.id) }
+        assertFalse(IndexJumpNotice.consume(atLimit.id))
     }
 
     /** A notice names its own collection, not another one. */
     @Test(timeout = 60_000)
     fun `a notice is raised for the collection that jumped only`() {
         val jumper = seed(Pub(XPUB_A, 5, 7))
+        seenProvenRound()
         val other = seed(Pub(XPUB_B, 5, 7))
         server.dispatcher = answering(XPUB_A to Answer(5 + 200, 7), XPUB_B to Answer(6, 8))
 
@@ -396,6 +520,7 @@ class UnprovenIndexTest {
     @Test(timeout = 60_000)
     fun `an unproven round with a far answer raises no notice`() {
         val collection = seed(Pub(XPUB_A, 5, 7))
+        seenProvenRound()
         server.dispatcher = answering(XPUB_A to Answer(5 + 300, 7 + 300, withTxs = false))
 
         runBlocking { repo.fetchFromServer(collection.id) }
@@ -543,6 +668,13 @@ class UnprovenIndexTest {
         assertEquals("change_index of $key", change, pub.change_index)
     }
 
+    /** Marks every stored pub as having completed a proven round already. */
+    private fun seenProvenRound() {
+        for (collection in collections().collectionsSnapshot()) {
+            for (pub in collection.pubs) pub.provenRoundSeen = true
+        }
+    }
+
     private fun reloadedPub(collection: PubKeyCollection, key: String): PubKeyModel {
         val fresh = CollectionRepository()
         runBlocking { fresh.read() }
@@ -594,7 +726,7 @@ class UnprovenIndexTest {
         }
         return """
             {"info":{"latest_block":{"hash":"tip","height":100,"time":1700000000},"fees":null},
-            "addresses":[{"address":"$key",$counters,"final_balance":100,"n_tx":1}],
+            "addresses":[{"address":"$key",${if (counters.isEmpty()) "" else "$counters,"}"final_balance":100,"n_tx":1}],
             "txs":$txs,
             "wallet":{"final_balance":100},
             "unspent_outputs":$utxos}

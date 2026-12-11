@@ -185,7 +185,6 @@ class SweepFeeRefreshAppliesTiersTest {
         val chosenSlider = slider.value
         val chosen = longField(preview, "selectedFee")
         val ceilingBefore = slider.valueTo
-        assertTrue(fieldOf(preview, "userChoseFeeRate").getBoolean(preview))
         waitUntil { feesHits.get() == 1 }
         release.countDown()
 

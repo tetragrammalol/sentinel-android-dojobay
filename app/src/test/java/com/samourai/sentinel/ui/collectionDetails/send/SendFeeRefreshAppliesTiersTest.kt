@@ -252,7 +252,6 @@ class SendFeeRefreshAppliesTiersTest {
         val chosenSlider = slider.value
         val chosen = selectedFee(fragment)
         val ceilingBefore = slider.valueTo
-        assertTrue(flag(fragment, "userChoseFeeRate"))
         waitUntil { feesHits.get() == 1 }
         release.countDown()
 

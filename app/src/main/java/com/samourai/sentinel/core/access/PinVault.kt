@@ -240,6 +240,40 @@ class PinVault(
         }
     }
 
+    /**
+     * Writes [plain] back for one payload. If the payload changed since it
+     * was read, reads it again once (with the kept key, since the session
+     * key is already cleared) and tries again; a second change fails the
+     * removal, which restores protection.
+     */
+    private fun removeProtection(
+        record: PayloadRecord,
+        raw: String,
+        plain: String,
+        key: ByteArray?,
+        pin: String?,
+    ) {
+        try {
+            record.writeForPinRemoval(raw, plain)
+        } catch (e: PayloadChangedException) {
+            val again = record.readRaw() ?: return
+            record.writeForPinRemoval(again, plainOf(again, key, pin))
+        }
+    }
+
+    private fun plainOf(raw: String, key: ByteArray?, pin: String?): String = when {
+        PayloadCipher.isModern(raw) -> PayloadCipher.decrypt(
+            raw,
+            key ?: throw IllegalStateException("No data key to read the payload"),
+        )
+        isLegacyOpenSslPayload(raw) -> AESUtil.decryptSHA256(
+            raw,
+            CharSequenceX(pin ?: throw IllegalStateException("No PIN to read the payload")),
+            AESUtil.DefaultPBKDF2HMACSHA256Iterations,
+        )
+        else -> raw
+    }
+
     fun disable(pin: String, records: List<PayloadRecord>): Boolean {
         if (unlock(pin, records) != UnlockResult.Success) {
             return false
@@ -282,40 +316,6 @@ class PinVault(
             upgradeExisting(records)
             false
         }
-    }
-
-    /**
-     * Writes [plain] back for one payload. If the payload changed since it
-     * was read, reads it again once (with the kept key, since the session
-     * key is already cleared) and tries again; a second change fails the
-     * removal, which restores protection.
-     */
-    private fun removeProtection(
-        record: PayloadRecord,
-        raw: String,
-        plain: String,
-        key: ByteArray?,
-        pin: String?,
-    ) {
-        try {
-            record.writeForPinRemoval(raw, plain)
-        } catch (e: PayloadChangedException) {
-            val again = record.readRaw() ?: return
-            record.writeForPinRemoval(again, plainOf(again, key, pin))
-        }
-    }
-
-    private fun plainOf(raw: String, key: ByteArray?, pin: String?): String = when {
-        PayloadCipher.isModern(raw) -> PayloadCipher.decrypt(
-            raw,
-            key ?: throw IllegalStateException("No data key to read the payload"),
-        )
-        isLegacyOpenSslPayload(raw) -> AESUtil.decryptSHA256(
-            raw,
-            CharSequenceX(pin ?: throw IllegalStateException("No PIN to read the payload")),
-            AESUtil.DefaultPBKDF2HMACSHA256Iterations,
-        )
-        else -> raw
     }
 
     private fun install(pin: String, dek: ByteArray) {

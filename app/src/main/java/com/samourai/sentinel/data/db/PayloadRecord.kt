@@ -9,9 +9,9 @@ import com.samourai.wallet.crypto.AESUtil
 import com.samourai.wallet.util.CharSequenceX
 import timber.log.Timber
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -58,6 +58,18 @@ class PayloadRecord internal constructor(
             fileLocks.computeIfAbsent(target.absolutePath) { ReentrantLock() }
 
         private const val SUFFIX = ".payload"
+
+        /**
+         * #786: marker file in the payload folder. It exists while the
+         * payloads are protected (PIN enabled or migrated) and is removed
+         * only by PIN removal and by Erase. It is the durable signal that
+         * the format floor uses when the primary and its siblings give no
+         * answer, and it does not depend on the saved settings.
+         */
+        internal const val PROTECTED_MARKER = ".protected"
+
+        private const val MARK_PREVIOUS = '1'.code
+        private const val MARK_CURRENT = '2'.code
 
         private const val RANK_PLAIN = 0
         private const val RANK_PREVIOUS = 1
@@ -242,7 +254,12 @@ class PayloadRecord internal constructor(
         }
     }
 
-    /** Lowest format a recovery copy may have, from the files on disk. */
+    /**
+     * Lowest format a recovery copy may have, and the lowest format a write
+     * may have, from what is on disk. A protected primary decides on its own.
+     * Otherwise the protection marker and the other payloads in the folder
+     * set the floor, so a blank or damaged primary does not lower it.
+     */
     private fun protectionFloor(): Int {
         val primary = try {
             if (file.isFile) file.readText() else ""
@@ -250,20 +267,84 @@ class PayloadRecord internal constructor(
             ""
         }
         val primaryRank = if (primary.isBlank()) RANK_PLAIN else rankOf(primary)
-        if (primaryRank > RANK_PLAIN) return primaryRank
-        val siblings = file.parentFile
-            ?.listFiles { f -> f.isFile && f.name.endsWith(SUFFIX) && f.name != name }
-            .orEmpty()
-        var floor = RANK_PLAIN
-        for (sibling in siblings) {
-            val rank = try {
-                rankOf(sibling.readText())
-            } catch (e: IOException) {
-                RANK_PLAIN
+        val marked = markedRank()
+        var floor = primaryRank
+        if (primaryRank == RANK_PLAIN) {
+            floor = marked
+            if (floor < RANK_CURRENT) {
+                val siblings = file.parentFile
+                    ?.listFiles { f -> f.isFile && f.name.endsWith(SUFFIX) && f.name != name }
+                    .orEmpty()
+                for (sibling in siblings) {
+                    val rank = try {
+                        rankOf(sibling.readText())
+                    } catch (e: IOException) {
+                        RANK_PLAIN
+                    }
+                    if (rank > floor) floor = rank
+                }
             }
-            if (rank > floor) floor = rank
+        }
+        if (floor > marked) {
+            // Existing installs have no marker yet: it is derived from what
+            // is on disk, so no protection they have today is lost.
+            markProtectedQuietly(floor)
         }
         return floor
+    }
+
+    private val markerFile: File
+        get() = File(file.absoluteFile.parentFile, PROTECTED_MARKER)
+
+    /** Format rank recorded in the marker: 0 when there is none, 1 previous format, 2 current. */
+    internal fun markedRank(): Int {
+        val marker = markerFile
+        if (!marker.isFile) return RANK_PLAIN
+        return try {
+            when (marker.readBytes().firstOrNull()?.toInt()) {
+                MARK_PREVIOUS -> RANK_PREVIOUS
+                else -> RANK_CURRENT
+            }
+        } catch (e: IOException) {
+            // Present but unreadable: treat it as the strongest signal.
+            RANK_CURRENT
+        }
+    }
+
+    /**
+     * Records that the payloads are protected in at least format [rank]
+     * (previous or current) and syncs the marker file. Never
+     * lowers an existing mark. Throws [IOException] when that could not be done.
+     */
+    internal fun markProtected(rank: Int = RANK_CURRENT) {
+        if (rank <= RANK_PLAIN || markedRank() >= rank) return
+        val marker = markerFile
+        marker.parentFile?.mkdirs()
+        FileOutputStream(marker).use { it.write(if (rank == RANK_CURRENT) MARK_CURRENT else MARK_PREVIOUS) }
+        // The folder entry is made durable by the folder sync that follows
+        // the rename in rewriteProtected; a marker that is lost is derived again.
+        io.syncFile(marker)
+    }
+
+    /** [markProtected], for callers that must not fail because the marker could not be written. */
+    internal fun markProtectedQuietly(rank: Int = RANK_CURRENT) {
+        try {
+            markProtected(rank)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w(e, "Could not record that the payloads are protected")
+        }
+    }
+
+    /** Removes the protection marker. Returns true when it is gone. */
+    internal fun clearProtectionMarker(): Boolean {
+        val marker = markerFile
+        if (!marker.exists()) return true
+        io.delete(marker)
+        if (marker.exists()) return false
+        syncFolder()
+        return true
     }
 
     /**
@@ -292,66 +373,97 @@ class PayloadRecord internal constructor(
      * passes false so the previous ciphertext is not left beside the
      * plaintext file.
      *
-     * #786: without the data key, plaintext is never written over a primary
-     * that is encrypted on disk, whatever the in-memory PIN state says (it
-     * is empty before the lock screen). Only PIN removal, which decrypts
-     * every payload first, passes [removingProtection].
+     * #786: without the data key, plaintext is never written while the
+     * payloads are protected on disk: not over an encrypted primary, and
+     * not when the primary is blank but the folder is marked protected or
+     * holds another protected payload. In-memory PIN state is empty before
+     * the lock screen, so the decision uses what is on disk. PIN removal
+     * writes through [writeForPinRemoval] instead.
      */
-    fun writeToFile(value: String, keepBackup: Boolean = true, removingProtection: Boolean = false) {
+    fun writeToFile(value: String, keepBackup: Boolean = true) {
         // Serialize all writers to the same file. Without this, two
         // concurrent writers share the fixed-name tmp file: one rename
         // consumes it and the other's fallback copy then crashes with
         // NoSuchFileException (seen post-update on fee.payload).
         lockFor(file).withLock {
             val encrypted = encrypt(value)
-            if (!removingProtection && rankOf(encrypted) == RANK_PLAIN && primaryIsProtected()) {
+            if (rankOf(encrypted) == RANK_PLAIN && protectionFloor() > RANK_PLAIN) {
                 throw PayloadReadException(
                     "Refusing to write $name unprotected over an encrypted payload"
                 )
             }
-
-            if (!file.parentFile.exists()) {
-                file.parentFile.mkdirs()
+            persistLocked(encrypted, keepBackup)
+            if (rankOf(encrypted) == RANK_CURRENT) {
+                markProtectedQuietly(RANK_CURRENT)
             }
+        }
+    }
 
-            // Preserve the current good payload before we touch anything.
-            if (keepBackup && file.exists() && file.length() > 0) {
-                try {
-                    file.copyTo(backupFile, overwrite = true)
-                } catch (e: Exception) {
-                    Timber.e(e, "Could not refresh backup for $name")
-                }
-            }
+    /**
+     * #786: PIN removal. Replaces the primary with [plain] only when it
+     * still holds [expectedRaw], the bytes [plain] was read from, checked
+     * under the file lock. If a newer write landed, nothing is replaced and
+     * [PayloadChangedException] is thrown so the caller can read again.
+     * The previous ciphertext is not kept as `.bak`.
+     */
+    internal fun writeForPinRemoval(expectedRaw: String, plain: String) {
+        lockFor(file).withLock {
+            fault(RewriteStep.STAGE_WRITE)
+            checkUnchanged(expectedRaw)
+            persistLocked(plain, keepBackup = false)
+        }
+    }
 
+    /** Writes [encrypted] (already in its final form). The caller holds the file lock. */
+    private fun persistLocked(encrypted: String, keepBackup: Boolean) {
+        if (!file.parentFile.exists()) {
+            file.parentFile.mkdirs()
+        }
+
+        // Preserve the current good payload before we touch anything.
+        if (keepBackup && file.exists() && file.length() > 0) {
             try {
-                tempFile.writeText(encrypted)
-
-                // Verify the temp file is readable before we let it replace the original.
-                if (tempFile.readText() != encrypted) {
-                    throw PayloadReadException("Verification of staged write for $name failed")
-                }
-
-                if (!tempFile.renameTo(file)) {
-                    // renameTo can fail across some filesystems; fall back to
-                    // a copy. The tmp file legitimately no longer exists only
-                    // if another (now serialized) writer consumed it.
-                    if (tempFile.exists()) {
-                        tempFile.copyTo(file, overwrite = true)
-                        tempFile.delete()
-                    } else if (!file.exists()) {
-                        throw PayloadReadException(
-                            "Unable to write $name: staging file vanished"
-                        )
-                    }
-                }
-                if (!keepBackup) {
-                    backupFile.delete()
-                }
+                file.copyTo(backupFile, overwrite = true)
             } catch (e: Exception) {
-                tempFile.delete()
-                if (e is PayloadReadException) throw e
-                throw PayloadReadException("Unable to write $name", e)
+                Timber.e(e, "Could not refresh backup for $name")
             }
+        }
+
+        try {
+            tempFile.writeText(encrypted)
+            // Keeps a power cut from leaving a truncated primary. A
+            // filesystem that rejects the sync must not stop ordinary writes.
+            try {
+                io.syncFile(tempFile)
+            } catch (e: IOException) {
+                Timber.w(e, "Could not sync the staged write of $name")
+            }
+
+            // Verify the temp file is readable before we let it replace the original.
+            if (tempFile.readText() != encrypted) {
+                throw PayloadReadException("Verification of staged write for $name failed")
+            }
+
+            if (!tempFile.renameTo(file)) {
+                // renameTo can fail across some filesystems; fall back to
+                // a copy. The tmp file legitimately no longer exists only
+                // if another (now serialized) writer consumed it.
+                if (tempFile.exists()) {
+                    tempFile.copyTo(file, overwrite = true)
+                    tempFile.delete()
+                } else if (!file.exists()) {
+                    throw PayloadReadException(
+                        "Unable to write $name: staging file vanished"
+                    )
+                }
+            }
+            if (!keepBackup) {
+                backupFile.delete()
+            }
+        } catch (e: Exception) {
+            tempFile.delete()
+            if (e is PayloadReadException) throw e
+            throw PayloadReadException("Unable to write $name", e)
         }
     }
 
@@ -400,14 +512,17 @@ class PayloadRecord internal constructor(
                 FileOutputStream(tempFile).use { out ->
                     out.write(encrypted.toByteArray(Charsets.UTF_8))
                     out.flush()
-                    out.fd.sync()
                 }
+                io.syncFile(tempFile)
                 fault(RewriteStep.STAGE_VERIFY)
                 val staged = tempFile.readText()
                 if (staged != encrypted || decrypt(staged) != value) {
                     throw PayloadReadException("Verification of staged rewrite for $name failed")
                 }
                 checkUnchanged(expectedRaw)
+                // Before the first protected primary exists, so every
+                // protected era has the marker.
+                markProtected()
                 fault(RewriteStep.REPLACE)
                 if (!io.rename(tempFile, file)) {
                     throw PayloadReadException("Unable to replace $name")
@@ -453,21 +568,15 @@ class PayloadRecord internal constructor(
         }
     }
 
-    private fun primaryIsProtected(): Boolean {
-        return try {
-            file.isFile && file.length() > 0 && rankOf(file.readText()) > RANK_PLAIN
-        } catch (e: IOException) {
-            false
-        }
-    }
-
     /** Syncs the folder entry (rename or unlink). False when it could not be confirmed. */
     private fun syncFolder(): Boolean {
         val dir = file.absoluteFile.parentFile ?: return false
         return try {
             io.syncDirectory(dir)
             true
-        } catch (e: IOException) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
             Timber.w(e, "Could not sync the folder of $name")
             false
         }
@@ -526,8 +635,7 @@ class PayloadRecord internal constructor(
                 if (backupFile.exists() && !isCurrentFormat(backupFile)) {
                     // The live file may come from a rewrite whose folder
                     // sync did not complete: make it durable first.
-                    FileInputStream(file).use { it.fd.sync() }
-                    if (syncFolder()) {
+                    if (syncLiveFile() && syncFolder()) {
                         removeBackup()
                         syncFolder()
                     }
@@ -538,6 +646,18 @@ class PayloadRecord internal constructor(
                 Timber.w(e, "Could not remove leftovers of $name")
             }
             return !tempFile.exists() && !hasUnprotectedBackup()
+        }
+    }
+
+    private fun syncLiveFile(): Boolean {
+        return try {
+            io.syncFile(file)
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w(e, "Could not sync $name")
+            false
         }
     }
 

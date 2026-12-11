@@ -2,8 +2,6 @@ package com.samourai.sentinel.data.db
 
 import java.io.File
 import java.io.IOException
-import java.nio.channels.FileChannel
-import java.nio.file.StandardOpenOption
 import java.util.Collections
 
 /**
@@ -47,12 +45,34 @@ internal class TestPayloadRecordIo : PayloadRecordIo {
         return result
     }
 
+    /** A non-null value is thrown from the folder sync, in place of the real one. */
+    @Volatile
+    var directorySyncFailure: Exception? = null
+
+    /** A non-null value is thrown from every file sync, in place of the real one. */
+    @Volatile
+    var fileSyncFailure: Exception? = null
+
+    override fun syncFile(file: File) {
+        fileSyncFailure?.let {
+            events.add("sync file ${file.name} failed")
+            throw it
+        }
+        events.add("sync file ${file.name}")
+        super.syncFile(file)
+    }
+
     override fun syncDirectory(dir: File) {
+        directorySyncFailure?.let {
+            events.add("sync folder failed")
+            throw it
+        }
         if (failDirectorySync) {
             events.add("sync folder failed")
             throw IOException("fsync: I/O error")
         }
-        FileChannel.open(dir.toPath(), StandardOpenOption.READ).use { it.force(true) }
+        // The same code the app runs on Android 8 and later.
+        DirectorySyncer(33, OsDirectorySyncOps).sync(dir)
         events.add("sync folder")
     }
 
@@ -61,6 +81,8 @@ internal class TestPayloadRecordIo : PayloadRecordIo {
         renameOverride = null
         deleteOverride = null
         failDirectorySync = false
+        directorySyncFailure = null
+        fileSyncFailure = null
         events.clear()
     }
 }

@@ -5,9 +5,11 @@ import com.samourai.sentinel.data.db.PayloadCipher
 import com.samourai.sentinel.data.db.PayloadRecord
 import com.samourai.sentinel.data.db.isLegacyOpenSslPayload
 import com.samourai.sentinel.ui.utils.PrefsUtil
+import com.samourai.wallet.crypto.AESUtil
 import com.samourai.wallet.crypto.AesGcm
 import com.samourai.wallet.crypto.Argon2Kdf
 import com.samourai.wallet.crypto.AuthTagException
+import com.samourai.wallet.util.CharSequenceX
 import org.bouncycastle.util.encoders.Base64
 import org.json.JSONObject
 import com.samourai.sentinel.helpers.JsonSource
@@ -210,6 +212,9 @@ class PinVault(
                 Timber.w(e, "Current payload %s did not open", record.name)
                 return Upgrade.FAILED
             }
+            // Existing installs get the protection marker here, from the
+            // payload that just opened with the data key.
+            record.markProtectedQuietly()
             if (!record.dropUnprotectedLeftovers()) {
                 Timber.w("Leftover copy of %s not removed yet", record.name)
             }
@@ -239,18 +244,13 @@ class PinVault(
         if (unlock(pin, records) != UnlockResult.Success) {
             return false
         }
-        val plains = ArrayList<Pair<PayloadRecord, String>>()
+        // #786: each payload is read under its file lock together with the
+        // exact bytes it came from, so a write that lands before the
+        // plaintext goes back is noticed instead of overwritten.
+        val reads = ArrayList<Pair<PayloadRecord, Pair<String, String>>>()
         for (record in records) {
-            if (!record.file.exists() || record.file.length() == 0L) {
-                continue
-            }
-            val raw = record.file.readText()
-            val plain = if (PayloadCipher.isModern(raw) || isLegacyOpenSslPayload(raw)) {
-                record.decrypt(raw)
-            } else {
-                raw
-            }
-            plains.add(record to plain)
+            val raw = record.readRaw() ?: continue
+            reads.add(record to (raw to plainOf(raw, access.dataKey, access.pin)))
         }
         val keep = access.dataKey?.copyOf()
         val savedPin = access.pin
@@ -258,8 +258,15 @@ class PinVault(
         access.pin = null
         access.setPinProtected(false)
         return try {
-            for ((record, plain) in plains) {
-                record.writeToFile(plain, keepBackup = false, removingProtection = true)
+            // The marker goes first: a stop partway leaves PIN data in
+            // place, and the next unlock marks the payloads again.
+            for (record in records) {
+                if (!record.clearProtectionMarker()) {
+                    throw IllegalStateException("Could not clear the protection marker")
+                }
+            }
+            for ((record, read) in reads) {
+                removeProtection(record, read.first, read.second, keep, savedPin)
             }
             store.pinHash = ""
             store.pinKeyMaterial = ""
@@ -275,6 +282,40 @@ class PinVault(
             upgradeExisting(records)
             false
         }
+    }
+
+    /**
+     * Writes [plain] back for one payload. If the payload changed since it
+     * was read, reads it again once (with the kept key, since the session
+     * key is already cleared) and tries again; a second change fails the
+     * removal, which restores protection.
+     */
+    private fun removeProtection(
+        record: PayloadRecord,
+        raw: String,
+        plain: String,
+        key: ByteArray?,
+        pin: String?,
+    ) {
+        try {
+            record.writeForPinRemoval(raw, plain)
+        } catch (e: PayloadChangedException) {
+            val again = record.readRaw() ?: return
+            record.writeForPinRemoval(again, plainOf(again, key, pin))
+        }
+    }
+
+    private fun plainOf(raw: String, key: ByteArray?, pin: String?): String = when {
+        PayloadCipher.isModern(raw) -> PayloadCipher.decrypt(
+            raw,
+            key ?: throw IllegalStateException("No data key to read the payload"),
+        )
+        isLegacyOpenSslPayload(raw) -> AESUtil.decryptSHA256(
+            raw,
+            CharSequenceX(pin ?: throw IllegalStateException("No PIN to read the payload")),
+            AESUtil.DefaultPBKDF2HMACSHA256Iterations,
+        )
+        else -> raw
     }
 
     private fun install(pin: String, dek: ByteArray) {

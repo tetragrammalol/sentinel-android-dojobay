@@ -1,14 +1,17 @@
 package com.samourai.sentinel.data.db
 
+import android.annotation.SuppressLint
 import android.os.Build
-import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import androidx.annotation.RequiresApi
 import java.io.File
+import java.io.FileDescriptor
+import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption
+import java.util.concurrent.CancellationException
 
 /**
  * #786: the file operations of a protected rewrite that tests need to fail
@@ -26,19 +29,59 @@ internal interface PayloadRecordIo {
     fun delete(file: File): Boolean = file.delete()
 
     /**
+     * Forces the contents of [file] to the medium (fsync). Throws
+     * [IOException] when that could not be confirmed.
+     */
+    fun syncFile(file: File) {
+        FileOutputStream(file, true).use { it.fd.sync() }
+    }
+
+    /**
      * Makes renames and unlinks inside [dir] durable (fsync of the folder).
      * Throws [IOException] when that could not be confirmed.
      */
     fun syncDirectory(dir: File)
 }
 
-internal object PlatformPayloadRecordIo : PayloadRecordIo {
+/** The three calls of the folder sync on Android 7.x, so the error mapping can be tested. */
+internal interface DirectorySyncOps {
+    fun open(path: String): FileDescriptor
+    fun fsync(fd: FileDescriptor)
+    fun close(fd: FileDescriptor)
+}
 
-    override fun syncDirectory(dir: File) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            syncWithChannel(dir)
-        } else {
-            syncWithOs(dir)
+internal object OsDirectorySyncOps : DirectorySyncOps {
+    override fun open(path: String): FileDescriptor = Os.open(path, OsConstants.O_RDONLY, 0)
+    override fun fsync(fd: FileDescriptor) = Os.fsync(fd)
+    override fun close(fd: FileDescriptor) = Os.close(fd)
+}
+
+/**
+ * Folder sync. Every failure, including a runtime exception from an
+ * unusual filesystem or vendor library, is reported as [IOException] so the
+ * caller keeps its `.bak` instead of failing. Errors are not caught.
+ */
+internal class DirectorySyncer(
+    private val sdkInt: Int,
+    private val ops: DirectorySyncOps,
+) {
+
+    // The API level arrives as a value so tests can drive both paths; the
+    // channel path is only taken from API 26 on.
+    @SuppressLint("NewApi")
+    fun sync(dir: File) {
+        try {
+            if (sdkInt >= Build.VERSION_CODES.O) {
+                syncWithChannel(dir)
+            } else {
+                syncWithOs(dir)
+            }
+        } catch (e: IOException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw IOException("Could not sync ${dir.name}", e)
         }
     }
 
@@ -49,15 +92,18 @@ internal object PlatformPayloadRecordIo : PayloadRecordIo {
     }
 
     private fun syncWithOs(dir: File) {
+        val fd = ops.open(dir.absolutePath)
         try {
-            val fd = Os.open(dir.absolutePath, OsConstants.O_RDONLY, 0)
-            try {
-                Os.fsync(fd)
-            } finally {
-                Os.close(fd)
-            }
-        } catch (e: ErrnoException) {
-            throw IOException("Could not sync ${dir.name}", e)
+            ops.fsync(fd)
+        } finally {
+            ops.close(fd)
         }
+    }
+}
+
+internal object PlatformPayloadRecordIo : PayloadRecordIo {
+
+    override fun syncDirectory(dir: File) {
+        DirectorySyncer(Build.VERSION.SDK_INT, OsDirectorySyncOps).sync(dir)
     }
 }

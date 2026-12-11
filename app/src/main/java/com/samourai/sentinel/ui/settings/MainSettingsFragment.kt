@@ -45,6 +45,7 @@ import com.samourai.sentinel.tor.SentinelTorManager
 import com.samourai.sentinel.ui.SentinelActivity
 import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.dojo.PubKeyRescanner
+import com.samourai.sentinel.ui.dojo.gapprobe.GapProbeDialogs
 import com.samourai.sentinel.ui.collectionDetails.send.RecentlyPaidOwnAddresses
 import com.samourai.sentinel.ui.home.HomeActivity
 import com.samourai.sentinel.ui.home.fiatDisabledPreference
@@ -385,6 +386,18 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                         requireActivity() as SentinelActivity,
                         collections.flatMap { it.pubs },
                         collections.map { it.id }
+                    )
+                    true
+                }
+
+        findPreference<Preference>("gapProbe")
+                ?.setOnPreferenceClickListener {
+                    // No collection context here, so the same picker the
+                    // collection All tab uses: every xpub, ypub and zpub
+                    // account the app knows about.
+                    GapProbeDialogs.pickAndRun(
+                        requireActivity() as SentinelActivity,
+                        GapProbeDialogs.targetsFrom(collectionRepository.collectionsSnapshot())
                     )
                     true
                 }

@@ -3,6 +3,13 @@ package com.samourai.sentinel.ui.collectionDetails.transactions
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.widget.Toast
+import androidx.lifecycle.lifecycleScope
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.samourai.sentinel.data.PubKeyModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.Menu
@@ -32,6 +39,19 @@ import com.samourai.sentinel.ui.dojo.PubKeyRescanner
 import com.samourai.sentinel.ui.utils.showFloatingSnackBar
 import com.samourai.sentinel.ui.utxos.UtxosActivity
 import com.samourai.sentinel.util.BalanceDisplayFormatter
+import com.samourai.sentinel.ui.dojo.gapprobe.ChainGap
+import com.samourai.sentinel.ui.dojo.gapprobe.FoundBeyondAddress
+import com.samourai.sentinel.ui.dojo.gapprobe.FoundBeyondStore
+import com.samourai.sentinel.ui.dojo.gapprobe.FoundReadHealth
+import com.samourai.sentinel.ui.dojo.gapprobe.gapReportClip
+import com.samourai.sentinel.ui.dojo.gapprobe.GapProbeDialogs
+import com.samourai.sentinel.ui.dojo.gapprobe.chainGaps
+import com.samourai.sentinel.ui.dojo.gapprobe.gapMenuTitle
+import com.samourai.sentinel.ui.dojo.gapprobe.GAP_REPORT_KEY_WARNING
+import com.samourai.sentinel.ui.dojo.gapprobe.gapReportText
+import com.samourai.sentinel.ui.dojo.gapprobe.isProbeable
+import com.samourai.sentinel.ui.dojo.gapprobe.liveFor
+import com.samourai.sentinel.ui.dojo.gapprobe.neededLookahead
 import com.samourai.sentinel.util.BalanceDisplayMode
 import com.samourai.sentinel.util.MonetaryUtil
 import com.samourai.sentinel.util.figuresFor
@@ -44,6 +64,7 @@ class TransactionsFragment : Fragment() {
     private lateinit var fiatBalanceLiveData: LiveData<String>
     private lateinit var balanceLiveData: LiveData<Long>
     private val transactionsViewModel: TransactionsViewModel by viewModels()
+    private var watchingFound = false
     private lateinit var collection: PubKeyCollection
     private val monetaryUtil: MonetaryUtil by inject(MonetaryUtil::class.java)
     private var _binding: FragmentTransactionsBinding? = null
@@ -98,6 +119,10 @@ class TransactionsFragment : Fragment() {
      */
     private fun initViewModel() {
         transactionsViewModel.setCollection(collection)
+        if (!watchingFound) {
+            watchingFound = true
+            watchFoundAddresses()
+        }
 
         // #284: tab pages are children of THIS fragment. Hosting them on
         // the activity (the #181 bug) lets the pager bind a page before
@@ -365,6 +390,7 @@ class TransactionsFragment : Fragment() {
                 rebuildPager()
             }
             setUpToolBar()
+            activity?.invalidateOptionsMenu()
         }
     }
 
@@ -400,6 +426,108 @@ class TransactionsFragment : Fragment() {
         super.onCreateOptionsMenu(menu, inflater)
     }
 
+    /** Gap probe: the selected account, or null on the All tab. */
+    private fun selectedPub(): PubKeyModel? {
+        val position = indexPubSelected.value ?: 0
+        return if (position >= 1) collection.pubs.getOrNull(position - 1) else null
+    }
+
+    /** Accounts the gap warning applies to: the selected one, or all on the All tab. */
+    private fun gapsByPub(): List<Pair<PubKeyModel, List<ChainGap>>> {
+        val entries = foundEntries
+        val pubs = selectedPub()?.let { listOf(it) } ?: collection.pubs
+        return pubs.mapNotNull { pub ->
+            chainGaps(pub, liveFor(entries, collection.id, pub)).takeIf { it.isNotEmpty() }?.let { pub to it }
+        }
+    }
+
+    override fun onPrepareOptionsMenu(menu: Menu) {
+        super.onPrepareOptionsMenu(menu)
+        val warning = menu.findItem(R.id.collection_details_gap_warning) ?: return
+        val gaps = if (::collection.isInitialized) gapsByPub() else emptyList()
+        warning.isVisible = gaps.isNotEmpty()
+        if (gaps.isNotEmpty()) {
+            warning.title = gapMenuTitle(gaps.maxOf { neededLookahead(it.second) })
+        }
+        menu.findItem(R.id.collection_details_gap_forget)?.isVisible =
+            ::collection.isInitialized && storedFoundInScope().isNotEmpty()
+        menu.findItem(R.id.collection_details_gap_probe)?.isVisible =
+            ::collection.isInitialized && collection.pubs.any { isProbeable(it) }
+    }
+
+    /** Stored found addresses of the selected account, or of the whole collection on the All tab. */
+    private fun storedFoundInScope(): List<FoundBeyondAddress> {
+        val pubKeys = (selectedPub()?.let { listOf(it) } ?: collection.pubs).map { it.pubKey }.toSet()
+        return foundEntries.filter { it.collectionId == collection.id && it.pubKey in pubKeys }
+    }
+
+    private fun forgetFoundAddresses() {
+        val pubs = selectedPub()?.let { listOf(it) } ?: collection.pubs
+        GapProbeDialogs.confirmForget(
+            requireActivity() as SentinelActivity,
+            collection.id,
+            pubs,
+            storedFoundInScope().size,
+        )
+    }
+
+    private fun startGapProbe() {
+        val activity = requireActivity() as SentinelActivity
+        val selected = selectedPub()
+        if (selected != null) {
+            GapProbeDialogs.confirmAndRun(activity, selected, collection.id)
+            return
+        }
+        GapProbeDialogs.pickAndRun(activity, GapProbeDialogs.targetsFrom(listOf(collection)))
+    }
+
+    private fun showGapReport() {
+        // One report per account, so on the All tab each key stays with
+        // its own numbers. Copy and Share send only this text; the
+        // warning about the public key stays on the screen.
+        val shown = gapsByPub()
+        val text = shown.joinToString("\n\n") { (pub, gaps) -> gapReportText(pub, gaps) }
+        if (text.isEmpty()) return
+        // A failed read of the found addresses on the last refresh is said
+        // on screen only; the copied report is for the operator.
+        val unavailable = shown.any { (pub, _) -> FoundReadHealth.isUnavailable(collection.id, pub.pubKey) }
+        val notice = if (unavailable) getString(R.string.gap_found_unavailable) + "\n\n" else ""
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(getString(R.string.gap_probe_menu))
+            .setMessage(notice + GAP_REPORT_KEY_WARNING + "\n\n" + text)
+            .setPositiveButton(getString(R.string.gap_report_copy)) { _, _ ->
+                val clipboard = requireContext().getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                    as android.content.ClipboardManager
+                clipboard.setPrimaryClip(gapReportClip(text))
+                Toast.makeText(requireContext(), getString(R.string.gap_report_copied), Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton(getString(R.string.gap_report_share)) { _, _ ->
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, text)
+                }
+                startActivity(Intent.createChooser(send, null))
+            }
+            .setNegativeButton(getString(R.string.cancel), null)
+            .show()
+    }
+
+    private var foundEntries: List<FoundBeyondAddress> = emptyList()
+
+    /** Re-checks the warning item whenever the stored found addresses change. */
+    private fun watchFoundAddresses() {
+        viewLifecycleOwner.lifecycleScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                try { FoundBeyondStore.shared.load(); true } catch (e: Exception) { false }
+            }
+            if (!ok) return@launch
+            FoundBeyondStore.shared.entries.collect {
+                foundEntries = it
+                activity?.invalidateOptionsMenu()
+            }
+        }
+    }
+
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
 
         if (item.itemId == R.id.collection_details_transaction_edit_option) {
@@ -413,6 +541,18 @@ class TransactionsFragment : Fragment() {
                 putExtra("collection", collection.id)
                 putExtra("indexPub", indexPubSelected.value)
             }, EDIT_REQUEST_ID)
+            return true
+        }
+        if (item.itemId == R.id.collection_details_gap_probe) {
+            startGapProbe()
+            return true
+        }
+        if (item.itemId == R.id.collection_details_gap_warning) {
+            showGapReport()
+            return true
+        }
+        if (item.itemId == R.id.collection_details_gap_forget) {
+            forgetFoundAddresses()
             return true
         }
         if (item.itemId == R.id.collection_details_transaction_rescan) {

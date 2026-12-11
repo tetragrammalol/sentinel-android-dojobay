@@ -88,6 +88,8 @@
     <string name="please_wait">Please wait...</string>
     <string name="wallet_restored_ko">Error restoring wallet.</string>
 
+    <string name="index_jump_notice" translatable="false">The Dojo reports many more used addresses than this wallet had recorded. Receive and change addresses moved forward to match. If you restore this wallet from seed elsewhere, use a larger address gap.</string>
+
     <string name="address_used_previously">This receive address has been used previously.</string>
 
     <string name="scan">Scan</string>
@@ -402,6 +404,8 @@
     <string name="fee_freshness_stale" translatable="false">Fee estimates are %1$s old. Check the mempool, or set a custom fee.</string>
     <string name="fee_freshness_unknown" translatable="false">Fee estimates may be out of date. Check the mempool, or set a custom fee.</string>
     <string name="fee_freshness_defaults" translatable="false">No fee estimates from your Dojo yet - these are defaults. Set a custom fee if the mempool is busy.</string>
+    <!-- #784 L2: shown next to the fee rate when refreshed estimates moved the slider after the screen was laid out. -->
+    <string name="fee_updated_to_current_estimate" translatable="false">Fee updated to the current estimate</string>
     <string name="change_is_dust">The change from this transaction is a dust amount. Try again and either modify the spend amount or spend the entire balance.</string>
 
 

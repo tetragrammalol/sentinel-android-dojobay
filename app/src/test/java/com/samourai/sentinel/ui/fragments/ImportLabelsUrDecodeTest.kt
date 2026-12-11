@@ -104,6 +104,44 @@ class ImportLabelsUrDecodeTest {
         assertNull(labelsFromUR(result))
     }
 
+    /**
+     * A real hummingbird UR whose decodeFromRegistry is replaced, so a
+     * test can tell whether labelsFromUR reached the library.
+     */
+    private class CountingUr(cbor: ByteArray) : UR(RegistryType.BYTES, cbor) {
+        var decodeCalls = 0
+        override fun decodeFromRegistry(): Any? {
+            decodeCalls++
+            return super.decodeFromRegistry()
+        }
+    }
+
+    private fun resultOf(ur: UR) = URDecoder.Result(ResultType.SUCCESS, ur, null)
+
+    @Test
+    fun `a bytes UR with empty CBOR is refused before the library decodes it`() {
+        // The empty-payload guard returns null before decodeFromRegistry
+        // runs. Without it the library throws IndexOutOfBoundsException,
+        // which the catch below also turns into null, so only the call
+        // count tells the two apart.
+        val ur = CountingUr(ByteArray(0))
+        assertEquals(0, ur.cborBytes.size)
+        assertNull(labelsFromUR(resultOf(ur)))
+        assertEquals("decodeFromRegistry was called", 0, ur.decodeCalls)
+    }
+
+    @Test
+    fun `an IndexOutOfBoundsException from the library decode is refused as null`() {
+        // A non-empty payload, so the empty-payload guard does not apply,
+        // and the library decode throws the IndexOutOfBoundsException that
+        // hummingbird raises for an empty CBOR list. The catch must turn
+        // it into null.
+        val ur = object : UR(RegistryType.BYTES, cborBytes(jsonl.toByteArray(Charsets.UTF_8))) {
+            override fun decodeFromRegistry(): Any? = throw IndexOutOfBoundsException("Index 0 out of bounds for length 0")
+        }
+        assertNull(labelsFromUR(resultOf(ur)))
+    }
+
     @Test
     fun `a bytes UR holding a labels JSONL line decodes to it`() {
         val result = frame(RegistryType.BYTES, cborBytes(jsonl.toByteArray(Charsets.UTF_8)))

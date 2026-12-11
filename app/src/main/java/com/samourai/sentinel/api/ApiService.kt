@@ -982,8 +982,18 @@ open class ApiService {
                         // today, but if the at-interceptor ever lands in one aimed
                         // elsewhere, the token must not follow the request off the
                         // configured endpoint.
+                        // #709: url is the endpoint captured when this client
+                        // was built. A re-pair between the build and this
+                        // interceptor running (a call queued behind others)
+                        // would attach the new Dojo's token to a request still
+                        // aimed at the old one, so the request must also
+                        // target the endpoint configured now.
                         if (!token.isNullOrEmpty() && SentinelState.isDojoEnabled() &&
-                            TokenAuthenticator.isDojoTarget(url, original.url)) {
+                            TokenAuthenticator.isDojoTarget(url, original.url) &&
+                            TokenAuthenticator.isDojoTarget(
+                                runCatching { apiService?.getAPIUrl() ?: url }.getOrNull(),
+                                original.url
+                            )) {
                             val url = original.url.newBuilder()
                                 // Drop any stale token before adding the fresh one,
                                 // otherwise a retried request carries both.

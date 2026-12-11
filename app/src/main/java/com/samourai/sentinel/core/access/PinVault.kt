@@ -166,8 +166,16 @@ class PinVault(
 
     /**
      * Rewrite payload files that are still plaintext or in the previous
-     * format. Returns false when a previous-format file could not be read,
-     * leaving it in place.
+     * format. Returns false when a previous-format file could not be read
+     * or rewritten, leaving it in place.
+     *
+     * #786: the rewrite never keeps the replaced file as `.bak`
+     * ([PayloadRecord.rewriteProtected]), and for a payload that is already
+     * current, a plaintext or previous-format `.bak` left by an earlier
+     * version is removed once the live file has opened
+     * ([PayloadRecord.dropUnprotectedLeftovers]). That cleanup does not
+     * change the return value: a leftover that could not be removed is
+     * logged and tried again on the next unlock.
      */
     fun upgradeExisting(records: List<PayloadRecord>): Boolean {
         var complete = true
@@ -189,6 +197,10 @@ class PinVault(
                 } catch (e: Exception) {
                     Timber.w(e, "Current payload %s did not open", record.name)
                     complete = false
+                    continue
+                }
+                if (!record.dropUnprotectedLeftovers()) {
+                    Timber.w("Leftover copy of %s not removed yet", record.name)
                 }
                 continue
             }
@@ -200,11 +212,9 @@ class PinVault(
                 continue
             }
             try {
-                record.writeToFile(plain)
-                val written = record.decrypt(record.file.readText())
-                if (written != plain) {
-                    complete = false
-                }
+                // Verifies the replacement before the old bytes go, and
+                // drops the old .bak only after that (keepBackup=false).
+                record.rewriteProtected(plain)
             } catch (e: Exception) {
                 Timber.w(e, "Could not rewrite %s", record.name)
                 complete = false

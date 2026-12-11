@@ -9,6 +9,7 @@ import com.samourai.wallet.crypto.AESUtil
 import com.samourai.wallet.util.CharSequenceX
 import timber.log.Timber
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -40,6 +41,30 @@ class PayloadRecord(private val location: String, val name: String) {
 
         private fun lockFor(target: File): ReentrantLock =
             fileLocks.computeIfAbsent(target.absolutePath) { ReentrantLock() }
+
+        /**
+         * Test-only fault injection for [rewriteProtected] and
+         * [dropUnprotectedLeftovers]. Called with the step that is about to
+         * run, so a test can throw there to model a failed disk operation or
+         * an abrupt stop. Always null outside tests.
+         */
+        @Volatile
+        internal var faultHookForTest: ((RewriteStep, File) -> Unit)? = null
+    }
+
+    /** Steps of a protected rewrite, in order. */
+    internal enum class RewriteStep {
+        STAGE_WRITE,
+        STAGE_VERIFY,
+        REPLACE,
+        REPLACE_VERIFY,
+        DROP_BACKUP,
+        SWEEP_TEMP,
+        SWEEP_BACKUP,
+    }
+
+    private fun fault(step: RewriteStep) {
+        faultHookForTest?.invoke(step, file)
     }
 
     val file = File("${this.location}${File.separatorChar}$name")
@@ -233,6 +258,128 @@ class PayloadRecord(private val location: String, val name: String) {
                 if (e is PayloadReadException) throw e
                 throw PayloadReadException("Unable to write $name", e)
             }
+        }
+    }
+
+    /**
+     * #786: rewrite used when a PIN is enabled or a previous format is
+     * migrated to the current one (keepBackup=false).
+     *
+     * The file being replaced is plaintext or the previous format, so it
+     * is never copied to `.bak`. The order keeps one readable copy at
+     * every point:
+     *
+     * 1. Stage the encrypted bytes in `.tmp` and prove they decrypt back
+     *    to [value] with the unlocked data key.
+     * 2. Rename `.tmp` over the primary. This is atomic, and there is no
+     *    copy fallback, so a failed rename leaves the old primary as it was.
+     * 3. Prove the primary now decrypts to [value].
+     * 4. Only then remove `.bak` (it may hold the old plaintext or
+     *    previous-format bytes) and any stale `.tmp`.
+     *
+     * A failure in steps 1 to 3 throws [PayloadReadException] and leaves
+     * `.bak` untouched. A failure to remove `.bak` in step 4 is logged and
+     * retried by [dropUnprotectedLeftovers] on the next unlock.
+     *
+     * Ordinary writes keep using [writeToFile] and its `.bak` rotation.
+     */
+    fun rewriteProtected(value: String) {
+        lockFor(file).withLock {
+            val encrypted = encrypt(value)
+            if (!PayloadCipher.isModern(encrypted)) {
+                throw PayloadReadException("Refusing to rewrite $name without the data key")
+            }
+            try {
+                file.parentFile?.mkdirs()
+                fault(RewriteStep.STAGE_WRITE)
+                tempFile.writeText(encrypted)
+                fault(RewriteStep.STAGE_VERIFY)
+                val staged = tempFile.readText()
+                if (staged != encrypted || decrypt(staged) != value) {
+                    throw PayloadReadException("Verification of staged rewrite for $name failed")
+                }
+                fault(RewriteStep.REPLACE)
+                if (!tempFile.renameTo(file)) {
+                    throw PayloadReadException("Unable to replace $name")
+                }
+            } catch (e: Exception) {
+                tempFile.delete()
+                if (e is PayloadReadException) throw e
+                throw PayloadReadException("Unable to rewrite $name", e)
+            }
+            val written = try {
+                fault(RewriteStep.REPLACE_VERIFY)
+                decrypt(file.readText())
+            } catch (e: Exception) {
+                throw PayloadReadException("Rewritten $name could not be read back", e)
+            }
+            if (written != value) {
+                throw PayloadReadException("Rewritten $name did not read back")
+            }
+            try {
+                fault(RewriteStep.DROP_BACKUP)
+                if (backupFile.exists() && !backupFile.delete()) {
+                    Timber.w("Could not remove the previous backup of $name")
+                }
+                tempFile.delete()
+            } catch (e: IOException) {
+                Timber.w(e, "Could not remove the previous backup of $name")
+            } catch (e: SecurityException) {
+                Timber.w(e, "Could not remove the previous backup of $name")
+            }
+        }
+    }
+
+    /**
+     * #786: removes copies that earlier versions could leave beside a
+     * protected payload: a `.bak` that is plaintext or in the previous
+     * format (PIN enable and migration used to rotate the unprotected file
+     * into `.bak`), and any stale `.tmp`.
+     *
+     * Runs only after the live file has been proven to decrypt with the
+     * unlocked data key, so it never removes the only readable copy. A
+     * `.bak` already in the current format is kept: it is the normal
+     * recovery copy. Safe to call on every unlock; once nothing is left it
+     * only checks that `.bak` and `.tmp` are absent or current.
+     *
+     * Returns true when no unprotected leftover remains.
+     */
+    fun dropUnprotectedLeftovers(): Boolean {
+        lockFor(file).withLock {
+            if (!backupFile.exists() && !tempFile.exists()) return true
+            val liveReadable = try {
+                file.isFile && file.length() > 0 && file.readText().let {
+                    PayloadCipher.isModern(it) && decrypt(it).isNotEmpty()
+                }
+            } catch (e: Exception) {
+                false
+            }
+            if (!liveReadable) {
+                // The leftover may be the only readable copy.
+                return false
+            }
+            try {
+                fault(RewriteStep.SWEEP_TEMP)
+                // .tmp is never read; the lock means no write is staging it.
+                if (tempFile.exists()) tempFile.delete()
+                fault(RewriteStep.SWEEP_BACKUP)
+                if (backupFile.exists() && !isCurrentFormat(backupFile)) {
+                    backupFile.delete()
+                }
+            } catch (e: IOException) {
+                Timber.w(e, "Could not remove leftovers of $name")
+            } catch (e: SecurityException) {
+                Timber.w(e, "Could not remove leftovers of $name")
+            }
+            return !tempFile.exists() && !(backupFile.exists() && !isCurrentFormat(backupFile))
+        }
+    }
+
+    private fun isCurrentFormat(target: File): Boolean {
+        return try {
+            PayloadCipher.isModern(target.readText())
+        } catch (e: IOException) {
+            false
         }
     }
 

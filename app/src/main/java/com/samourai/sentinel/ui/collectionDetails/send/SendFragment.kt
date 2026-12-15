@@ -134,7 +134,8 @@ class SendFragment : Fragment() {
     private val broadcastScreen = ScreenLatch()
 
     // #706: the Compose tap has started a review that is not open yet.
-    // It opens when the diagram has painted and the QR frames are built.
+    // It opens when the diagram has painted and the QR outcome is ready:
+    // animated frames, or (#785) the oversized-QR file-export fallback.
     private var reviewPending = false
     private var diagramLanded = false
     private var qrLanded = false
@@ -582,8 +583,9 @@ class SendFragment : Fragment() {
 
     /**
      * #706: open the review once the diagram has painted and the QR
-     * frames are built, so the bar is up from the tap until the screen
-     * is there - not behind it while the screen is still empty.
+     * outcome is ready, so the bar is up from the tap until the screen
+     * is there. #785: exceeding the QR frame cap is also a completed QR
+     * outcome; the review opens with file export instead of animation.
      */
     private fun openReviewWhenReady() {
         if (!reviewPending || !diagramLanded || !qrLanded) return
@@ -1999,11 +2001,19 @@ class SendFragment : Fragment() {
      */
     private var qrJob: Job? = null
 
-    /** #706: cancel the QR build and empty the card. */
+    /** #706/#785: cancel the QR build and reset the whole QR card. */
     private fun cancelQr() {
         qrJob?.cancel()
         qrJob = null
-        _fragmentSpendBinding?.fragmentBroadcastTx?.psbtQRCode?.clear()
+        val sheet = _fragmentSpendBinding?.fragmentBroadcastTx ?: return
+        sheet.psbtQRCode.apply {
+            clear()
+            visibility = VISIBLE
+        }
+        sheet.qrError.apply {
+            text = ""
+            visibility = GONE
+        }
     }
 
     /**
@@ -2041,9 +2051,9 @@ class SendFragment : Fragment() {
         bytes != null && viewModel.getPsbtBytes()?.contentEquals(bytes) == true
 
     /**
-     * #706: the QR could not be built - too large to animate, or the
-     * encode failed. The review does not open without its QR: the bar
-     * comes down, the snapshot is dropped and the form says so.
+     * #706/#785: an actual decode/encode failure still fails closed.
+     * Unlike the frame-cap fallback, no QR outcome is available to review:
+     * the bar comes down, the snapshot is dropped and the form says so.
      */
     private fun failReview() {
         if (!reviewPending) return
@@ -2053,6 +2063,32 @@ class SendFragment : Fragment() {
         viewModel.clearReviewedPsbt()
         unsignedScreen.tryClose()
         toast(R.string.send_qr_failed)
+    }
+
+    /**
+     * #785: route the renderer's two failure kinds differently. Exceeding
+     * the frame cap says nothing is wrong with the reviewed PSBT, so keep
+     * its exact bytes, diagram and fingerprint and open the same review
+     * with file export in place of the animation. An encoding exception
+     * retains the existing fail-closed behaviour.
+     */
+    private fun onQrFrameFailure(
+        bytes: ByteArray?,
+        failure: com.invertedx.hummingbird.URQRView.FrameFailure,
+    ) {
+        if (!reviewPending || !isReviewedPsbt(bytes)) return
+        when (failure) {
+            com.invertedx.hummingbird.URQRView.FrameFailure.FRAME_LIMIT_EXCEEDED -> {
+                val sheet = fragmentSpendBinding.fragmentBroadcastTx
+                sheet.qrError.setText(R.string.send_qr_too_large_file_export)
+                sheet.qrError.visibility = VISIBLE
+                sheet.psbtQRCode.visibility = GONE
+                qrLanded = true
+                openReviewWhenReady()
+            }
+            com.invertedx.hummingbird.URQRView.FrameFailure.ENCODING_FAILED ->
+                failReview()
+        }
     }
 
     private fun generateQRCode(uri: String) {
@@ -2105,7 +2141,9 @@ class SendFragment : Fragment() {
                         openReviewWhenReady()
                     }
                 }
-                qr.setOnFramesFailedListener { failReview() }
+                qr.setOnFramesFailedListener { failure ->
+                    onQrFrameFailure(bytes, failure)
+                }
                 qr.maxFragmentLength = 40
                 qr.fps = 5
                 qr.setContent(ur)

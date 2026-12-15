@@ -278,9 +278,13 @@ class URQRView : View {
             } catch (e: CancellationException) {
                 frames.recycleAll()
                 throw e
+            } catch (e: OutOfMemoryError) {
+                // Bitmap allocation can exhaust the heap. Use the same
+                // fail-closed path as an encoder exception; the frames are
+                // recycled below and PSBT contents are never logged.
+                failure = FrameFailure.ENCODING_FAILED
             } catch (e: Exception) {
-                // An encode that threw is a failure to report, not frames
-                // to show. Errors (OOM, stack overflow) are not caught.
+                // Other Errors, such as stack overflow, are not caught.
                 // Nothing is logged: the release logcat gate allows no
                 // new log site here, and the PSBT must not reach one.
                 failure = FrameFailure.ENCODING_FAILED

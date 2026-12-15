@@ -467,7 +467,12 @@ class SendFragment : Fragment() {
                             type = "text/plain"
                         }
                         val shareIntent = Intent.createChooser(sendIntent, null)
-                        startActivity(shareIntent)
+                        try {
+                            startActivity(shareIntent)
+                        } catch (t: Throwable) {
+                            Timber.w(t, "PSBT text share failed")
+                            toast(R.string.send_share_failed)
+                        }
                     }
                     R.id.menu_save_as_psbt -> {
                         sharePSBTFile()
@@ -695,6 +700,8 @@ class SendFragment : Fragment() {
             )
             startActivity(PsbtShareFiles.chooser(uri))
         } catch (t: Throwable) {
+            // A chooser/setup failure must not leave the newly written PSBT behind.
+            psbtFile.delete()
             Timber.w(t, "PSBT share failed")
             toast(R.string.send_share_failed)
         }
@@ -766,7 +773,7 @@ class SendFragment : Fragment() {
                 bytes = viewModel.getPsbtBytes(),
                 params = SentinelState.getNetworkParam(),
                 documentAlreadyExists = true,
-                open = { context?.contentResolver?.openOutputStream(uri) },
+                open = { context?.contentResolver?.openOutputStream(uri, "rwt") },
                 delete = { context?.let { PsbtFileExport.deleteExportedDocument(it, uri) } ?: false },
             )
             if (outcome is PsbtFileExport.Outcome.Saved) {
@@ -784,7 +791,7 @@ class SendFragment : Fragment() {
                 text = viewModel.psbtLive.value,
                 params = SentinelState.getNetworkParam(),
                 documentAlreadyExists = true,
-                open = { host.contentResolver.openOutputStream(uri) },
+                open = { host.contentResolver.openOutputStream(uri, "rwt") },
                 delete = { PsbtFileExport.deleteExportedDocument(host, uri) },
             )
             if (outcome is PsbtFileExport.Outcome.Saved) {

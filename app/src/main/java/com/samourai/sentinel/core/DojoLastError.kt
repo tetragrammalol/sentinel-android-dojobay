@@ -138,9 +138,17 @@ internal fun lineIsSafe(line: String): Boolean = UNSAFE_LINE.none { it.containsM
 internal fun sanitizeResult(result: String): String =
     if (SAFE_RESULT.matches(result)) result else "error"
 
+/** Stored and shown paths stay within this many characters. */
+internal const val REDACTED_PATH_MAX_CHARS = 256
+
+/** Appended when a redacted path is longer than [REDACTED_PATH_MAX_CHARS]. */
+private const val PATH_CUT = "\u2026"
+
 /**
  * Path only. The host, the query, and the fragment are dropped.
  * A segment that is not a known endpoint name becomes an ellipsis.
+ * The result is at most [REDACTED_PATH_MAX_CHARS] characters. A longer
+ * path keeps a prefix and ends with [PATH_CUT].
  */
 internal fun redactDojoPath(raw: String?): String {
     val path = extractPath(raw)
@@ -154,14 +162,34 @@ internal fun redactDojoPath(raw: String?): String {
     val withSlash = if (redacted.startsWith("/")) redacted else "/$redacted"
     val parts = withSlash.split('/')
     val clean = parts.all { it.isEmpty() || it == "\u2026" || it in PATH_TOKENS }
-    return if (clean && lineIsSafe(withSlash)) withSlash else "/"
+    val full = if (clean && lineIsSafe(withSlash)) withSlash else "/"
+    return capRedactedPath(full)
+}
+
+private fun capRedactedPath(path: String): String {
+    if (path.length <= REDACTED_PATH_MAX_CHARS) return path
+    val room = REDACTED_PATH_MAX_CHARS - PATH_CUT.length
+    val head = path.substring(0, room)
+    val slash = head.lastIndexOf('/')
+    val kept = if (slash >= 1) head.substring(0, slash) else head
+    val capped = kept + PATH_CUT
+    return if (capped.length <= REDACTED_PATH_MAX_CHARS && lineIsSafe(capped)) capped else "/"
 }
 
 private fun extractPath(raw: String?): String {
     if (raw.isNullOrBlank()) return "/"
     val trimmed = raw.trim()
     val path = if ("://" in trimmed || trimmed.startsWith("//")) {
-        runCatching { URI(trimmed).rawPath }.getOrNull() ?: return "/"
+        // URI parsing can fail on a broken URL. An Error is not a
+        // bad URL, and a cancellation must not be turned into "/".
+        val parsed = try {
+            URI(trimmed).rawPath
+        } catch (e: java.util.concurrent.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return "/"
+        }
+        parsed ?: return "/"
     } else {
         trimmed
     }

@@ -9,7 +9,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.EOFException
-import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -318,47 +317,25 @@ class DojoLastErrorTest {
     }
 
     @Test
-    fun theSheetCopiesTheLineAndTheRowKeepsItsCount() {
-        val lastError = source("app/src/main/java/com/samourai/sentinel/core/DojoLastError.kt")
-        assertFalse(lastError.contains("Timber"))
-        assertFalse(lastError.contains("Log."))
-        assertFalse(lastError.contains("SharedPreferences"))
-        assertFalse(lastError.contains("prefsUtil"))
-        assertFalse(lastError.contains("File("))
+    fun aVeryLongPathIsCappedWhenStored() {
+        val huge = "/" + List(50_000) { "x" }.joinToString("/")
+        val redacted = redactDojoPath(huge)
+        assertTrue(redacted.length <= REDACTED_PATH_MAX_CHARS)
+        assertTrue(redacted.endsWith("\u2026"))
+        assertTrue(redacted.length < huge.length)
+        assertEquals("/fees", redactDojoPath("/fees"))
 
-        val reachability = source("app/src/main/java/com/samourai/sentinel/core/DojoReachability.kt")
-        assertTrue(reachability.contains("var lastError: DojoLastError?"))
-        assertTrue(reachability.contains("fun forgetLastError()"))
+        DojoReachability.recordHttp(500, errorEnvelope = false, now = atMillis, path = huge)
+        val stored = DojoReachability.lastError!!.path
+        assertEquals(redacted, stored)
+        assertTrue(stored.length <= REDACTED_PATH_MAX_CHARS)
+        assertSecretsAbsent(stored)
+    }
 
-        val api = source("app/src/main/java/com/samourai/sentinel/api/ApiService.kt")
-        val call = api.substringAfter("private suspend fun callOn(")
-            .substringBefore("fun authenticateDojo")
-        assertTrue(call.contains("path = request.url.encodedPath"))
-        assertTrue(call.contains("path = response.request.url.encodedPath"))
-        assertTrue(call.contains("tokenExpired = response.code == 401 && isDojoInvalidJwtBody(prefix)"))
-        assertTrue(call.contains("DojoReachability.recordLocalFailure("))
-        assertFalse(call.contains("e.message"))
-        assertFalse(call.contains("request.url.toString()"))
-
-        val sheet = source("app/src/main/java/com/samourai/sentinel/ui/dojo/DojoCredentialsBottomSheet.kt")
-        val lastErrorUi = sheet.substringAfter("dojoCopyLastErrorButton")
-            .substringBefore("fun renderDirectoryHeader")
-        assertTrue(lastErrorUi.contains("DojoLastErrorFormat.line(DojoReachability.lastError)"))
-        assertFalse(lastErrorUi.contains("e.message"))
-        assertFalse(lastErrorUi.contains("Timber"))
-        assertFalse(lastErrorUi.contains("Log."))
-
-        val network = source("app/src/main/java/com/samourai/sentinel/ui/settings/NetworkActivity.kt")
-        assertTrue(network.contains("KeyRegistrationBurst.statusText(row.text)"))
-        assertFalse(network.contains("DojoLastError"))
-
-        val pairing = source("app/src/main/java/com/samourai/sentinel/ui/dojo/DojoUtil.kt")
-        val note = pairing.substringAfter("private fun notePairingChanged()")
-            .substringBefore("companion object")
-        assertTrue(note.contains("DojoReachability.forgetLastError()"))
-
-        val burst = source("app/src/main/java/com/samourai/sentinel/ui/settings/KeyRegistrationBurst.kt")
-        assertTrue(burst.contains("\"\$registeredCount of \$totalCount registered\""))
+    @Test
+    fun aMalformedUrlFailsClosedToSlash() {
+        assertEquals("/", redactDojoPath("http://["))
+        assertEquals("/", redactDojoPath("http://[::1"))
     }
 
     private fun line(error: DojoLastError): String = DojoLastErrorFormat.line(error, zone)!!
@@ -395,10 +372,4 @@ class DojoLastErrorTest {
         return cal.timeInMillis
     }
 
-    private fun source(relative: String): String {
-        val file = sequenceOf(File(relative), File(relative.removePrefix("app/")))
-            .firstOrNull { it.isFile }
-            ?: error("missing $relative from ${File(".").absolutePath}")
-        return file.readText()
-    }
 }

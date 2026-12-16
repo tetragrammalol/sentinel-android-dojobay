@@ -131,6 +131,24 @@ class DojoReachabilityTest {
     }
 
     @Test
+    fun anAppTimeoutDoesNotOverwriteAReachableAnswerOrANewerGeneration() {
+        DojoReachability.recordHttp(200, errorEnvelope = false, now = 10L)
+        val generation = DojoReachability.generation
+        DojoReachability.recordAppTimeoutIfUnconfirmed(generation, now = 11L)
+        assertEquals(DojoContact.Reachable(10L), DojoReachability.current)
+
+        DojoReachability.reset()
+        val before = DojoReachability.generation
+        DojoReachability.recordAppTimeoutIfUnconfirmed(before, now = 12L)
+        assertEquals(DojoContact.Unreachable(12L, "timeout"), DojoReachability.current)
+
+        val stale = DojoReachability.generation
+        DojoReachability.reset()
+        DojoReachability.recordAppTimeoutIfUnconfirmed(stale, now = 13L)
+        assertEquals(DojoContact.Unknown, DojoReachability.current)
+    }
+
+    @Test
     fun aFailureFromTheCurrentGenerationStillReplacesTheContact() {
         DojoReachability.confirmReachable(now = 20L)
         val current = DojoReachability.generation

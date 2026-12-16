@@ -164,10 +164,14 @@ internal object DojoReachability {
             null
         }
         commitAndDispatch {
-            if (contact !is DojoContact.Reachable &&
-                dropStaleFailure(startedEpoch, startedGeneration)
-            ) {
+            val stale = dropStaleFailure(startedEpoch, startedGeneration)
+            if (contact !is DojoContact.Reachable && stale) {
                 null
+            } else if (contact is DojoContact.Reachable && stale) {
+                // A green from a call that started earlier still counts
+                // as contact. It must not wipe a failure recorded after
+                // that call began.
+                contact
             } else {
                 lastError = failure
                 contact
@@ -232,6 +236,22 @@ internal object DojoReachability {
         result = classified.result,
         atMillis = now,
     )
+
+    /**
+     * #819: the Network probe's own clock ran out. A reply that already
+     * landed, or a newer generation, is left alone. The kind is the
+     * fixed "timeout" label, never an exception message.
+     */
+    fun recordAppTimeoutIfUnconfirmed(
+        startedGeneration: Int,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        commitAndDispatch {
+            if (current is DojoContact.Reachable) return@commitAndDispatch null
+            if (startedGeneration < generation) return@commitAndDispatch null
+            DojoContact.Unreachable(now, "timeout")
+        }
+    }
 
     private fun dropStaleFailure(startedEpoch: Int?, startedGeneration: Int?): Boolean {
         if (startedEpoch != null && !TorLiveness.gate.acceptsFailure(startedEpoch)) return true

@@ -132,6 +132,21 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
         private set
 
     /**
+     * #772: true after Yes on the notification rationale, until the system
+     * permission result arrives. What's new waits so it does not cover
+     * that sheet.
+     */
+    internal var notificationPermissionRequestOpen = false
+
+    /** #772: unlocked Home may show UI. The lock screen and a re-lock may not. */
+    protected fun sessionIsUnlocked(): Boolean {
+        if (!accessFactory.isSessionAdmitted) return false
+        if (relocking) return false
+        if (prefsUtil.isPinConfigured() && accessFactory.isTimedOut) return false
+        return true
+    }
+
+    /**
      * #290: lock in place. The lock screen is pushed on top of this
      * activity instead of clearing the task, so a correct PIN returns
      * here with the flow intact. The lock screen is opaque and sets the
@@ -215,6 +230,7 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
      * instead of showing both at once.
      */
     protected fun askNotificationPermission(onComplete: () -> Unit = {}) {
+        notificationPermissionRequestOpen = false
         MaterialAlertDialogBuilder(this)
             .setTitle(resources.getString(R.string.permission_alert_dialog_title_notifications))
             .setMessage(resources.getString(R.string.permission_dialog_message_notifications))
@@ -223,6 +239,7 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
             }
             .setPositiveButton(resources.getString(R.string.yes)) { _, _ ->
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermissionRequestOpen = true
                     requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS),
                         NOTIF_PERMISSION
                     )

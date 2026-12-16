@@ -22,6 +22,7 @@ import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.shape.ShapeAppearanceModel
+import com.samourai.sentinel.BuildConfig
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.ConnectionIndicator
 import com.samourai.sentinel.core.SentinelState
@@ -50,6 +51,11 @@ import com.samourai.sentinel.ui.utils.RecyclerViewItemDividerDecorator
 import com.samourai.sentinel.ui.utils.SlideInItemAnimator
 import com.samourai.sentinel.ui.utils.showFloatingSnackBar
 import com.samourai.sentinel.ui.views.ConfirmBottomSheet
+import com.samourai.sentinel.ui.whatsnew.WhatsNew
+import com.samourai.sentinel.ui.whatsnew.WhatsNewStore
+import com.samourai.sentinel.ui.whatsnew.WhatsNewSurface
+import com.samourai.sentinel.ui.whatsnew.hasBlockingDialog
+import com.samourai.sentinel.ui.whatsnew.installKindOf
 import com.samourai.sentinel.util.AppUtil
 import com.samourai.sentinel.util.BalanceDisplayFormatter
 import com.samourai.sentinel.util.BalanceDisplayMode
@@ -549,7 +555,42 @@ class HomeActivity : SentinelActivity() {
         // did not just complete on this screen (restores above all).
         // maybeAskNotificationPermission gates itself: no-op when
         // already granted, already asked, or setup still mid-flight.
-        maybeAskNotificationPermission()
+        // #772: notes wait until that ask is done, and they wait out
+        // the system permission sheet. A decline stays on Home, so the
+        // dismiss callback offers them. Yes is finished in
+        // onRequestPermissionsResult.
+        val askingForNotifications = maybeAskNotificationPermission {
+            if (!notificationPermissionRequestOpen) presentWhatsNew()
+        }
+        if (!askingForNotifications) presentWhatsNew()
+    }
+
+    /**
+     * #772: What's new, after unlock, on Home only.
+     *
+     * Hide as Tasks can still be on. This screen is Sentinel, reached
+     * only after the PIN (or when no PIN is set). The Tasks list, the
+     * disguised entry, and the lock screen never call this, so they
+     * never build the logo. Another dialog keeps the notes for a later
+     * resume, which is also why migration and pairing are left alone:
+     * migration finishes before Home, and the pairing sheet is a dialog.
+     * The dialog window follows the screenshot setting, including Hide
+     * as Tasks, so Recents does not keep a thumbnail of the logo.
+     */
+    private fun presentWhatsNew() {
+        if (isFinishing || isDestroyed) return
+        if (!sessionIsUnlocked()) return
+        WhatsNew.present(
+            fragmentManager = supportFragmentManager,
+            installedVersion = BuildConfig.VERSION_NAME,
+            installKind = installKindOf(this),
+            surface = WhatsNewSurface.HOME,
+            sessionUnlocked = true,
+            blockingDialog = hasBlockingDialog(supportFragmentManager.fragments),
+            catalog = WhatsNew.catalog(this),
+            store = WhatsNewStore(applicationContext),
+            secureWindow = WhatsNew.secureWindow(prefsUtil.displaySecure, prefsUtil.hideAsTasks),
+        )
     }
 
     private fun setUp() {
@@ -701,7 +742,7 @@ class HomeActivity : SentinelActivity() {
      * restore never satisfies the gate and is never asked - it stays
      * grantable from system settings; documented in the PR body.
      */
-    private fun maybeAskNotificationPermission(onComplete: () -> Unit = {}) {
+    private fun maybeAskNotificationPermission(onComplete: () -> Unit = {}): Boolean {
         val granted = AndroidUtil.isPermissionGranted(
             Manifest.permission.POST_NOTIFICATIONS, applicationContext
         )
@@ -713,12 +754,13 @@ class HomeActivity : SentinelActivity() {
             || granted || prefsUtil.notificationPromptDone == true
         ) {
             onComplete()
-            return
+            return false
         }
         // Marked BEFORE the ask, so process death mid-dialog cannot
         // re-ask on the next resume.
         prefsUtil.notificationPromptDone = true
         this.askNotificationPermission(onComplete)
+        return true
     }
 
     private fun updateBalance(it: Long) {
@@ -857,6 +899,7 @@ class HomeActivity : SentinelActivity() {
             }
 
             SentinelActivity.Companion.NOTIF_PERMISSION -> {
+                notificationPermissionRequestOpen = false
                 when (permissionResultOf(grantResults)) {
                     PermissionResult.GRANTED ->
                         Toast.makeText(this, "Notification permissions granted.", Toast.LENGTH_SHORT).show()
@@ -864,6 +907,7 @@ class HomeActivity : SentinelActivity() {
                         Toast.makeText(this, "Notification permissions denied.", Toast.LENGTH_SHORT).show()
                     PermissionResult.CANCELLED -> Unit
                 }
+                presentWhatsNew()
             }
         }
     }

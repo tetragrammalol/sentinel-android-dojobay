@@ -35,6 +35,7 @@ import com.samourai.sentinel.ui.views.InputBottomSheet
 import com.samourai.sentinel.ui.webview.ExplorerBinding
 import com.samourai.sentinel.ui.webview.ExplorerOpener
 import com.samourai.sentinel.util.MonetaryUtil
+import com.samourai.sentinel.util.StreetModeDisplay
 import com.samourai.sentinel.util.apiScope
 import kotlinx.coroutines.*
 import com.samourai.sentinel.helpers.SafeJson
@@ -261,6 +262,11 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet() {
         if (_binding != null && hasLabelSnapshot) {
             renderTxLabel(lastLabelEntry)
         }
+        // Street Mode is read at paint time, including after recreation
+        // and after coming back from Settings.
+        if (_binding != null) {
+            paintAmount()
+        }
     }
 
     /**
@@ -312,7 +318,7 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet() {
     private fun setTx(tx: Tx) {
         val fmt = SimpleDateFormat("dd MMM yyyy", Locale.ENGLISH)
         fmt.timeZone = TimeZone.getDefault()
-        binding.txDetailsAmount.text = "${MonetaryUtil.getInstance().formatToBtc(tx.result)} BTC | ${getFiatBalance(tx.result, exchangeRateRepository.getRateLive().value)} "
+        paintAmount(tx)
         binding.txDetailsBlockId.text = "${tx.block_height ?: "__"}"
         var latestBlockHeight = 1L
         if (SentinelState.blockHeight != null)
@@ -323,6 +329,17 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet() {
             binding.txDetailsTime.text = "${fmt.format(Date(tx.time * 1000))} "
         binding.txDetailsHash.text = tx.hash.split("-")[0]
 
+    }
+
+    /**
+     * #741: the amount line follows Street Mode. The historical miner
+     * fee, the fee rate, and the size stay as fetched. Labels stay
+     * visible. Explorer buttons are not touched.
+     */
+    private fun paintAmount(tx: Tx = this.tx) {
+        if (_binding == null) return
+        val clear = "${MonetaryUtil.getInstance().formatToBtc(tx.result)} BTC | ${getFiatBalance(tx.result, exchangeRateRepository.getRateLive().value)} "
+        binding.txDetailsAmount.text = StreetModeDisplay.amountText(clear, prefsUtil.streetMode == true)
     }
 
     /** #425: the entropy row's lifecycle. PENDING = no cached row. */

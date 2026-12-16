@@ -9,11 +9,12 @@ import org.junit.Test
 import java.io.File
 
 /**
- * #643: the sweep preview painted the balance of the unspent outputs and
- * the cost of the sweep transaction in the clear with street mode on.
- * Both now read through [SweepPreviewAmounts], which masks with the
- * shared street-mode mask, and every rewrite of the cost (slider,
- * custom fee, back to slider) goes through the same door.
+ * #643 / #741: the sweep preview painted the balance of the unspent
+ * outputs and the cost of the sweep transaction in the clear with
+ * street mode on. Both now read through [SweepPreviewAmounts]. Street
+ * mode still masks the balance. The miner fee stays visible, and every
+ * rewrite of the cost (slider, custom fee, back to slider) goes
+ * through the same door.
  */
 class SweepPreviewStreetModeTest {
 
@@ -25,10 +26,10 @@ class SweepPreviewStreetModeTest {
     }
 
     @Test
-    fun `street mode masks the cost of the sweep transaction`() {
+    fun `street mode leaves the cost of the sweep transaction visible`() {
         val text = SweepPreviewAmounts.costText(2_345L, streetMode = true)
-        assertEquals(BalanceDisplayFormatter.MASKED_TEXT, text)
-        assertFalse(text.any { it.isDigit() })
+        assertEquals("2345 sats", text)
+        assertTrue(text.any { it.isDigit() })
     }
 
     @Test

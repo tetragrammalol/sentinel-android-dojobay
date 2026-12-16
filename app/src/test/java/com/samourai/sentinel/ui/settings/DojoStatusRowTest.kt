@@ -444,9 +444,11 @@ class DojoStatusRowTest {
         val timeout = DojoStatusRow.present(
             DojoContact.Unreachable(now, "timeout"), now, torReady = true, checking = false,
         )
-        assertEquals(DojoStatusRow.APP_LAYER, timeout.text)
+        assertEquals(DojoStatusRow.TIMEOUT_LAYER, timeout.text)
         assertEquals(DojoRowTone.RED, timeout.tone)
         assertTrue(timeout.showRetry)
+        assertFalse(timeout.text.contains("app"))
+        assertFalse(timeout.text.contains("onion"))
 
         val io = DojoStatusRow.present(
             DojoContact.Unreachable(now, "io"), now, torReady = true, checking = false,

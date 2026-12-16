@@ -26,8 +26,8 @@ internal data class DojoRowPresentation(
  * for the grace window, then "Could not confirm" if it lapses. Hard
  * failures (a Dojo error or an unreachable host) change at once and
  * offer "Tap to retry". The text names the layer that failed: Tor
- * (a SOCKS refusal), Dojo (an HTTP answer), or the app (its own
- * timeout or any other I/O). The transport kind is never copied
+ * (a SOCKS refusal), Dojo (an HTTP answer), a timeout reaching Dojo,
+ * or the app (other I/O). The transport kind is never copied
  * into the sentence. A retry in flight uses the shared "Checking…"
  * line (quiet). Tor
  * down, STARTING, or a 1–99 bootstrap never paints green: the check
@@ -55,8 +55,14 @@ internal object DojoStatusRow {
     const val TOR_LAYER = "Tor could not reach Dojo"
 
     /**
-     * The app's own timeout, or I/O that is not a SOCKS refusal and
-     * not a Dojo answer. The transport string is not shown.
+     * The check's clock or a socket read ran out before Dojo answered.
+     * Names the timeout, not the app. The transport string is not shown.
+     */
+    const val TIMEOUT_LAYER = "Timed out reaching Dojo"
+
+    /**
+     * I/O that is not a SOCKS refusal and not a timeout, and not a
+     * Dojo answer. The transport string is not shown.
      */
     const val APP_LAYER = "The app could not check Dojo"
 
@@ -190,6 +196,7 @@ internal object DojoStatusRow {
      */
     fun transportLayerText(transport: String): String = when (transport) {
         "socks" -> TOR_LAYER
+        "timeout" -> TIMEOUT_LAYER
         else -> APP_LAYER
     }
 

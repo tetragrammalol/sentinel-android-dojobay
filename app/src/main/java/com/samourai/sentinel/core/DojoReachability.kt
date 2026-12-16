@@ -238,16 +238,24 @@ internal object DojoReachability {
     )
 
     /**
-     * #819: the Network probe's own clock ran out. A reply that already
-     * landed, or a newer generation, is left alone. The kind is the
-     * fixed "timeout" label, never an exception message.
+     * #819: the Network probe's own clock ran out. [reachableAtStart] is
+     * the [DojoContact.Reachable] instance on the row when the probe
+     * began, or null. A green that was already there is replaced: it
+     * does not prove this check. A [DojoContact.Reachable] recorded
+     * after the probe started (a different instance), or a newer
+     * generation, is left alone. The kind is the fixed "timeout" label,
+     * never an exception message.
      */
     fun recordAppTimeoutIfUnconfirmed(
         startedGeneration: Int,
+        reachableAtStart: DojoContact.Reachable?,
         now: Long = System.currentTimeMillis(),
     ) {
         commitAndDispatch {
-            if (current is DojoContact.Reachable) return@commitAndDispatch null
+            val live = current
+            if (live is DojoContact.Reachable && live !== reachableAtStart) {
+                return@commitAndDispatch null
+            }
             if (startedGeneration < generation) return@commitAndDispatch null
             DojoContact.Unreachable(now, "timeout")
         }

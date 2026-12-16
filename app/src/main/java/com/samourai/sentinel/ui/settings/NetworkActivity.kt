@@ -715,6 +715,9 @@ class NetworkActivity : SentinelActivity() {
         dojoRetrying = force || recovering
         dojoCheckingSince = System.currentTimeMillis()
         val startedGeneration = DojoReachability.generation
+        // The instance, not "any green". A stall must replace a green
+        // that was already on the row, and must keep one recorded later.
+        val reachableAtStart = DojoReachability.current as? DojoContact.Reachable
         val job = lifecycleScope.launch {
             val mine = coroutineContext[Job]
             dojoProbe = mine
@@ -729,14 +732,17 @@ class NetworkActivity : SentinelActivity() {
                 }
                 timedOut = finished == null
                 if (timedOut) {
-                    DojoReachability.recordAppTimeoutIfUnconfirmed(startedGeneration)
+                    DojoReachability.recordAppTimeoutIfUnconfirmed(
+                        startedGeneration,
+                        reachableAtStart,
+                    )
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
                 // callOn already recorded Unreachable or DojoError; the
-                // fee cache keeps its own last-good tiers. ApiNotConfigured
-                // is a Throwable, not an Exception, and must not escape.
+                // fee cache keeps its own last-good tiers. Errors are
+                // not swallowed.
             } finally {
                 if (dojoProbe === mine) {
                     dojoProbe = null

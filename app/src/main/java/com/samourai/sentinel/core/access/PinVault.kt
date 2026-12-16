@@ -25,8 +25,9 @@ import kotlin.coroutines.cancellation.CancellationException
  * Argon2id(PIN, salt). When the device keystore is usable, that wrap is
  * sealed again before it is stored. Unlock succeeds only when both layers
  * that were written open. A previous install that still has [pinHash] is
- * rewritten on the next successful unlock; the verifier is removed only
- * after the payload files are in the current format.
+ * rewritten on the next successful unlock. Once a wrap has been stored
+ * and checked, that verifier is removed even if a payload file still
+ * needs another try.
  *
  * #790: when the keystore cannot seal, the wrap is stored with
  * `"sealed": false`. That field is written in the same preference write
@@ -55,7 +56,11 @@ class PinVault(
             // Already unlocked. Wrap this key again instead of minting a
             // second one, which would leave existing payload files unreadable.
             // #790: a sealed wrap is not replaced by an unsealed one.
-            store.pinKeyMaterial = wrapDek(pin, current, allowUnsealed = !store.isWrapSealed())
+            val previous = store.pinKeyMaterial
+            val wrapped = wrapDek(pin, current, allowUnsealed = !store.isWrapSealed())
+            if (!commitVerifiedWrap(previous, wrapped)) {
+                throw IllegalStateException("wrap was not stored")
+            }
             markIfSealed()
             store.pinEnabled = true
             access.pin = pin
@@ -69,6 +74,8 @@ class PinVault(
             resealIfUnsealed(existing)
             markIfSealed()
             store.pinEnabled = true
+            // The wrap opened. A leftover verifier is no longer the only way in.
+            markPayloadsCurrent()
             return
         }
         // #790: no PIN data, yet current-format payloads exist. A new data
@@ -84,7 +91,10 @@ class PinVault(
         val dek = ByteArray(AesGcm.KEY_LEN)
         random.nextBytes(dek)
         try {
-            store.pinKeyMaterial = wrapDek(pin, dek)
+            val wrapped = wrapDek(pin, dek)
+            if (!commitVerifiedWrap(store.pinKeyMaterial, wrapped)) {
+                throw IllegalStateException("wrap was not stored")
+            }
         } catch (e: Exception) {
             dek.fill(0)
             throw e
@@ -180,12 +190,13 @@ class PinVault(
             install(pin, dek)
             resealIfUnsealed(material)
             markIfSealed()
+            // #788: the wrap opened. Drop a leftover verifier now. Payload
+            // files that still need a rewrite are tried again next unlock.
+            markPayloadsCurrent()
             // Also covers a PIN that was saved and then the process stopped
             // before payload files were rewritten, including a removal that
             // wrote plaintext and did not finish clearing the wrap.
-            if (upgradeExisting(records)) {
-                markPayloadsCurrent()
-            }
+            upgradeExisting(records)
             return UnlockResult.Success
         }
         // #790: the PIN data is blank and only a legacy verifier is left. A
@@ -199,33 +210,84 @@ class PinVault(
         if (!legacyMatches(pin)) {
             return UnlockResult.WrongPin
         }
+        // #788: never mint over a wrap. The blank check above is what
+        // selects this branch; repeat it at the write.
+        if (!store.pinKeyMaterial.isNullOrBlank()) {
+            Timber.w("Legacy unlock refused because a wrap is already stored")
+            return UnlockResult.Unavailable(UNAVAILABLE)
+        }
         access.pin = pin
         access.setPinProtected(true)
         access.setIsLoggedIn(true)
         val dek = ByteArray(AesGcm.KEY_LEN)
         random.nextBytes(dek)
         try {
-            store.pinKeyMaterial = wrapDek(pin, dek)
+            val previous = store.pinKeyMaterial
+            val wrapped = wrapDek(pin, dek)
+            if (!commitVerifiedWrap(previous, wrapped)) {
+                throw IllegalStateException("wrap was not stored")
+            }
             store.pinEnabled = true
             access.dataKey = dek
             markFreshWrap()
+        } catch (e: CancellationException) {
+            access.pin = null
+            access.setPinProtected(false)
+            if (access.dataKey == null) {
+                dek.fill(0)
+            }
+            throw e
         } catch (e: Exception) {
             access.pin = null
             access.setPinProtected(false)
+            if (access.dataKey == null) {
+                dek.fill(0)
+            }
             Timber.w(e, "Could not install a data key")
             return UnlockResult.Unavailable(UNAVAILABLE)
         }
-        if (upgradeExisting(records)) {
-            markPayloadsCurrent()
-        }
+        upgradeExisting(records)
         return UnlockResult.Success
     }
 
-    /** Drops the previous verifier once payload files are in the current format. */
+    /**
+     * #788: drops the previous verifier once a modern wrap is stored.
+     * A missing wrap leaves the verifier in place, because it may still be
+     * the only way into a not-yet-migrated install. Callers clear it only
+     * after that wrap has been written and checked.
+     */
     fun markPayloadsCurrent() {
+        if (store.pinKeyMaterial.isNullOrBlank()) {
+            return
+        }
         if (!store.pinHash.isNullOrBlank()) {
             store.pinHash = ""
         }
+    }
+
+    /**
+     * #788: stores a wrap that [wrapDek] has already checked, then drops
+     * the legacy verifier. If the store does not read that same value back,
+     * the previous wrap is restored and the verifier stays.
+     *
+     * A blank [previous] never overwrites a wrap that is already stored.
+     */
+    private fun commitVerifiedWrap(previous: String?, wrapped: String): Boolean {
+        if (wrapped.isBlank()) {
+            return false
+        }
+        val current = store.pinKeyMaterial
+        val bothBlank = current.isNullOrBlank() && previous.isNullOrBlank()
+        if (current != previous && !bothBlank) {
+            return false
+        }
+        store.pinKeyMaterial = wrapped
+        if (store.pinKeyMaterial != wrapped) {
+            store.pinKeyMaterial = previous ?: ""
+            return false
+        }
+        markPayloadsCurrent()
+        return true
     }
 
     /**

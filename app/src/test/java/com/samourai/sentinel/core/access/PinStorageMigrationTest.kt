@@ -14,11 +14,13 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 import java.security.SecureRandom
 
@@ -210,10 +212,128 @@ class PinStorageMigrationTest {
         assertEquals(previous, record.file.readText())
 
         vault.enable(PIN)
+        assertTrue("verifier drops once the wrap is stored", store.pinHash.isNullOrBlank())
+        assertFalse(store.pinKeyMaterial.isNullOrBlank())
         assertTrue(vault.upgradeExisting(listOf(record)))
         vault.markPayloadsCurrent()
         assertTrue(store.pinHash.isNullOrBlank())
         assertEquals(plain, record.decrypt(record.file.readText()))
+    }
+
+    @Test
+    fun legacyVerifierIsClearedWhenAPayloadRewriteFails() {
+        val io = TestPayloadRecordIo()
+        val dir = tempDir()
+        val record = io.record("collections.payload", dir)
+        val plain = """{"collections":[{"id":"stuck"}]}"""
+        writeLegacy(record, plain)
+        val before = record.file.readText()
+        io.hook = { _, _ -> throw IOException("No space left on device") }
+
+        val store = MemoryPinMaterialStore()
+        store.pinHash = legacyPinHash(PIN)
+        store.pinEnabled = true
+        assertEquals(UnlockResult.Success, PinVault(store, access, NoAtRestSealer).unlock(PIN, listOf(record)))
+        val wrap = store.pinKeyMaterial
+        val key = access.dataKey!!.copyOf()
+        assertFalse(wrap.isNullOrBlank())
+        assertTrue(store.pinHash.isNullOrBlank())
+        assertEquals(before, record.file.readText())
+
+        clearAccess()
+        io.hook = null
+        assertEquals(UnlockResult.Success, PinVault(store, access, NoAtRestSealer).unlock(PIN, listOf(record)))
+        assertEquals(wrap, store.pinKeyMaterial)
+        assertTrue(key.contentEquals(access.dataKey))
+        assertEquals(plain, record.decrypt(record.file.readText()))
+        key.fill(0)
+    }
+
+    @Test
+    fun legacyUnlockDoesNotReplaceAStoredWrap() {
+        val store = MemoryPinMaterialStore()
+        PinVault(store, access, NoAtRestSealer).enable(PIN)
+        val wrap = store.pinKeyMaterial
+        val key = access.dataKey!!.copyOf()
+        clearAccess()
+        store.pinHash = legacyPinHash(OTHER_PIN)
+
+        val vault = PinVault(store, access, NoAtRestSealer)
+        assertEquals(UnlockResult.WrongPin, vault.unlock(OTHER_PIN))
+        assertEquals(wrap, store.pinKeyMaterial)
+        assertEquals(legacyPinHash(OTHER_PIN), store.pinHash)
+        assertNull(access.dataKey)
+
+        assertEquals(UnlockResult.Success, vault.unlock(PIN))
+        assertEquals(wrap, store.pinKeyMaterial)
+        assertTrue(key.contentEquals(access.dataKey))
+        assertTrue(store.pinHash.isNullOrBlank())
+        key.fill(0)
+    }
+
+    @Test
+    fun rewrapClearsALeftoverVerifierAndKeepsTheDataKey() {
+        val store = MemoryPinMaterialStore()
+        val vault = PinVault(store, access, NoAtRestSealer)
+        vault.enable(PIN)
+        val key = access.dataKey!!.copyOf()
+        val wrap = store.pinKeyMaterial
+        store.pinHash = legacyPinHash(OTHER_PIN)
+
+        vault.enable(PIN)
+        assertTrue(key.contentEquals(access.dataKey))
+        assertTrue(store.pinHash.isNullOrBlank())
+        assertFalse(store.pinKeyMaterial.isNullOrBlank())
+        assertFalse(store.pinKeyMaterial == wrap)
+
+        clearAccess()
+        assertEquals(UnlockResult.Success, PinVault(store, access, NoAtRestSealer).unlock(PIN))
+        assertTrue(key.contentEquals(access.dataKey))
+        key.fill(0)
+    }
+
+    @Test
+    fun aWrapThatDoesNotReadBackIsRestoredAndTheVerifierStays() {
+        val store = object : PinMaterialStore {
+            override var pinHash: String? = legacyPinHash(PIN)
+            override var pinEnabled: Boolean? = true
+            private var kept: String? = ""
+            override var pinKeyMaterial: String?
+                get() = kept
+                set(value) {
+                    kept = if (value.isNullOrEmpty()) value else "mutated"
+                }
+        }
+
+        val result = PinVault(store, access, NoAtRestSealer).unlock(PIN)
+        assertTrue(result is UnlockResult.Unavailable)
+        assertEquals(legacyPinHash(PIN), store.pinHash)
+        assertTrue(store.pinKeyMaterial.isNullOrBlank())
+        assertNull(access.dataKey)
+        assertNull(access.pin)
+        assertFalse(access.isPinProtected)
+    }
+
+    @Test
+    fun markPayloadsCurrentLeavesTheVerifierWhenNoWrapIsStored() {
+        val store = MemoryPinMaterialStore()
+        store.pinHash = legacyPinHash(PIN)
+        PinVault(store, access, NoAtRestSealer).markPayloadsCurrent()
+        assertEquals(legacyPinHash(PIN), store.pinHash)
+        assertTrue(store.pinKeyMaterial.isNullOrBlank())
+    }
+
+    @Test
+    fun legacyCompareAcceptsOnlyTheSamePinDigest() {
+        val hash = legacyPinHash(PIN)
+        assertTrue(access.validateHash(PIN, hash))
+        assertTrue(access.validateHash(PIN, hash.uppercase()))
+        assertFalse(access.validateHash(OTHER_PIN, hash))
+        assertFalse(access.validateHash(PIN, hash.dropLast(2)))
+        assertFalse(access.validateHash(PIN, "zz" + hash.drop(2)))
+        assertFalse(access.validateHash(PIN, ""))
+        val missing: String? = null
+        assertFalse(access.validateHash(PIN, missing))
     }
 
     @Test
@@ -287,5 +407,6 @@ class PinStorageMigrationTest {
 
     companion object {
         private const val PIN = "12345"
+        private const val OTHER_PIN = "99999"
     }
 }

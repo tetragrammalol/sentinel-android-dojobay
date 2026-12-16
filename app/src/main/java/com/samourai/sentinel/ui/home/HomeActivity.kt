@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.transition.ChangeBounds
 import android.transition.TransitionManager
 import android.view.Gravity
 import android.view.Menu
@@ -21,7 +20,6 @@ import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.android.material.progressindicator.CircularProgressIndicator
 import com.google.android.material.shape.ShapeAppearanceModel
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.ConnectionIndicator
@@ -274,11 +272,10 @@ class HomeActivity : SentinelActivity() {
         // FAB never teleports, and suppress no-op text rewrites.
         val target = if (state is SyncState.Idle) View.GONE else View.VISIBLE
         if (banner.visibility != target) {
-            // #820: the glide is for the FAB. Leave the circle out of the
-            // transition so the layout animation does not pause its drawable.
-            val glide = ChangeBounds().setDuration(250L)
-            glide.excludeTarget(progress, true)
-            TransitionManager.beginDelayedTransition(binding.root as ViewGroup, glide)
+            TransitionManager.beginDelayedTransition(
+                binding.root as ViewGroup,
+                homeBannerGlide(progress),
+            )
         }
 
         fun setText(s: String) {
@@ -290,10 +287,7 @@ class HomeActivity : SentinelActivity() {
 
         // #820: one decision for the circle. Progress ticks must not
         // touch a spinner that is already spinning.
-        when (bannerSpinner(state)) {
-            BannerSpinner.Spinning -> showSpinning(progress)
-            BannerSpinner.Hidden -> hideSpinner(progress)
-        }
+        applyHomeBannerSpinner(state, progress)
 
         when (state) {
             is SyncState.Idle -> {
@@ -330,11 +324,9 @@ class HomeActivity : SentinelActivity() {
                 // Briefly confirm, then glide out of the way.
                 banner.postDelayed({
                     if (model.syncState().value is SyncState.Success) {
-                        val glide = ChangeBounds().setDuration(250L)
-                        glide.excludeTarget(progress, true)
                         TransitionManager.beginDelayedTransition(
                             binding.root as ViewGroup,
-                            glide
+                            homeBannerGlide(progress),
                         )
                         banner.visibility = View.GONE
                     }
@@ -346,33 +338,6 @@ class HomeActivity : SentinelActivity() {
                 setText(state.reason)
                 retry.visibility = if (state.retryable) View.VISIBLE else View.GONE
             }
-        }
-    }
-
-    /**
-     * Indeterminate circle. A mode switch runs while the view is
-     * INVISIBLE: Material 1.4 throws if a visible indicator is switched
-     * to indeterminate. Setting VISIBLE on a circle that is already
-     * indeterminate and visible does not run, so a progress tick does
-     * not restart the spin.
-     */
-    private fun showSpinning(indicator: CircularProgressIndicator) {
-        if (!indicator.isIndeterminate) {
-            indicator.visibility = View.INVISIBLE
-            indicator.isIndeterminate = true
-        }
-        if (indicator.visibility != View.VISIBLE) {
-            indicator.visibility = View.VISIBLE
-        }
-    }
-
-    /** Gone, and indeterminate again, so the next climb starts spinning. */
-    private fun hideSpinner(indicator: CircularProgressIndicator) {
-        if (indicator.visibility != View.GONE) {
-            indicator.visibility = View.GONE
-        }
-        if (!indicator.isIndeterminate) {
-            indicator.isIndeterminate = true
         }
     }
 

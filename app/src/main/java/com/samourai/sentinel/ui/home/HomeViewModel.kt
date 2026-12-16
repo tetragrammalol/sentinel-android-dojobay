@@ -369,6 +369,10 @@ class HomeViewModel : ViewModel() {
     }
 
     override fun onCleared() {
+        // Same lifetime as the other forever observers. A cleared Home
+        // must not keep writing the banner from later Tor ticks.
+        torClimbObserver?.let { SentinelTorManager.getTorStateLiveData().removeObserver(it) }
+        torClimbObserver = null
         SentinelTorManager.getLivenessPhaseLiveData().removeObserver(livenessObserver)
         endpointPoke.removeObserver(endpointKick)
         UtxoMetaUtil.blockedChanges.removeObserver(blockedMarksObserver)
@@ -483,9 +487,12 @@ class HomeViewModel : ViewModel() {
      * a determinate arc freezes between ticks, and the first percent used
      * to lock it there.
      */
+    private var torClimbObserver: Observer<TorState>? = null
+
     private fun observeTor() {
         if (!SentinelState.isTorRequired()) return
-        SentinelTorManager.getTorStateLiveData().observeForever { torState ->
+        if (torClimbObserver != null) return
+        val observer = Observer<TorState> { torState ->
             when (torState.state) {
                 EnumTorState.STARTING -> {
                     // #175: bootstrap progress is only banner-worthy when
@@ -511,8 +518,14 @@ class HomeViewModel : ViewModel() {
                     // already waiting. Do not open the banner from here,
                     // and do not treat n<100 as ready: the await below is
                     // still boot=100 plus the SOCKS listener.
-                    bootstrapBannerProgress(syncState.value, torState.progressIndicator)
-                        ?.let { syncState.postValue(SyncState.WaitingForTor(it)) }
+                    // Main-thread observer. value= applies before we return,
+                    // so the next ON tick reads this percent. postValue can
+                    // still be queued and land a tick late, or be replaced.
+                    // The banner stays WaitingForTor: this does not open it
+                    // and does not mark Tor ready.
+                    publishBootstrapLabel(syncState.value, torState.progressIndicator) { next ->
+                        syncState.value = next
+                    }
                     // #135: re-arm rounds deferred during the climb. The
                     // readiness check must be the AWAIT poll, not a
                     // synchronous isTorReady(): the boot=100 STATE emission
@@ -548,6 +561,8 @@ class HomeViewModel : ViewModel() {
                 EnumTorState.STOPPING -> Unit
             }
         }
+        torClimbObserver = observer
+        SentinelTorManager.getTorStateLiveData().observeForever(observer)
     }
 
     fun getCollections(): LiveData<ArrayList<PubKeyCollection>> {

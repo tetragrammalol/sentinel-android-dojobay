@@ -1,5 +1,8 @@
 package com.samourai.sentinel.ui.home
 
+import android.transition.ChangeBounds
+import android.view.View
+import com.google.android.material.progressindicator.CircularProgressIndicator
 import com.samourai.sentinel.core.SyncState
 
 /**
@@ -47,3 +50,81 @@ internal fun bootstrapBannerProgress(current: SyncState?, reported: Int): Int? {
     if (current.progress == reported) return null
     return reported
 }
+
+/**
+ * Writes the next climb percent, or nothing.
+ *
+ * The caller supplies [write]. Home uses `syncState.value =` on the
+ * main thread so the next ON tick reads this percent. A queued
+ * postValue can still be sitting when that tick runs, and LiveData
+ * keeps only the latest queued value, so the label lands a tick late.
+ * [write] is not called when the banner is not already waiting, when
+ * the percent is unchanged, or when the climb has finished (100).
+ * That keeps the banner from opening here and from looking ready.
+ */
+internal fun publishBootstrapLabel(
+    current: SyncState?,
+    reported: Int,
+    write: (SyncState.WaitingForTor) -> Unit,
+) {
+    val next = bootstrapBannerProgress(current, reported) ?: return
+    write(SyncState.WaitingForTor(next))
+}
+
+/**
+ * Circle for one sync state. Returns whether the view was written.
+ * A second spinning state does not touch a circle that is already
+ * indeterminate and visible, so a progress tick does not restart the
+ * animator. The return is for tests; callers may ignore it.
+ */
+internal fun applyHomeBannerSpinner(state: SyncState, indicator: CircularProgressIndicator): Boolean =
+    when (bannerSpinner(state)) {
+        BannerSpinner.Spinning -> showHomeBannerSpinner(indicator)
+        BannerSpinner.Hidden -> hideHomeBannerSpinner(indicator)
+    }
+
+/**
+ * Indeterminate circle. A mode switch runs while the view is
+ * INVISIBLE: Material 1.4 throws if a visible indicator is switched
+ * to indeterminate. Returns whether visibility or the mode was written.
+ */
+internal fun showHomeBannerSpinner(indicator: CircularProgressIndicator): Boolean {
+    var wrote = false
+    if (!indicator.isIndeterminate) {
+        indicator.visibility = View.INVISIBLE
+        indicator.isIndeterminate = true
+        wrote = true
+    }
+    if (indicator.visibility != View.VISIBLE) {
+        indicator.visibility = View.VISIBLE
+        wrote = true
+    }
+    return wrote
+}
+
+/**
+ * Gone, and indeterminate again, so the next climb starts spinning.
+ * Returns whether visibility or the mode was written.
+ */
+internal fun hideHomeBannerSpinner(indicator: CircularProgressIndicator): Boolean {
+    var wrote = false
+    if (indicator.visibility != View.GONE) {
+        indicator.visibility = View.GONE
+        wrote = true
+    }
+    if (!indicator.isIndeterminate) {
+        indicator.isIndeterminate = true
+        wrote = true
+    }
+    return wrote
+}
+
+/**
+ * Glide for the New button when the banner shows or hides. The circle
+ * is excluded so the layout animation does not pause its drawable.
+ */
+internal fun homeBannerGlide(circle: View): ChangeBounds =
+    ChangeBounds().apply {
+        duration = 250L
+        excludeTarget(circle, true)
+    }

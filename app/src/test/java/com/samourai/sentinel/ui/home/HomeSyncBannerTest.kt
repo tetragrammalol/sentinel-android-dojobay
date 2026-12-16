@@ -47,6 +47,21 @@ class HomeSyncBannerTest {
     }
 
     @Test
+    fun publishWritesOnlyANewPercentOnAWaitingBanner() {
+        val writes = mutableListOf<SyncState>()
+        publishBootstrapLabel(SyncState.WaitingForTor(10), 20) { writes += it }
+        assertEquals(listOf(SyncState.WaitingForTor(20)), writes)
+
+        writes.clear()
+        publishBootstrapLabel(SyncState.WaitingForTor(20), 20) { writes += it }
+        publishBootstrapLabel(SyncState.Idle, 30) { writes += it }
+        publishBootstrapLabel(SyncState.WaitingForTor(90), 100) { writes += it }
+        publishBootstrapLabel(SyncState.Syncing(0, 1), 40) { writes += it }
+        publishBootstrapLabel(null, 15) { writes += it }
+        assertEquals(emptyList<SyncState>(), writes)
+    }
+
+    @Test
     fun aFinishedClimbAndAnyOtherBannerAreLeftAlone() {
         val waiting = SyncState.WaitingForTor(90)
         assertNull(bootstrapBannerProgress(waiting, 100))

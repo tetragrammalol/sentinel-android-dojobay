@@ -97,7 +97,7 @@ class UtxoDetailsActivity : SentinelActivity() {
             }
             address = it[0].addr
             coinPubKey = it[0].pubKey
-            showCoinAmount((df.format(it[0].value?.div(1e8))).toString() + " BTC")
+            showCoinAmount(df.format(it[0].value?.div(1e8)) + " BTC")
             // #713 leg-7: the detail address stripes like the list
             // row it came from. The copy dialog reads `address` (the
             // plain var) - the spans only recolor, never rewrite.

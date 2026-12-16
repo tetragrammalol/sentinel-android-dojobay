@@ -500,15 +500,14 @@ class NetworkActivity : SentinelActivity() {
                     // #98/#158: restore the row from holder state, then the
                     // tally - partial rounds keep the retry note.
                     // #779: a successful round already confirmed
-                    // reachability in complete(). Cancel a probe that
-                    // started during the burst so its in-flight fees
-                    // call cannot sit in Checking, and so a hanging
-                    // probe cannot later trip Could not confirm.
+                    // reachability in complete(). Cancel the probe and
+                    // any recovery wait so an in-flight fees call cannot
+                    // sit in Checking, a hanging probe cannot later trip
+                    // Could not confirm, and the wait cannot open
+                    // another fees read. Only this round's confirmation
+                    // counts, not an earlier registered count.
                     if (event.confirmedReachable) {
-                        dojoProbe?.cancel()
-                        dojoProbe = null
-                        dojoCheckingSince = null
-                        dojoRetrying = false
+                        cancelDojoProbe()
                     }
                     setDojoStatus()
                     this@NetworkActivity.showFloatingSnackBar(
@@ -717,7 +716,10 @@ class NetworkActivity : SentinelActivity() {
         val startedGeneration = DojoReachability.generation
         // The instance, not "any green". A stall must replace a green
         // that was already on the row, and must keep one recorded later.
-        val reachableAtStart = DojoReachability.current as? DojoContact.Reachable
+        // A Dojo error or a Tor/SOCKS failure recorded during this probe
+        // is kept the same way.
+        val contactAtStart = DojoReachability.current
+        val reachableAtStart = contactAtStart as? DojoContact.Reachable
         val job = lifecycleScope.launch {
             val mine = coroutineContext[Job]
             dojoProbe = mine
@@ -735,6 +737,7 @@ class NetworkActivity : SentinelActivity() {
                     DojoReachability.recordAppTimeoutIfUnconfirmed(
                         startedGeneration,
                         reachableAtStart,
+                        contactAtStart = contactAtStart,
                     )
                 }
             } catch (e: CancellationException) {

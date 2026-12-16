@@ -48,6 +48,7 @@ import org.robolectric.annotation.LooperMode
 import java.io.File
 import java.net.InetAddress
 import java.net.Proxy
+import java.net.SocketException
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -271,6 +272,50 @@ class NetworkActivityDojoRecoveryTest {
         val contact = DojoReachability.current
         assertTrue(contact is DojoContact.Unreachable)
         assertEquals("timeout", (contact as DojoContact.Unreachable).transport)
+    }
+
+    @Test(timeout = 30_000)
+    fun aDojoErrorDuringAStallStaysOnTheRowAtTheCap() {
+        feesMode = FeesMode.HANG
+        val activity = launch(torOn = true)
+        awaitFees(1)
+        DojoReachability.recordHttp(401, errorEnvelope = false, now = 50L)
+        advance(DojoRecovery.PROBE_TIMEOUT_MS + 1_000L)
+        idle()
+        assertEquals(DojoStatusRow.DOJO_ERROR, activity.status().text.toString())
+        assertEquals(DojoContact.DojoError(50L, 401, "auth"), DojoReachability.current)
+    }
+
+    @Test(timeout = 30_000)
+    fun aSocksFailureDuringAStallStaysOnTheRowAtTheCap() {
+        feesMode = FeesMode.HANG
+        val activity = launch(torOn = true)
+        awaitFees(1)
+        DojoReachability.recordTransport(SocketException("SOCKS connection failed"), now = 60L)
+        advance(DojoRecovery.PROBE_TIMEOUT_MS + 1_000L)
+        idle()
+        assertEquals(DojoStatusRow.TOR_LAYER, activity.status().text.toString())
+        val contact = DojoReachability.current
+        assertTrue(contact is DojoContact.Unreachable)
+        assertEquals("socks", (contact as DojoContact.Unreachable).transport)
+    }
+
+    @Test(timeout = 30_000)
+    fun aRegisteredBurstCancelsTheRecoveryWait() {
+        feesMode = FeesMode.ERROR
+        DojoRecoveryGate.onTorInterrupted()
+        launch(torOn = true)
+        awaitAttempts(1)
+        val afterFailure = feesHits.get()
+        KeyRegistrationBurst.complete(1, 0, 1)
+        idle()
+        advance(31_000L)
+        idle()
+        assertEquals(
+            "a registered burst must cancel the recovery wait",
+            afterFailure,
+            feesHits.get(),
+        )
     }
 
     @Test(timeout = 30_000)

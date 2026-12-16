@@ -243,13 +243,17 @@ internal object DojoReachability {
      * began, or null. A green that was already there is replaced: it
      * does not prove this check. A [DojoContact.Reachable] recorded
      * after the probe started (a different instance), or a newer
-     * generation, is left alone. The kind is the fixed "timeout" label,
-     * never an exception message.
+     * generation, is left alone. A [DojoContact.DojoError] or a
+     * Tor/SOCKS [DojoContact.Unreachable] recorded after the probe
+     * started is left alone too, so the row keeps that layer.
+     * [contactAtStart] is the contact when the probe began. The kind
+     * is the fixed "timeout" label, never an exception message.
      */
     fun recordAppTimeoutIfUnconfirmed(
         startedGeneration: Int,
         reachableAtStart: DojoContact.Reachable?,
         now: Long = System.currentTimeMillis(),
+        contactAtStart: DojoContact = reachableAtStart ?: DojoContact.Unknown,
     ) {
         commitAndDispatch {
             val live = current
@@ -257,9 +261,22 @@ internal object DojoReachability {
                 return@commitAndDispatch null
             }
             if (startedGeneration < generation) return@commitAndDispatch null
+            if (live !== contactAtStart && isSpecificProbeFailure(live)) {
+                return@commitAndDispatch null
+            }
+            lastError = remembered(
+                classifyDojoThrowable(SocketTimeoutException("timeout")),
+                path = null,
+                now = now,
+            )
             DojoContact.Unreachable(now, "timeout")
         }
     }
+
+    /** A Dojo answer or a Tor/SOCKS failure is a layer. A bare timeout is not. */
+    private fun isSpecificProbeFailure(live: DojoContact): Boolean =
+        live is DojoContact.DojoError ||
+            (live is DojoContact.Unreachable && live.transport != "timeout")
 
     private fun dropStaleFailure(startedEpoch: Int?, startedGeneration: Int?): Boolean {
         if (startedEpoch != null && !TorLiveness.gate.acceptsFailure(startedEpoch)) return true

@@ -158,6 +158,89 @@ class DojoReachabilityTest {
     }
 
     @Test
+    fun aProbeTimeoutKeepsADojoErrorOrSocksFailureRecordedDuringTheProbe() {
+        val atStart = DojoReachability.current
+        val generation = DojoReachability.generation
+        DojoReachability.recordHttp(401, errorEnvelope = false, now = 40L)
+        DojoReachability.recordAppTimeoutIfUnconfirmed(
+            generation, null, now = 50L, contactAtStart = atStart,
+        )
+        assertEquals(DojoContact.DojoError(40L, 401, "auth"), DojoReachability.current)
+
+        DojoReachability.reset()
+        val beforeSocks = DojoReachability.current
+        val socksGeneration = DojoReachability.generation
+        DojoReachability.recordTransport(
+            java.net.SocketException("SOCKS connection failed"), now = 60L,
+        )
+        DojoReachability.recordAppTimeoutIfUnconfirmed(
+            socksGeneration, null, now = 70L, contactAtStart = beforeSocks,
+        )
+        assertEquals(DojoContact.Unreachable(60L, "socks"), DojoReachability.current)
+
+        // That SOCKS failure was already on the row when the next probe
+        // started. This stall did not record a new layer, so the cap
+        // still says timeout.
+        val older = DojoReachability.current
+        val olderGeneration = DojoReachability.generation
+        DojoReachability.recordAppTimeoutIfUnconfirmed(
+            olderGeneration, null, now = 80L, contactAtStart = older,
+        )
+        assertEquals(DojoContact.Unreachable(80L, "timeout"), DojoReachability.current)
+    }
+
+    @Test
+    fun aProbeTimeoutRecordsTheTimeoutLastErrorAndLeavesASpecificOne() {
+        DojoReachability.forgetLastError()
+        DojoReachability.recordHttp(200, errorEnvelope = false, now = 10L)
+        val older = DojoReachability.current as DojoContact.Reachable
+        val generation = DojoReachability.generation
+        DojoReachability.recordAppTimeoutIfUnconfirmed(
+            generation, older, now = 11L, contactAtStart = older,
+        )
+        assertEquals(DojoContact.Unreachable(11L, "timeout"), DojoReachability.current)
+        val timeout = DojoReachability.lastError
+        assertEquals(DojoFailureLayer.TOR, timeout!!.layer)
+        assertEquals("SocketTimeoutException (timeout)", timeout.result)
+        assertEquals(11L, timeout.atMillis)
+
+        DojoReachability.reset()
+        DojoReachability.forgetLastError()
+        val atStart = DojoReachability.current
+        val during = DojoReachability.generation
+        DojoReachability.recordHttp(401, errorEnvelope = false, now = 40L, path = "/fees")
+        val specific = DojoReachability.lastError
+        DojoReachability.recordAppTimeoutIfUnconfirmed(
+            during, null, now = 50L, contactAtStart = atStart,
+        )
+        assertEquals(DojoContact.DojoError(40L, 401, "auth"), DojoReachability.current)
+        assertEquals(specific, DojoReachability.lastError)
+
+        DojoReachability.reset()
+        DojoReachability.forgetLastError()
+        DojoReachability.recordHttp(200, errorEnvelope = false, now = 10L)
+        val greenAtStart = DojoReachability.current as DojoContact.Reachable
+        val greenGeneration = DojoReachability.generation
+        DojoReachability.recordHttp(200, errorEnvelope = false, now = 20L)
+        DojoReachability.recordAppTimeoutIfUnconfirmed(
+            greenGeneration, greenAtStart, now = 21L, contactAtStart = greenAtStart,
+        )
+        assertEquals(DojoContact.Reachable(20L), DojoReachability.current)
+        assertNull(DojoReachability.lastError)
+
+        DojoReachability.recordHttp(500, errorEnvelope = false, now = 30L, path = "/fees")
+        val held = DojoReachability.lastError
+        val before = DojoReachability.generation
+        DojoReachability.reset()
+        DojoReachability.recordHttp(
+            200, errorEnvelope = false, now = 40L, startedGeneration = before,
+        )
+        assertTrue(DojoReachability.current is DojoContact.Reachable)
+        assertEquals(held, DojoReachability.lastError)
+        DojoReachability.forgetLastError()
+    }
+
+    @Test
     fun aFailureFromTheCurrentGenerationStillReplacesTheContact() {
         DojoReachability.confirmReachable(now = 20L)
         val current = DojoReachability.generation

@@ -338,6 +338,29 @@ class PinVault(
      * logged and tried again on the next unlock.
      */
     fun upgradeExisting(records: List<PayloadRecord>): Boolean {
+        // #787: previous-format files are decrypted with the PIN. Hold it
+        // for this call, and drop the string once every file we were shown
+        // is in the current format. An empty list was not inspected, so
+        // the PIN stays. The unlock thread may run this while the idle
+        // lock has paused other payload IO.
+        access.beginLegacyMigration()
+        try {
+            val complete = access.payloadSession.allowingPayloadIo {
+                upgradeExistingBody(records)
+            }
+            val inspected = records.isNotEmpty()
+            access.endLegacyMigration(!complete || !inspected)
+            return complete
+        } catch (e: CancellationException) {
+            access.endLegacyMigration(true)
+            throw e
+        } catch (e: Exception) {
+            access.endLegacyMigration(true)
+            throw e
+        }
+    }
+
+    private fun upgradeExistingBody(records: List<PayloadRecord>): Boolean {
         var complete = true
         for (record in records) {
             // #786: the rewrite only replaces the bytes it was derived from.

@@ -80,6 +80,10 @@ class DojoUtility {
     }
 
     private fun readPayload(): DojoPairing? {
+        // #787: do not open the payload while the idle lock has the key.
+        if (com.samourai.sentinel.core.access.AccessFactory.getInstance(null).payloadSession.isPaused) {
+            return dojoPayload
+        }
         // #258: no log here. Debug builds printed the whole pairing
         // (apikey + onion URL) on every read; the data classes also
         // redact their toString() now (see DojoPairing.kt), so no

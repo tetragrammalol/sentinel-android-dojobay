@@ -181,6 +181,9 @@ open class EntryActivity : AppCompatActivity() {
                 onSuccess = {
                     // #790: unlock tried to seal the PIN data; say so if it still could not.
                     warnIfPinWrapUnsealed(this@EntryActivity, PrefsPinMaterialStore(prefsUtil))
+                    // #787: the key is installed. Background payload work may
+                    // run again. This is before the covered activity resumes.
+                    accessFactory.payloadSession.resume()
                     delay(100)
                     dojoUtil.read()
                     navigate()
@@ -327,6 +330,10 @@ open class EntryActivity : AppCompatActivity() {
     private fun finishRelock(): Boolean {
         accessFactory.admitSession()
         accessFactory.updatePin()
+        // Unlock already resumed the session. A second resume is a no-op
+        // for jobs that have nothing left waiting, and it covers an erase
+        // that leaves this screen without the PIN success path.
+        accessFactory.payloadSession.resume()
         finish()
         return true
     }

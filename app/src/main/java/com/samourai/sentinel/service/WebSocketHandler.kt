@@ -12,7 +12,6 @@ import com.samourai.sentinel.api.endpointHostIsOnion
 import com.samourai.sentinel.core.SentinelState
 import com.samourai.sentinel.data.Tx
 import com.samourai.sentinel.data.repository.CollectionRepository
-import com.samourai.sentinel.data.repository.TransactionsRepository
 import com.samourai.sentinel.helpers.SafeJson
 import com.samourai.sentinel.helpers.fromUntrustedJson
 import com.samourai.sentinel.tor.EnumTorState
@@ -47,8 +46,8 @@ class WebSocketHandler : WebSocketListener() {
     private val context: Context by inject(Context::class.java)
     private val apiService: ApiService by inject(ApiService::class.java)
     private val monetaryUtil: MonetaryUtil by inject(MonetaryUtil::class.java)
-    private val transactionsRepository: TransactionsRepository
-            by inject(TransactionsRepository::class.java)
+    private val inboundRefreshes: InboundCollectionRefreshCoordinator
+            by inject(InboundCollectionRefreshCoordinator::class.java)
     private val collectionRepo: CollectionRepository
             by inject(CollectionRepository::class.java)
     private val prefsUtil: PrefsUtil by inject(PrefsUtil::class.java)
@@ -583,28 +582,24 @@ class WebSocketHandler : WebSocketListener() {
                 },
             )
 
-            //Get all associated keys with current tx
-            //Collection that associated with any of these keys will refreshed
-            val keys = tx.inputs.map { it.prev_out?.xpub?.m }.toMutableList()
-            keys.addAll(tx.out.map { it.xpub?.m })
-            keys.addAll(tx.inputs.map { it.prev_out?.addr })
-            keys.addAll(tx.out.map { it.addr })
-
-            collectionRepo.collectionsSnapshot().forEach {
-                it.pubs.forEach { pubKeyModel ->
-                    if (keys.contains(pubKeyModel.pubKey)) {
-                        ensureScope().launch {
-                            try {
-                                withContext(Dispatchers.IO) {
-                                    transactionsRepository.fetchFromServer(it.id)
-                                }
-                            } catch (e: Exception) {
-                                Timber.e(e)
-                            }
-                        }
+            // One request per affected collection, even when several of its
+            // pubs appear in the transaction. The application-lived
+            // coordinator performs the authoritative fetch and coalesces any
+            // further hints that arrive while that fetch is running.
+            val keys = mutableSetOf<String>()
+            tx.inputs.forEach { input ->
+                input.prev_out?.xpub?.m?.let(keys::add)
+            }
+            tx.out.forEach { output ->
+                output.xpub?.m?.let(keys::add)
+            }
+            val matchingCollectionIds = collectionRepo.collectionsSnapshot()
+                .mapNotNull { collection ->
+                    collection.id.takeIf {
+                        collection.pubs.any { pub -> pub.pubKey in keys }
                     }
                 }
-            }
+            inboundRefreshes.request(matchingCollectionIds)
         } catch (e: Exception) {
             Timber.e(e)
         }

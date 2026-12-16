@@ -27,9 +27,34 @@ class SweepPreviewStreetModeTest {
 
     @Test
     fun `street mode leaves the cost of the sweep transaction visible`() {
-        val text = SweepPreviewAmounts.costText(2_345L, streetMode = true)
+        val text = SweepPreviewAmounts.costText(2_345L, streetMode = true, balanceDisplayMode = "BTC")
         assertEquals("2345 sats", text)
         assertTrue(text.any { it.isDigit() })
+    }
+
+    @Test
+    fun `street mode leaves the fee visible when the display preference is not masked`() {
+        for (pref in listOf("BTC", "SATS", null)) {
+            val text = SweepPreviewAmounts.costText(2_345L, streetMode = true, balanceDisplayMode = pref)
+            assertEquals(pref ?: "default", "2345 sats", text)
+            assertTrue(text.any { it.isDigit() })
+        }
+    }
+
+    @Test
+    fun `a masked display preference hides the sweep fee`() {
+        assertEquals(
+            BalanceDisplayFormatter.MASKED_TEXT,
+            SweepPreviewAmounts.costText(2_345L, streetMode = true, balanceDisplayMode = "MASKED"),
+        )
+        assertEquals(
+            BalanceDisplayFormatter.MASKED_TEXT,
+            SweepPreviewAmounts.costText(2_345L, streetMode = false, balanceDisplayMode = "MASKED"),
+        )
+        assertFalse(
+            SweepPreviewAmounts.costText(2_345L, streetMode = true, balanceDisplayMode = "MASKED")
+                .any { it.isDigit() }
+        )
     }
 
     @Test
@@ -53,10 +78,8 @@ class SweepPreviewStreetModeTest {
         // The cost is written in one place (plus the "-" for an unusable custom rate).
         val costWrites = Regex("""binding\.totalMinerFee\.text\s*=\s*([^\n]+)""")
             .findAll(preview).map { it.groupValues[1].trim() }.toList()
-        assertEquals(
-            listOf("\"-\"", "SweepPreviewAmounts.costText(feeSats, streetMode())"),
-            costWrites.sorted()
-        )
+        assertEquals(listOf("\"-\"", "SweepPreviewAmounts.costText("), costWrites.sorted())
+        assertTrue(preview.contains("prefsUtil.balanceDisplayMode"))
         assertFalse(Regex("""\} sats"|\bfee sats"""").containsMatchIn(preview))
 
         // Initial render, slider change, custom rate, back-to-slider and the

@@ -57,8 +57,9 @@ import java.util.*
  * #210: recreation-safe shape. Tx is not Parcelable, so it travels in
  * `arguments` as its Gson JSON form (the same serialization the Room
  * converters already use for its input/output lists) and is parsed once,
- * lazily, then cached for the sheet's lifetime. The street-mode `secure`
- * flag rides the base-class argument.
+ * lazily, then cached for the sheet's lifetime. The `secure` flag
+ * rides the base-class argument. Callers pass Disable Screenshots,
+ * not Street Mode.
  */
 class TransactionsDetailsBottomSheet() : GenericBottomSheet() {
 
@@ -76,7 +77,7 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet() {
             return parsed
         }
 
-    /** #210: street-mode flag, read from arguments so it survives recreation. */
+    /** #210: Disable Screenshots flag, read from arguments so it survives recreation. */
     private val secure: Boolean
         get() = arguments?.getBoolean(GenericBottomSheet.ARG_SECURE, false) == true
 
@@ -211,8 +212,8 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet() {
         // utxo_labels by the same pure resolver the tx rows use. The
         // observer registers in onViewCreated, so it re-registers on
         // every recreation (the #210 shape) and Room re-delivers the
-        // map. Street mode hides the row, same rule as the tx label;
-        // empty resolution keeps it GONE (its layout default).
+        // map. Disable Screenshots hides the row. Street Mode does not.
+        // Empty resolution keeps it GONE (its layout default).
         if (secure) {
             binding.txDetailsUtxoLabelsRow.visibility = View.GONE
         } else {

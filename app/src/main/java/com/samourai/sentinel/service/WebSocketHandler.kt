@@ -7,7 +7,6 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import androidx.core.net.toUri
 import com.samourai.sentinel.api.ApiService
 import com.samourai.sentinel.core.SentinelState
 import com.samourai.sentinel.data.Tx
@@ -211,9 +210,16 @@ class WebSocketHandler : WebSocketListener() {
 
         Timber.i("OnConnect(reason=$reason)")
 
-        val scheme = if (apiEndPoint.isHttps) "wss://" else "ws://"
-        val webSocketEndPoint = (scheme + apiEndPoint.host + "/" +
-                apiEndPoint.pathSegments.joinToString("/") + "/inv").toUri()
+        // Port stays on the HttpUrl. A hand-built host string dropped it,
+        // so the socket opened on 80 or 443 and could present the Dojo
+        // token to a different service on that port. A mismatch does not
+        // connect, and does not fall back to the default port.
+        val webSocketEndPoint = dojoPushSocketUrl(apiEndPoint)
+        if (!dojoPushOriginMatches(apiEndPoint, webSocketEndPoint)) {
+            reportPushMismatch()
+            synchronized(socketMutex) { socketState = SocketState.IDLE }
+            return null
+        }
 
         val client = try {
             ApiService.buildClient(
@@ -247,7 +253,7 @@ class WebSocketHandler : WebSocketListener() {
         return ensureScope().launch {
             try {
                 val request = Request.Builder()
-                    .url(webSocketEndPoint.toString())
+                    .url(webSocketEndPoint)
                     .build()
                 synchronized(socketMutex) {
                     socket = client.newWebSocket(request, this@WebSocketHandler)
@@ -406,34 +412,84 @@ class WebSocketHandler : WebSocketListener() {
         }
         reconnectPolicy.reset()
         socketStatus = Status.CONNECTED
-        subscribeBlocks(webSocket)
-        subscribeNewTx(webSocket)
-    }
-
-    private fun subscribeNewTx(webSocket: WebSocket) {
-        collectionRepo.collectionsSnapshot().forEach { pubKeyCollection ->
-            pubKeyCollection.pubs.forEach {
-                val payload = JSONObject().apply {
-                    put("op", "addr_sub")
-                    put("addr", it.pubKey)
-                    addToken()
-                }.toString()
-                val item = webSocket.send(payload)
-                Timber.d("SubscribeTx status:$item op:addr_sub")
-            }
+        val blocks = subscribeBlocks(webSocket)
+        if (blocks == SubscribeResult.MISMATCH) return
+        if (subscribeNewTx(webSocket) == SubscribeResult.SENT) {
+            DojoPushNotices.clear()
         }
     }
 
-    private fun subscribeBlocks(webSocket: WebSocket) {
-        try {
-            val payload = JSONObject().apply {
-                put("op", "blocks_sub")
-                addToken()
-            }.toString()
-            val item = webSocket.send(payload)
-            Timber.d("SubscribeBlocks status:$item op:blocks_sub")
+    private enum class SubscribeResult { SENT, MISMATCH, FAILED }
+
+    /**
+     * Read the token before the origin check. A re-pair clears the token
+     * before it moves the endpoint, so a frame that passes the check was
+     * not given a newer pairing's token. A miss does not send the frame:
+     * the body would still carry watched addresses to the wrong origin.
+     */
+    private fun sendDojoPush(
+        webSocket: WebSocket,
+        op: String,
+        address: String?,
+        logName: String,
+    ): SubscribeResult {
+        val token = prefsUtil.authorization
+        val matches = pushOriginMatches(webSocket)
+        val payload = dojoPushFrame(
+            op = op,
+            address = address,
+            token = token,
+            dojoEnabled = SentinelState.isDojoEnabled(),
+            originMatches = matches,
+        )
+        if (!matches) {
+            reportPushMismatch()
+            webSocket.cancel()
+            return SubscribeResult.MISMATCH
+        }
+        return try {
+            val item = webSocket.send(payload.toString())
+            Timber.d("$logName status:$item op:$op")
+            SubscribeResult.SENT
         } catch (er: Exception) {
             Timber.e(er)
+            SubscribeResult.FAILED
+        }
+    }
+
+    private fun subscribeNewTx(webSocket: WebSocket): SubscribeResult {
+        for (pubKeyCollection in collectionRepo.collectionsSnapshot()) {
+            for (pub in pubKeyCollection.pubs) {
+                val result = sendDojoPush(webSocket, "addr_sub", pub.pubKey, "SubscribeTx")
+                if (result != SubscribeResult.SENT) return result
+            }
+        }
+        return SubscribeResult.SENT
+    }
+
+    private fun subscribeBlocks(webSocket: WebSocket): SubscribeResult {
+        return sendDojoPush(webSocket, "blocks_sub", null, "SubscribeBlocks")
+    }
+
+    /**
+     * The live socket, after OkHttp has rewritten ws/wss to http/https,
+     * against the endpoint configured now. Unparseable or missing
+     * configuration fails closed.
+     */
+    private fun pushOriginMatches(webSocket: WebSocket): Boolean {
+        val configured = try {
+            apiService.getAPIUrl()?.toHttpUrl()
+        } catch (e: ApiService.ApiNotConfigured) {
+            null
+        } catch (e: IllegalArgumentException) {
+            null
+        } ?: return false
+        return dojoPushOriginMatches(configured, webSocket.request().url)
+    }
+
+    private fun reportPushMismatch() {
+        if (DojoPushNotices.reportMismatch()) {
+            Timber.w(DojoPushNotices.LOG)
         }
     }
 
@@ -521,12 +577,6 @@ class WebSocketHandler : WebSocketListener() {
         socketStatus = Status.DISCONNECTED
         if (mainJob.isActive) {
             mainJob.cancel("Dispose")
-        }
-    }
-
-    private fun JSONObject.addToken() {
-        if (SentinelState.isDojoEnabled()) {
-            put("at", prefsUtil.authorization)
         }
     }
 }

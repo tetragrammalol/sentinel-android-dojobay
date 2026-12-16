@@ -1,8 +1,9 @@
 package com.samourai.sentinel.ui.whatsnew
 
+import com.samourai.sentinel.helpers.JsonSource
+import com.samourai.sentinel.helpers.SafeJson
 import org.json.JSONArray
 import org.json.JSONException
-import org.json.JSONObject
 
 /**
  * #772: in-app notes bundled in the APK, keyed by versionName.
@@ -19,8 +20,10 @@ internal class WhatsNewCatalog(
 
     companion object {
         fun parse(json: String): WhatsNewCatalog {
+            // Bundled in the APK. Screened as local JSON so org.json never
+            // sees the string from this class.
             val root = try {
-                JSONObject(json)
+                SafeJson.parseObject(json, JsonSource.LOCAL)
             } catch (e: JSONException) {
                 return WhatsNewCatalog(emptyMap())
             }

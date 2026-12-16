@@ -238,7 +238,7 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
      * opens the migration screen, which imports it or removes it.
      */
     private fun refreshLegacySentinelNotice() {
-        val pref = findPreference<Preference>("legacySentinel") ?: return
+        if (findPreference<Preference>("legacySentinel") == null) return
         if (!isAdded) return
         val dat = requireContext().openLegacySentinelDat()
         val pinConfigured = prefsUtil.isPinConfigured()

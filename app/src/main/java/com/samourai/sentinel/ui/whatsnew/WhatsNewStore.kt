@@ -6,8 +6,13 @@ import android.content.Context
  * #772: the only thing stored is the versionName whose notes were
  * dismissed, or that had nothing to show. It is its own preferences
  * file, not the wallet prefs, so a backup export and an erase do not
- * carry it and cannot put a key or an account id here. Writes use
- * commit so a process death after dismiss cannot show the popup again.
+ * carry it and cannot put a key or an account id here.
+ *
+ * The write is [commit], not apply(). apply() can still be queued
+ * when the process is killed in the moment after Got it, and the
+ * next open would show the popup again. The value is one version
+ * string, so the blocking write is what makes a dismissal survive
+ * that process death.
  */
 internal class WhatsNewStore(context: Context) {
 

@@ -19,6 +19,7 @@ import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.views.applyScreenshotPolicy
 import com.samourai.sentinel.ui.views.hasShowingLockScreen
 import com.samourai.sentinel.ui.views.screenshotsBlocked
+import com.samourai.sentinel.ui.whatsnew.WhatsNew
 import com.samourai.sentinel.ui.views.swipeLayout.SwipeBackLayout
 import com.samourai.sentinel.ui.views.swipeLayout.app.SwipeBackActivityBase
 import com.samourai.sentinel.ui.views.swipeLayout.app.SwipeBackActivityHelper
@@ -127,6 +128,19 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
     /** Resume work for subclasses. Never called while the session is expired. */
     protected open fun onAdmittedResume() {}
 
+    /**
+     * #772: the notes dialog is a separate window. Leaving this screen,
+     * including a stop or the lock screen covering it, closes that
+     * window first so it cannot stay visible over the PIN pad. Closing
+     * it here is not a dismissal, so the notes can show again after unlock.
+     */
+    override fun onPause() {
+        if (!isChangingConfigurations) {
+            WhatsNew.dismiss(supportFragmentManager)
+        }
+        super.onPause()
+    }
+
     /** #290: true while a re-lock launched from this activity is on its way up. */
     internal var relocking = false
         private set
@@ -154,6 +168,9 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
      */
     private fun lockInPlace() {
         if (relocking) return
+        // Close the notes before the lock activity is started. onPause
+        // also closes them, but that runs after the lock window is up.
+        WhatsNew.dismiss(supportFragmentManager)
         relocking = true
         startActivity(EntryActivity.relockIntent(this))
     }

@@ -1,6 +1,7 @@
 package com.samourai.sentinel.ui.whatsnew
 
 import android.app.Application
+import android.content.ClipDescription
 import android.content.Context
 import android.os.Bundle
 import android.os.Looper
@@ -84,10 +85,12 @@ class WhatsNewDialogTest {
         assertNull(store.seenVersion())
         assertNotNull(activity.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG))
         val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-        assertEquals(
-            releaseNotesAddress("1.2.0"),
-            clipboard.primaryClip?.getItemAt(0)?.text?.toString(),
-        )
+        val clip = clipboard.primaryClip
+        assertEquals(releaseNotesAddress("1.2.0"), clip?.getItemAt(0)?.text?.toString())
+        assertEquals(true, clip?.description?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE))
+        assertNull(org.robolectric.Shadows.shadowOf(activity).nextStartedActivity)
+        assertFalse(whatsNewClip("Release notes", "https://example.invalid", sdkInt = 32)
+            .description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true)
 
         dialog.requireDialog().findViewById<View>(R.id.whats_new_dismiss).performClick()
         idle(activity)

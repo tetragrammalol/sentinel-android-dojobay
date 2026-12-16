@@ -1,10 +1,13 @@
 package com.samourai.sentinel.ui.whatsnew
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.DialogInterface
+import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
 import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
@@ -130,7 +133,7 @@ class WhatsNewDialog : DialogFragment() {
         if (address.isBlank()) return
         val clipboard = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(
-            ClipData.newPlainText(getString(R.string.whats_new_clip_label), address)
+            whatsNewClip(getString(R.string.whats_new_clip_label), address)
         )
         Toast.makeText(requireContext(), R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show()
     }
@@ -172,3 +175,18 @@ class WhatsNewDialog : DialogFragment() {
 
 private fun Context.getColorCompat(color: Int): Int =
     androidx.core.content.ContextCompat.getColor(this, color)
+
+/**
+ * The release address is public, but a clipboard preview would still
+ * put it on screen over the lock screen. Android 13 and later hide a
+ * clip that is marked sensitive. Older releases have no such flag.
+ */
+internal fun whatsNewClip(label: String, text: String, sdkInt: Int = Build.VERSION.SDK_INT): ClipData {
+    val clip = ClipData.newPlainText(label, text)
+    if (sdkInt >= Build.VERSION_CODES.TIRAMISU) {
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+        }
+    }
+    return clip
+}

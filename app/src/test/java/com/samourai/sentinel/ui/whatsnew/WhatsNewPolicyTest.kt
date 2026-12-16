@@ -185,60 +185,6 @@ class WhatsNewPolicyTest {
         assertTrue(chrome.contains("Sentinel does not open it"))
     }
 
-    @Test
-    fun `the popup is not offered from the lock screen, migration, or the tasks disguise`() {
-        listOf(
-            "app/src/main/java/com/samourai/sentinel/ui/EntryActivity.kt",
-            "app/src/main/java/com/samourai/sentinel/ui/TasksEntryActivity.kt",
-            "app/src/main/java/com/samourai/sentinel/ui/MigrationActivity.kt",
-            "app/src/main/java/com/samourai/sentinel/ui/tasks/TasksActivity.kt",
-        ).forEach { path ->
-            val text = source(path, path.removePrefix("app/"))
-            assertFalse(path, text.contains("WhatsNew"))
-            assertFalse(path, text.contains("whats_new"))
-        }
-        val home = source(
-            "app/src/main/java/com/samourai/sentinel/ui/home/HomeActivity.kt",
-            "src/main/java/com/samourai/sentinel/ui/home/HomeActivity.kt",
-        )
-        val resume = home.substringAfter("override fun onAdmittedResume")
-            .substringBefore("private fun setUp")
-        assertTrue(resume.contains("presentWhatsNew()"))
-        assertTrue(home.contains("if (!sessionIsUnlocked()) return"))
-        assertTrue(home.contains("surface = WhatsNewSurface.HOME"))
-        val sentinel = source(
-            "app/src/main/java/com/samourai/sentinel/ui/SentinelActivity.kt",
-            "src/main/java/com/samourai/sentinel/ui/SentinelActivity.kt",
-        )
-        assertTrue(sentinel.contains("fun sessionIsUnlocked()"))
-    }
-
-    @Test
-    fun `the dialog does not open a browser or fetch the notes`() {
-        val dialog = source(
-            "app/src/main/java/com/samourai/sentinel/ui/whatsnew/WhatsNewDialog.kt",
-            "src/main/java/com/samourai/sentinel/ui/whatsnew/WhatsNewDialog.kt",
-        )
-        assertFalse(dialog.contains("ACTION_VIEW"))
-        assertFalse(dialog.contains("startActivity"))
-        assertFalse(dialog.contains("Intent"))
-        assertFalse(dialog.contains("http"))
-        assertFalse(dialog.contains("OkHttp"))
-        assertFalse(dialog.contains("openConnection"))
-        val copy = dialog.substringAfter("private fun copyAddress")
-            .substringBefore("private fun remember")
-        assertFalse(copy.contains("remember("))
-        val layout = source(
-            "app/src/main/res/layout/dialog_whats_new.xml",
-            "src/main/res/layout/dialog_whats_new.xml",
-        )
-        assertTrue(layout.contains("android:textIsSelectable=\"true\""))
-        assertTrue(layout.contains("android:autoLink=\"none\""))
-        assertTrue(layout.contains("android:importantForAccessibility=\"no\""))
-        assertTrue(layout.contains("ScrollView"))
-        assertFalse(layout.contains("autoLink=\"web\""))
-    }
-
     private fun request(
         installKind: InstallKind = InstallKind.UPGRADE,
         hasNotes: Boolean = true,

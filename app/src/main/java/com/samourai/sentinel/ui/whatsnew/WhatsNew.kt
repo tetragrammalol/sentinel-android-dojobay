@@ -55,8 +55,21 @@ internal object WhatsNew {
                     secureWindow,
                 )
             }
+        } catch (e: java.util.concurrent.CancellationException) {
+            throw e
         } catch (e: RuntimeException) {
             Timber.w("What's new could not be offered: %s", e.javaClass.simpleName)
+        }
+    }
+
+    /** Drop the popup when its host leaves the foreground or locks. Does not count as a dismissal. */
+    fun dismiss(fragmentManager: FragmentManager) {
+        val showing = fragmentManager.findFragmentByTag(WhatsNewDialog.TAG) as? DialogFragment ?: return
+        if (!showing.isAdded) return
+        try {
+            showing.dismissAllowingStateLoss()
+        } catch (e: IllegalStateException) {
+            Timber.w("What's new could not be closed: %s", e.javaClass.simpleName)
         }
     }
 
@@ -77,7 +90,15 @@ internal object WhatsNew {
         ).showNow(fragmentManager, WhatsNewDialog.TAG)
     }
 
+    /**
+     * Tests point these at a fixture catalog and an upgrade. Production
+     * leaves them unset, so Home reads the bundled file and the package times.
+     */
+    internal var catalogOverride: WhatsNewCatalog? = null
+    internal var installKindOverride: InstallKind? = null
+
     fun catalog(context: Context): WhatsNewCatalog {
+        catalogOverride?.let { return it }
         return try {
             context.assets.open(ASSET).bufferedReader().use { reader ->
                 WhatsNewCatalog.parse(reader.readText())
@@ -92,6 +113,7 @@ internal object WhatsNew {
 }
 
 internal fun installKindOf(context: Context): InstallKind {
+    WhatsNew.installKindOverride?.let { return it }
     return try {
         val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.packageManager.getPackageInfo(

@@ -41,6 +41,7 @@ class PinStorageMigrationTest {
 
     @After
     fun cleanup() {
+        PinVault.beforePinDeriveForTest = null
         clearAccess()
         AccessFactory.setClockForTest(null)
     }
@@ -250,7 +251,7 @@ class PinStorageMigrationTest {
     }
 
     @Test
-    fun legacyUnlockDoesNotReplaceAStoredWrap() {
+    fun storedWrapIsOpenedAndALeftoverHashDoesNotReplaceIt() {
         val store = MemoryPinMaterialStore()
         PinVault(store, access, NoAtRestSealer).enable(PIN)
         val wrap = store.pinKeyMaterial
@@ -293,19 +294,42 @@ class PinStorageMigrationTest {
     }
 
     @Test
-    fun aWrapThatDoesNotReadBackIsRestoredAndTheVerifierStays() {
-        val store = object : PinMaterialStore {
-            override var pinHash: String? = legacyPinHash(PIN)
-            override var pinEnabled: Boolean? = true
-            private var kept: String? = ""
-            override var pinKeyMaterial: String?
-                get() = kept
-                set(value) {
-                    kept = if (value.isNullOrEmpty()) value else "mutated"
-                }
-        }
+    fun firstPinSetDoesNotReplaceAWrapSavedDuringDerivation() {
+        val donor = MemoryPinMaterialStore()
+        PinVault(donor, access, NoAtRestSealer).enable(PIN)
+        val savedWrap = donor.pinKeyMaterial
+        val savedKey = access.dataKey!!.copyOf()
+        clearAccess()
 
-        val result = PinVault(store, access, NoAtRestSealer).unlock(PIN)
+        val store = MemoryPinMaterialStore()
+        store.pinHash = legacyPinHash(PIN)
+        store.pinEnabled = true
+        PinVault.beforePinDeriveForTest = { store.pinKeyMaterial = savedWrap }
+        var rejected = false
+        try {
+            PinVault(store, access, NoAtRestSealer).enable(PIN)
+        } catch (e: Exception) {
+            rejected = true
+        } finally {
+            PinVault.beforePinDeriveForTest = null
+        }
+        assertTrue(rejected)
+        assertEquals(savedWrap, store.pinKeyMaterial)
+        assertEquals(legacyPinHash(PIN), store.pinHash)
+        assertNull(access.dataKey)
+        assertNull(access.pin)
+
+        assertEquals(UnlockResult.Success, PinVault(store, access, NoAtRestSealer).unlock(PIN))
+        assertTrue(savedKey.contentEquals(access.dataKey))
+        savedKey.fill(0)
+    }
+
+    @Test
+    fun aStoredWrapThatDoesNotOpenIsRestoredAndTheVerifierStays() {
+        val store = MemoryPinMaterialStore()
+        store.pinHash = legacyPinHash(PIN)
+        store.pinEnabled = true
+        val result = PinVault(store, access, OpenOnceThenFailSealer()).unlock(PIN)
         assertTrue(result is UnlockResult.Unavailable)
         assertEquals(legacyPinHash(PIN), store.pinHash)
         assertTrue(store.pinKeyMaterial.isNullOrBlank())
@@ -396,6 +420,25 @@ class PinStorageMigrationTest {
     private fun legacyPinHash(pin: String): String {
         val digest = MessageDigest.getInstance("SHA-256")
         return Hash(digest.digest(pin.toByteArray(Charsets.UTF_8))).toString()
+    }
+
+    /**
+     * The first open is the one [PinVault] uses while building the wrap.
+     * The next open is the check of the stored wrap, and it fails.
+     * The store itself keeps the string that was written.
+     */
+    private class OpenOnceThenFailSealer : AtRestSealer {
+        private val key = ByteArray(AesGcm.KEY_LEN).also { SecureRandom().nextBytes(it) }
+        private var opens = 0
+        override val seals: Boolean = true
+        override fun seal(plain: ByteArray): ByteArray = AesGcm.encrypt(key, plain)
+        override fun open(sealed: ByteArray): ByteArray {
+            opens += 1
+            if (opens > 1) {
+                throw IllegalStateException("open failed")
+            }
+            return AesGcm.decrypt(key, sealed)
+        }
     }
 
     private class MemorySealer : AtRestSealer {

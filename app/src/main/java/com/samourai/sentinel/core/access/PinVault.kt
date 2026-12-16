@@ -58,7 +58,7 @@ class PinVault(
             // #790: a sealed wrap is not replaced by an unsealed one.
             val previous = store.pinKeyMaterial
             val wrapped = wrapDek(pin, current, allowUnsealed = !store.isWrapSealed())
-            if (!commitVerifiedWrap(previous, wrapped)) {
+            if (!commitVerifiedWrap(pin, current, previous, wrapped)) {
                 throw IllegalStateException("wrap was not stored")
             }
             markIfSealed()
@@ -90,9 +90,12 @@ class PinVault(
         }
         val dek = ByteArray(AesGcm.KEY_LEN)
         random.nextBytes(dek)
+        // Snapshot before Argon2id. A wrap saved while we derive must not
+        // be compared with itself and then overwritten.
+        val previous = store.pinKeyMaterial
         try {
             val wrapped = wrapDek(pin, dek)
-            if (!commitVerifiedWrap(store.pinKeyMaterial, wrapped)) {
+            if (!commitVerifiedWrap(pin, dek, previous, wrapped)) {
                 throw IllegalStateException("wrap was not stored")
             }
         } catch (e: Exception) {
@@ -210,12 +213,6 @@ class PinVault(
         if (!legacyMatches(pin)) {
             return UnlockResult.WrongPin
         }
-        // #788: never mint over a wrap. The blank check above is what
-        // selects this branch; repeat it at the write.
-        if (!store.pinKeyMaterial.isNullOrBlank()) {
-            Timber.w("Legacy unlock refused because a wrap is already stored")
-            return UnlockResult.Unavailable(UNAVAILABLE)
-        }
         access.pin = pin
         access.setPinProtected(true)
         access.setIsLoggedIn(true)
@@ -224,7 +221,7 @@ class PinVault(
         try {
             val previous = store.pinKeyMaterial
             val wrapped = wrapDek(pin, dek)
-            if (!commitVerifiedWrap(previous, wrapped)) {
+            if (!commitVerifiedWrap(pin, dek, previous, wrapped)) {
                 throw IllegalStateException("wrap was not stored")
             }
             store.pinEnabled = true
@@ -266,13 +263,21 @@ class PinVault(
     }
 
     /**
-     * #788: stores a wrap that [wrapDek] has already checked, then drops
-     * the legacy verifier. If the store does not read that same value back,
-     * the previous wrap is restored and the verifier stays.
+     * #788: stores a wrap [wrapDek] has already checked, then opens that
+     * stored value and checks it decrypts [dek]. The legacy verifier is
+     * removed only after that. If the stored wrap does not open, [previous]
+     * is restored and the verifier stays.
      *
-     * A blank [previous] never overwrites a wrap that is already stored.
+     * [previous] is the value from before derivation. A blank [previous]
+     * never overwrites a wrap that is already stored, including one saved
+     * while Argon2id was running.
      */
-    private fun commitVerifiedWrap(previous: String?, wrapped: String): Boolean {
+    private fun commitVerifiedWrap(
+        pin: String,
+        dek: ByteArray,
+        previous: String?,
+        wrapped: String,
+    ): Boolean {
         if (wrapped.isBlank()) {
             return false
         }
@@ -282,12 +287,39 @@ class PinVault(
             return false
         }
         store.pinKeyMaterial = wrapped
-        if (store.pinKeyMaterial != wrapped) {
+        try {
+            if (!storedWrapDecrypts(pin, dek)) {
+                store.pinKeyMaterial = previous ?: ""
+                return false
+            }
+        } catch (e: CancellationException) {
             store.pinKeyMaterial = previous ?: ""
-            return false
+            throw e
         }
         markPayloadsCurrent()
         return true
+    }
+
+    /**
+     * Opens the wrap now in the store and checks it is [dek].
+     * The seal-removed marker is not applied: this wrap was just written,
+     * and the marker is updated only after this check passes.
+     */
+    private fun storedWrapDecrypts(pin: String, dek: ByteArray): Boolean {
+        val material = store.pinKeyMaterial
+        if (material.isNullOrBlank()) {
+            return false
+        }
+        val opened = try {
+            openDek(pin, material, ignoreRemovedSeal = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return false
+        }
+        val ok = opened.contentEquals(dek)
+        opened.fill(0)
+        return ok
     }
 
     /**
@@ -571,15 +603,17 @@ class PinVault(
         val salt = ByteArray(SALT_LEN)
         random.nextBytes(salt)
         val pinChars = pin.toCharArray()
-        val kek = Argon2Kdf.derive(
-            pinChars,
-            salt,
-            Argon2Kdf.PIN_MEMORY_KIB,
-            Argon2Kdf.PIN_ITERATIONS,
-            Argon2Kdf.PIN_PARALLELISM,
-            AesGcm.KEY_LEN
-        )
+        var kek = ByteArray(0)
         try {
+            beforePinDeriveForTest?.invoke()
+            kek = Argon2Kdf.derive(
+                pinChars,
+                salt,
+                Argon2Kdf.PIN_MEMORY_KIB,
+                Argon2Kdf.PIN_ITERATIONS,
+                Argon2Kdf.PIN_PARALLELISM,
+                AesGcm.KEY_LEN
+            )
             val inner = AesGcm.encrypt(kek, dek)
             val sealedWrap = trySeal(inner)
             if (sealedWrap == null && !allowUnsealed) {
@@ -607,7 +641,7 @@ class PinVault(
         }
     }
 
-    private fun openDek(pin: String, material: String): ByteArray {
+    private fun openDek(pin: String, material: String, ignoreRemovedSeal: Boolean = false): ByteArray {
         val json = try {
             // #555: stored material is untrusted input; SafeJson caps
             // depth and value count before org.json runs.
@@ -652,7 +686,9 @@ class PinVault(
         } else {
             // #790: an unsealed wrap after a seal was recorded is a copy
             // of an earlier wrap written back. Refused, and not resealed.
-            if (sealMarkerIsSet()) {
+            // The just-written check skips this: the marker is updated
+            // only after that wrap has been opened.
+            if (!ignoreRemovedSeal && sealMarkerIsSet()) {
                 throw SealRemovedException()
             }
             wrap
@@ -718,6 +754,12 @@ class PinVault(
         internal const val PIN_DATA_MISSING =
             "Saved PIN data is missing from app settings, but wallet data is encrypted. Restore from a backup."
         private val random = SecureRandom()
+
+        /**
+         * Test seam. Runs after the pre-derivation snapshot and before
+         * Argon2id, so a test can save a wrap in that window.
+         */
+        internal var beforePinDeriveForTest: (() -> Unit)? = null
     }
 }
 

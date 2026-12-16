@@ -243,21 +243,102 @@ class XpubRegistrationRoundTest {
     }
 
     @Test
-    fun `cancellation re-arms the gate`() {
+    fun `cancellation marks untried paths and re-arms the gate`() {
         runBlocking {
             try {
                 assertTrue(KeyRegistrationBurst.markStarted())
                 registerListedPaths(
-                    paths = listOf(path("a")),
+                    paths = listOf(path("a"), path("b"), path("c")),
                     retry = false,
                     endpointEnabled = { true },
-                    send = { throw CancellationException("stop") },
+                    send = { item ->
+                        if (item.pubKey != "a") throw CancellationException("stop")
+                        accepted()
+                    },
                 )
             } catch (_: CancellationException) {
             }
         }
         assertFalse(KeyRegistrationBurst.inFlight)
+        assertEquals(listOf("b", "c"), KeyRegistrationBurst.claimRetry()?.map { it.pubKey })
+        KeyRegistrationBurst.markFinished()
+    }
+
+    @Test
+    fun `the same xpub and purpose is one path`() = runBlocking {
+        val sent = mutableListOf<String>()
         assertTrue(KeyRegistrationBurst.markStarted())
+        registerListedPaths(
+            paths = listOf(path("a"), path("a")),
+            retry = false,
+            endpointEnabled = { true },
+            send = { item ->
+                sent += item.pubKey
+                rejected(400)
+            },
+        )
+        assertEquals(listOf("a"), sent)
+        assertEquals("0 of 1 registered", KeyRegistrationBurst.statusText("Enabled"))
+        val retry = KeyRegistrationBurst.claimRetry()
+        registerListedPaths(
+            paths = retry!!,
+            retry = true,
+            endpointEnabled = { true },
+            send = { accepted() },
+        )
+        assertEquals("Enabled", KeyRegistrationBurst.statusText("Enabled"))
+        assertFalse(KeyRegistrationBurst.hasFailedPaths())
+    }
+
+    @Test
+    fun `a retry that registers nothing does not confirm reachability`() = runBlocking {
+        DojoReachability.recordHttp(500, errorEnvelope = false, now = 10L)
+        assertTrue(KeyRegistrationBurst.markStarted())
+        registerListedPaths(
+            paths = listOf(path("a"), path("b")),
+            retry = false,
+            endpointEnabled = { true },
+            send = { item ->
+                if (item.pubKey == "a") accepted() else rejected(400)
+            },
+        )
+        assertTrue(DojoReachability.current is com.samourai.sentinel.core.DojoContact.Reachable)
+        DojoReachability.recordHttp(500, errorEnvelope = false, now = 20L)
+        val generation = DojoReachability.generation
+        val retry = KeyRegistrationBurst.claimRetry()
+        registerListedPaths(
+            paths = retry!!,
+            retry = true,
+            endpointEnabled = { true },
+            send = { rejected(400) },
+        )
+        assertTrue(DojoReachability.current is com.samourai.sentinel.core.DojoContact.DojoError)
+        assertEquals(generation, DojoReachability.generation)
+    }
+
+    @Test
+    fun `a changed pairing or a missing xpub is not sent`() = runBlocking {
+        assertTrue(KeyRegistrationBurst.markStarted())
+        registerListedPaths(
+            paths = listOf(path("a"), path("b")),
+            retry = false,
+            endpointEnabled = { true },
+            pairingGeneration = 1L,
+            send = { item -> if (item.pubKey == "a") accepted() else rejected(400) },
+        )
+        assertNull(KeyRegistrationBurst.claimRetry(pairingGeneration = 2L))
+        assertFalse(KeyRegistrationBurst.hasFailedPaths())
+        KeyRegistrationBurst.markFinished()
+        assertTrue(KeyRegistrationBurst.markStarted())
+        registerListedPaths(
+            paths = listOf(path("a"), path("b")),
+            retry = false,
+            endpointEnabled = { true },
+            pairingGeneration = 3L,
+            send = { item -> if (item.pubKey == "a") accepted() else rejected(400) },
+        )
+        val kept = KeyRegistrationBurst.claimRetry(pairingGeneration = 3L) { it.pubKey == "a" }
+        assertNull(kept)
     }
 
     /** Stand-in that is not an IOException, so the path counts as not sent. */

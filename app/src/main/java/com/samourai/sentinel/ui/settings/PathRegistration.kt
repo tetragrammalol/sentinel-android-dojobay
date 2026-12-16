@@ -71,8 +71,11 @@ internal fun xpubStatusOk(body: String?): Boolean {
     return head.contains("\"status\":\"ok\"") || head.contains("\"status\": \"ok\"")
 }
 
-/** A throw from the call itself. Cancellation still propagates. */
-internal fun classifyXpubFailure(error: Throwable): RegistrationOutcome {
+/**
+ * A throw from the call itself. Cancellation still propagates.
+ * JVM [Error]s are not accepted here, so they are not swallowed.
+ */
+internal fun classifyXpubFailure(error: Exception): RegistrationOutcome {
     if (error is CancellationException) throw error
     val layer = if (error is IOException) RegistrationLayer.TRANSPORT else RegistrationLayer.NOT_SENT
     return RegistrationOutcome(accepted = false, layer = layer)

@@ -14,6 +14,7 @@ import com.samourai.sentinel.R
 import com.samourai.sentinel.api.ApiService
 import com.samourai.sentinel.core.DojoContact
 import com.samourai.sentinel.core.DojoReachability
+import com.samourai.sentinel.core.DojoReportedVersion
 import com.samourai.sentinel.core.SentinelState
 import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.data.repository.FeeRepository
@@ -343,23 +344,26 @@ class NetworkActivity : SentinelActivity() {
                 // re-entered screen renders from state. #780: a non-ok
                 // HTTP answer is a failed path, not a registration.
                 roundRan = true
+                val generation = { DojoReportedVersion.pairingGeneration() }
                 registerListedPaths(
                     paths = toImport,
                     retry = false,
                     endpointEnabled = { prefsUtil.isAPIEndpointEnabled() },
                     send = { registerOne(it.pubKey, it.purpose) },
+                    pairingGeneration = generation(),
+                    readGeneration = generation,
                 )
             } catch (e: CancellationException) {
                 // #129 discipline: cancellation is rethrown, never laundered.
                 // apiScope is app-lifetime and never cancels today; the arm
                 // order is the contract anyway.
                 throw e
-            } catch (t: Throwable) {
+            } catch (e: Exception) {
                 // Class name only. The throwable message can carry the
                 // onion or a path, and neither belongs in the log.
                 Timber.e(
                     "derivation path registration burst escaped mid-flight (%s)",
-                    t.javaClass.simpleName,
+                    e.javaClass.simpleName,
                 )
             } finally {
                 if (!roundRan) {
@@ -382,7 +386,12 @@ class NetworkActivity : SentinelActivity() {
             )
             return
         }
-        val paths = KeyRegistrationBurst.claimRetry() ?: return
+        val generation = { DojoReportedVersion.pairingGeneration() }
+        val present = currentRegistrationPaths()
+        val paths = KeyRegistrationBurst.claimRetry(generation(), present::contains) ?: run {
+            setDojoStatus()
+            return
+        }
         apiScope.launch(networkExceptionHandler) {
             try {
                 registerListedPaths(
@@ -390,16 +399,29 @@ class NetworkActivity : SentinelActivity() {
                     retry = true,
                     endpointEnabled = { prefsUtil.isAPIEndpointEnabled() },
                     send = { registerOne(it.pubKey, it.purpose) },
+                    pairingGeneration = generation(),
+                    readGeneration = generation,
                 )
             } catch (e: CancellationException) {
                 throw e
-            } catch (t: Throwable) {
+            } catch (e: Exception) {
                 Timber.e(
                     "derivation path retry escaped mid-flight (%s)",
-                    t.javaClass.simpleName,
+                    e.javaClass.simpleName,
                 )
             }
         }
+    }
+
+    /** xpubs still stored on the device, in the same purpose form the burst uses. */
+    private fun currentRegistrationPaths(): Set<DerivationPathRef> {
+        val present = HashSet<DerivationPathRef>()
+        repository.collectionsSnapshot().forEach { collection ->
+            collection.pubs.forEach { pub ->
+                present.add(DerivationPathRef(pub.pubKey, "bip${pub.getPurpose()}"))
+            }
+        }
+        return present
     }
 
     /**
@@ -413,8 +435,12 @@ class NetworkActivity : SentinelActivity() {
             apiService.importXpub(pubKey, purpose).use { response ->
                 classifyXpubRegistration(response.code, response.body?.string())
             }
-        } catch (t: Throwable) {
-            classifyXpubFailure(t)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: ApiService.ApiNotConfigured) {
+            RegistrationOutcome(accepted = false, layer = RegistrationLayer.NOT_SENT)
+        } catch (e: Exception) {
+            classifyXpubFailure(e)
         }
     }
 

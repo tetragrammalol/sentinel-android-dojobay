@@ -68,6 +68,8 @@ internal object WhatsNew {
         if (!showing.isAdded) return
         try {
             showing.dismissAllowingStateLoss()
+        } catch (e: java.util.concurrent.CancellationException) {
+            throw e
         } catch (e: IllegalStateException) {
             Timber.w("What's new could not be closed: %s", e.javaClass.simpleName)
         }
@@ -90,15 +92,7 @@ internal object WhatsNew {
         ).showNow(fragmentManager, WhatsNewDialog.TAG)
     }
 
-    /**
-     * Tests point these at a fixture catalog and an upgrade. Production
-     * leaves them unset, so Home reads the bundled file and the package times.
-     */
-    internal var catalogOverride: WhatsNewCatalog? = null
-    internal var installKindOverride: InstallKind? = null
-
     fun catalog(context: Context): WhatsNewCatalog {
-        catalogOverride?.let { return it }
         return try {
             context.assets.open(ASSET).bufferedReader().use { reader ->
                 WhatsNewCatalog.parse(reader.readText())
@@ -113,7 +107,6 @@ internal object WhatsNew {
 }
 
 internal fun installKindOf(context: Context): InstallKind {
-    WhatsNew.installKindOverride?.let { return it }
     return try {
         val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.packageManager.getPackageInfo(

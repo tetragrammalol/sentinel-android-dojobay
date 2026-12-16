@@ -9,7 +9,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
 import android.util.TypedValue
+import android.view.MotionEvent
 import android.view.View
+import android.view.Window
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -49,8 +51,15 @@ class WhatsNewDialog : DialogFragment() {
 
     override fun onStart() {
         super.onStart()
+        val window = dialog?.window
+        val host = activity
+        if (window != null && host != null) {
+            // Touches land on this window, not the activity, so they
+            // would otherwise never refresh the idle clock.
+            forwardIdleTouches(window, host)
+        }
         val secure = arguments?.getBoolean(ARG_SECURE) == true
-        dialog?.window?.applyScreenshotPolicy(secure)
+        window?.applyScreenshotPolicy(secure)
         val scroll = dialog?.findViewById<View>(R.id.whats_new_entries_scroll) ?: return
         scroll.post {
             val max = (resources.displayMetrics.heightPixels * 0.42f).toInt()
@@ -145,6 +154,23 @@ class WhatsNewDialog : DialogFragment() {
 
     private fun layoutInflaterFrom(context: Context) =
         android.view.LayoutInflater.from(context)
+
+    /**
+     * The activity learns about touches on its own window. This dialog
+     * is another window, so a press here has to ask the host to run the
+     * same idle check.
+     */
+    private fun forwardIdleTouches(window: Window, host: android.app.Activity) {
+        val original = window.callback ?: return
+        window.callback = object : Window.Callback by original {
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                if (event.action == MotionEvent.ACTION_DOWN) {
+                    host.onUserInteraction()
+                }
+                return original.dispatchTouchEvent(event)
+            }
+        }
+    }
 
     private fun dp(host: Context, value: Int): Int =
         (value * host.resources.displayMetrics.density).toInt()

@@ -1,6 +1,7 @@
 package com.samourai.sentinel.ui.home
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -15,6 +16,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.viewModels
+import androidx.annotation.VisibleForTesting
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Observer
 import androidx.recyclerview.widget.ItemTouchHelper
@@ -51,7 +53,9 @@ import com.samourai.sentinel.ui.utils.RecyclerViewItemDividerDecorator
 import com.samourai.sentinel.ui.utils.SlideInItemAnimator
 import com.samourai.sentinel.ui.utils.showFloatingSnackBar
 import com.samourai.sentinel.ui.views.ConfirmBottomSheet
+import com.samourai.sentinel.ui.whatsnew.InstallKind
 import com.samourai.sentinel.ui.whatsnew.WhatsNew
+import com.samourai.sentinel.ui.whatsnew.WhatsNewCatalog
 import com.samourai.sentinel.ui.whatsnew.WhatsNewStore
 import com.samourai.sentinel.ui.whatsnew.WhatsNewSurface
 import com.samourai.sentinel.ui.whatsnew.hasBlockingDialog
@@ -577,17 +581,28 @@ class HomeActivity : SentinelActivity() {
      * The dialog window follows the screenshot setting, including Hide
      * as Tasks, so Recents does not keep a thumbnail of the logo.
      */
+    /**
+     * Where the notes and the install kind come from. Production uses
+     * the bundled file and the package times. A test replaces these on
+     * the activity instance before resume.
+     */
+    @VisibleForTesting
+    internal var whatsNewCatalog: (Context) -> WhatsNewCatalog = { WhatsNew.catalog(it) }
+
+    @VisibleForTesting
+    internal var whatsNewInstallKind: (Context) -> InstallKind = { installKindOf(it) }
+
     private fun presentWhatsNew() {
         if (isFinishing || isDestroyed) return
         if (!sessionIsUnlocked()) return
         WhatsNew.present(
             fragmentManager = supportFragmentManager,
             installedVersion = BuildConfig.VERSION_NAME,
-            installKind = installKindOf(this),
+            installKind = whatsNewInstallKind(this),
             surface = WhatsNewSurface.HOME,
             sessionUnlocked = true,
             blockingDialog = hasBlockingDialog(supportFragmentManager.fragments),
-            catalog = WhatsNew.catalog(this),
+            catalog = whatsNewCatalog(this),
             store = WhatsNewStore(applicationContext),
             secureWindow = WhatsNew.secureWindow(prefsUtil.displaySecure, prefsUtil.hideAsTasks),
         )

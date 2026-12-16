@@ -5,6 +5,7 @@ import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
 import android.os.Looper
+import android.view.MotionEvent
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.samourai.sentinel.BuildConfig
@@ -61,6 +62,7 @@ class WhatsNewHomeGateTest {
     private var savedAdmitted = false
     private var clock = 1_000L
     private var homeController: ActivityController<HomeActivity>? = null
+    private lateinit var notesCatalog: WhatsNewCatalog
 
     @Before
     fun setUp() {
@@ -112,7 +114,7 @@ class WhatsNewHomeGateTest {
                 },
             )
         }
-        WhatsNew.catalogOverride = WhatsNewCatalog.parse(
+        notesCatalog = WhatsNewCatalog.parse(
             """
             {"versions":[{"version":"${BuildConfig.VERSION_NAME}","entries":[
               "Send can pay more than one destination.",
@@ -121,7 +123,6 @@ class WhatsNewHomeGateTest {
             ]}]}
             """.trimIndent(),
         )
-        WhatsNew.installKindOverride = InstallKind.UPGRADE
     }
 
     @After
@@ -129,8 +130,6 @@ class WhatsNewHomeGateTest {
         try {
             activities.closeAll()
         } finally {
-            WhatsNew.catalogOverride = null
-            WhatsNew.installKindOverride = null
             AccessFactory.setClockForTest(null)
             if (this::db.isInitialized) db.close()
             if (GlobalContext.getOrNull() != null) stopKoin()
@@ -208,6 +207,55 @@ class WhatsNewHomeGateTest {
     }
 
     @Test
+    fun `rotation keeps the popup open`() {
+        val home = launchHome(admitted = true)
+        assertNotNull(home.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG))
+        val recreated = homeController!!.recreate()
+        homeController = recreated
+        shadowOf(Looper.getMainLooper()).idle()
+        val restored = recreated.get()
+        assertNotNull(restored.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG))
+        assertNull(WhatsNewStore(restored).seenVersion())
+    }
+
+    @Test
+    fun `unlocking back to home offers the notes again`() {
+        val home = launchHome(admitted = true)
+        assertNotNull(home.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG))
+        prefs.pinHash = "stored-pin"
+        clock += AccessFactory.TIMEOUT_DELAY + 1
+        home.onUserInteraction()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull(home.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG))
+        assertNull(WhatsNewStore(home).seenVersion())
+
+        access.updatePin()
+        homeController!!.resume()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNotNull(home.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG))
+    }
+
+    @Test
+    fun `a touch on the popup uses the same idle clock as the activity`() {
+        prefs.pinHash = "stored-pin"
+        val home = launchHome(admitted = true)
+        val dialog = home.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG) as WhatsNewDialog
+        clock += AccessFactory.TIMEOUT_DELAY - 1_000
+        dispatchDown(dialog)
+        clock += AccessFactory.TIMEOUT_DELAY - 1_000
+        assertTrue("a touch inside the window must refresh the idle clock", !access.isTimedOut)
+
+        clock += 2_000
+        dispatchDown(dialog)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull(home.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG))
+        assertEquals(
+            EntryActivity::class.java.name,
+            shadowOf(home).nextStartedActivity?.component?.className,
+        )
+    }
+
+    @Test
     fun `the lock screen, migration, and the tasks disguise do not build the dialog`() {
         prefs.pinHash = "stored-pin"
         listOf(
@@ -227,9 +275,19 @@ class WhatsNewHomeGateTest {
         if (admitted) access.updatePin()
         val controller = activities.track(Robolectric.buildActivity(HomeActivity::class.java))
         homeController = controller
-        val activity = controller.setup().get()
+        val activity = controller.create().get()
+        activity.whatsNewCatalog = { notesCatalog }
+        activity.whatsNewInstallKind = { InstallKind.UPGRADE }
+        if (admitted) controller.start().resume()
         shadowOf(Looper.getMainLooper()).idle()
         return activity
+    }
+
+    private fun dispatchDown(dialog: WhatsNewDialog) {
+        val down = MotionEvent.obtain(clock, clock, MotionEvent.ACTION_DOWN, 24f, 24f, 0)
+        dialog.requireDialog().window!!.decorView.dispatchTouchEvent(down)
+        down.recycle()
+        shadowOf(Looper.getMainLooper()).idle()
     }
 
     private fun assertNoViewIntent(home: HomeActivity) {

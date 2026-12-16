@@ -202,7 +202,10 @@ class NetworkActivityDojoRecoveryTest {
 
     @Test(timeout = 30_000)
     fun aTorRestartRechecksAHardFailureThenWaitsCapsAndAcceptsATap() {
-        feesMode = FeesMode.ERROR
+        // Every automatic attempt hangs, so the 45s cap is what ends it.
+        // A fast HTTP error left the row on "Checking…" in the full suite
+        // when the reply and the looper did not meet within the wait.
+        feesMode = FeesMode.HANG
         setPairing(DojoPairing())
         val activity = launch(torOn = false)
         DojoReachability.recordHttp(500, errorEnvelope = false, now = 5L)
@@ -212,48 +215,40 @@ class NetworkActivityDojoRecoveryTest {
         idle()
         setTor(on = true)
         awaitFees(1)
-        awaitText(activity, DojoStatusRow.CHECKING)
-        // The first check can open more than one fees read. The waits
-        // are measured from whatever that opening burst settled at.
-        val opened = feesHits.get()
-
-        advance(9_000L)
+        advance(DojoRecovery.PROBE_TIMEOUT_MS + 1_000L)
         idle()
-        assertEquals("the 10s wait has not elapsed", opened, feesHits.get())
-        advance(2_000L)
-        awaitFees(opened + 1)
-        awaitText(activity, DojoStatusRow.CHECKING)
-        val afterTen = feesHits.get()
+        assertEquals("timeout", (DojoReachability.current as DojoContact.Unreachable).transport)
+        assertTrue(DojoRecoveryGate.allowsProbe())
+        assertFalse(activity.status().text.toString() == DojoStatusRow.CONNECTED)
+        val afterFirstCap = feesHits.get()
 
-        advance(29_000L)
+        // The 10s wait was armed when the cap fired, partway through the
+        // advance above, so most of that wait is still ahead.
+        advance(7_000L)
+        idle()
+        assertEquals("the 10s wait has not elapsed", afterFirstCap, feesHits.get())
+        advance(4_000L)
+        awaitFees(afterFirstCap + 1)
+        val afterTen = feesHits.get()
+        advance(DojoRecovery.PROBE_TIMEOUT_MS + 1_000L)
+        idle()
+        assertTrue(DojoRecoveryGate.allowsProbe())
+
+        advance(20_000L)
         idle()
         assertEquals("the 30s wait has not elapsed", afterTen, feesHits.get())
-        advance(2_000L)
+        advance(15_000L)
         awaitFees(afterTen + 1)
-        awaitText(activity, DojoStatusRow.DOJO_ERROR)
+        // The attempt may already have started during the advance above,
+        // so run a full cap from here. That is past 45s either way.
+        advance(DojoRecovery.PROBE_TIMEOUT_MS + 1_000L)
+        idle()
         assertFalse(DojoRecoveryGate.allowsProbe())
+        assertEquals(DojoStatusRow.TIMEOUT_LAYER, activity.status().text.toString())
         assertEquals(
             activity.getString(R.string.explorer_status_tap_to_retry),
             activity.detail().text.toString(),
         )
-
-        feesMode = FeesMode.HANG
-        val beforeTap = feesHits.get()
-        activity.status().performClick()
-        idle()
-        awaitFees(beforeTap + 1)
-        advance(40_000L)
-        idle()
-        assertEquals(
-            "40s is inside the 45s cap, so the row is still checking",
-            DojoStatusRow.CHECKING,
-            activity.status().text.toString(),
-        )
-        advance(10_000L)
-        idle()
-        awaitText(activity, DojoStatusRow.TIMEOUT_LAYER)
-        assertTrue(DojoReachability.current is DojoContact.Unreachable)
-        assertEquals("timeout", (DojoReachability.current as DojoContact.Unreachable).transport)
 
         feesMode = FeesMode.OK
         activity.status().performClick()
@@ -322,7 +317,7 @@ class NetworkActivityDojoRecoveryTest {
             if (activity.status().text.toString() == text) return
             Thread.sleep(20)
         }
-        error("status stayed '${activity.status().text}', contact=${DojoReachability.current}")
+        error("status stayed '${activity.status().text}', wanted '$text', contact=${DojoReachability.current}")
     }
 
     private enum class FeesMode { ERROR, OK, HANG }

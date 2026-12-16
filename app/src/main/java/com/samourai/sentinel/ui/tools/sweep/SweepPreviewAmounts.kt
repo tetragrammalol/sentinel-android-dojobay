@@ -28,7 +28,7 @@ internal object SweepPreviewAmounts {
     fun costText(
         feeSats: Long,
         streetMode: Boolean,
-        balanceDisplayMode: String? = null,
+        balanceDisplayMode: String?,
     ): String {
         // Street Mode does not mask a miner fee. The masked display
         // preference does, via the same formatter the send fee uses.

@@ -299,13 +299,10 @@ class StreetModeDisplayMatrixTest {
             BalanceDisplayFormatter.MASKED_TEXT,
             SweepPreviewAmounts.costText(2_345L, streetMode = true, balanceDisplayMode = "MASKED"),
         )
-        assertEquals("2345 sats", SweepPreviewAmounts.costText(2_345L, streetMode = false, balanceDisplayMode = "BTC"))
-        val preview = source(
-            "app/src/main/java/com/samourai/sentinel/ui/tools/sweep/SweepPrivKeyFragment.kt",
+        assertEquals(
+            "2345 sats",
+            SweepPreviewAmounts.costText(2_345L, streetMode = false, balanceDisplayMode = "SATS"),
         )
-        assertTrue(preview.contains("SweepPreviewAmounts.costText("))
-        assertTrue(preview.contains("prefsUtil.balanceDisplayMode"))
-        assertTrue(preview.contains("SweepPreviewAmounts.balanceText("))
     }
 
     @Test

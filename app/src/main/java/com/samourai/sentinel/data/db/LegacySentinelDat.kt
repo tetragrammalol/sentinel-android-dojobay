@@ -280,9 +280,12 @@ internal fun postponeLegacyMigration(dat: LegacySentinelDat, dataKey: ByteArray?
 /** What Settings should say about an old `sentinel.dat` that is still present. */
 internal enum class LegacySentinelNotice {
     HIDDEN,
+    /** Encrypted, or otherwise not plaintext. Do not say it is in the clear. */
     WAITING,
-    /** A PIN is configured and the file is still plaintext. */
+    /** Plaintext, and no PIN is set. Say it is in the clear. */
     WAITING_IN_CLEAR,
+    /** Plaintext while a PIN is set. The PIN does not cover it yet. */
+    WAITING_IN_CLEAR_UNCOVERED,
 }
 
 internal fun legacySentinelNotice(
@@ -291,6 +294,33 @@ internal fun legacySentinelNotice(
     pinConfigured: Boolean,
 ): LegacySentinelNotice = when {
     !waiting -> LegacySentinelNotice.HIDDEN
-    plaintext && pinConfigured -> LegacySentinelNotice.WAITING_IN_CLEAR
-    else -> LegacySentinelNotice.WAITING
+    !plaintext -> LegacySentinelNotice.WAITING
+    pinConfigured -> LegacySentinelNotice.WAITING_IN_CLEAR_UNCOVERED
+    else -> LegacySentinelNotice.WAITING_IN_CLEAR
+}
+
+/**
+ * #817: what remains if the user leaves migration before import or
+ * start fresh. [willEncrypt] is true when a data key is available, so
+ * leaving replaces plaintext with the current payload armor. A file
+ * that is already encrypted stays protected, and we do not describe it
+ * as plaintext.
+ */
+internal enum class LegacyMigrationLeave {
+    /** Nothing left to keep. Leave without asking. */
+    NOT_WAITING,
+    /** The file will remain unencrypted. */
+    REMAINS_IN_CLEAR,
+    /** The file is, or will be, protected by the PIN. */
+    REMAINS_PROTECTED,
+}
+
+internal fun legacyMigrationLeave(
+    waiting: Boolean,
+    plaintext: Boolean,
+    willEncrypt: Boolean,
+): LegacyMigrationLeave = when {
+    !waiting -> LegacyMigrationLeave.NOT_WAITING
+    !plaintext || willEncrypt -> LegacyMigrationLeave.REMAINS_PROTECTED
+    else -> LegacyMigrationLeave.REMAINS_IN_CLEAR
 }

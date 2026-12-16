@@ -113,6 +113,16 @@ class LegacySentinelDatTest {
         assertEquals(false, store.pinEnabled)
         assertTrue(dat.isPlaintext())
         assertFalse(File(file.path + ".bak").exists())
+        // PIN removal writes the file back in the clear, so Settings
+        // says so even though a PIN is no longer set.
+        assertEquals(
+            LegacySentinelNotice.WAITING_IN_CLEAR,
+            legacySentinelNotice(
+                waiting = dat.isWaiting(),
+                plaintext = dat.isPlaintext(),
+                pinConfigured = store.pinEnabled == true,
+            ),
+        )
     }
 
     @Test
@@ -203,23 +213,83 @@ class LegacySentinelDatTest {
     }
 
     @Test
-    fun settingsNoticeTracksAFileThatIsStillWaiting() {
+    fun settingsNoticeSaysInTheClearWheneverTheFileIsPlaintext() {
         assertEquals(
             LegacySentinelNotice.HIDDEN,
-            legacySentinelNotice(waiting = false, plaintext = true, pinConfigured = true),
+            legacySentinelNotice(waiting = false, plaintext = true, pinConfigured = false),
         )
-        assertEquals(
-            LegacySentinelNotice.WAITING,
-            legacySentinelNotice(waiting = true, plaintext = true, pinConfigured = false),
-        )
+        // No PIN, still plaintext: say it is in the clear.
         assertEquals(
             LegacySentinelNotice.WAITING_IN_CLEAR,
+            legacySentinelNotice(waiting = true, plaintext = true, pinConfigured = false),
+        )
+        // PIN set, still plaintext: the stronger warning.
+        assertEquals(
+            LegacySentinelNotice.WAITING_IN_CLEAR_UNCOVERED,
             legacySentinelNotice(waiting = true, plaintext = true, pinConfigured = true),
         )
+        // Encrypted, with or without a PIN: do not say it is in the clear.
         assertEquals(
             LegacySentinelNotice.WAITING,
             legacySentinelNotice(waiting = true, plaintext = false, pinConfigured = true),
         )
+        assertEquals(
+            LegacySentinelNotice.WAITING,
+            legacySentinelNotice(waiting = true, plaintext = false, pinConfigured = false),
+        )
+    }
+
+    @Test
+    fun leavingMigrationNamesWhatStaysOnTheDevice() {
+        assertEquals(
+            LegacyMigrationLeave.NOT_WAITING,
+            legacyMigrationLeave(waiting = false, plaintext = true, willEncrypt = false),
+        )
+        // No data key: the file stays unencrypted.
+        assertEquals(
+            LegacyMigrationLeave.REMAINS_IN_CLEAR,
+            legacyMigrationLeave(waiting = true, plaintext = true, willEncrypt = false),
+        )
+        // A data key means leaving encrypts it. Do not call that plaintext.
+        assertEquals(
+            LegacyMigrationLeave.REMAINS_PROTECTED,
+            legacyMigrationLeave(waiting = true, plaintext = true, willEncrypt = true),
+        )
+        // Already encrypted, whether or not we would encrypt again.
+        assertEquals(
+            LegacyMigrationLeave.REMAINS_PROTECTED,
+            legacyMigrationLeave(waiting = true, plaintext = false, willEncrypt = false),
+        )
+        assertEquals(
+            LegacyMigrationLeave.REMAINS_PROTECTED,
+            legacyMigrationLeave(waiting = true, plaintext = false, willEncrypt = true),
+        )
+    }
+
+    @Test
+    fun leaveAndSettingsCopyMatchesTheDecision() {
+        val strings = source("app/src/main/res/values/strings.xml")
+        val clear = stringValue(strings, "legacy_sentinel_summary_clear")
+        val uncovered = stringValue(strings, "legacy_sentinel_summary_unprotected")
+        val encrypted = stringValue(strings, "legacy_sentinel_summary")
+        val leaveClear = stringValue(strings, "legacy_sentinel_leave_clear")
+        val leaveProtected = stringValue(strings, "legacy_sentinel_leave_protected")
+
+        assertTrue(clear.contains("in the clear"))
+        assertFalse(clear.contains("does not cover"))
+        assertTrue(uncovered.contains("in the clear"))
+        assertTrue(uncovered.contains("does not cover"))
+        assertFalse(encrypted.contains("in the clear"))
+        assertFalse(encrypted.contains("unencrypted"))
+
+        assertTrue(leaveClear.contains("unencrypted"))
+        assertTrue(leaveClear.contains("in the clear"))
+        assertTrue(leaveClear.contains("Settings"))
+        assertTrue(leaveProtected.contains("protected by your PIN"))
+        assertFalse(leaveProtected.contains("in the clear"))
+        assertFalse(leaveProtected.contains("unencrypted"))
+        assertEquals("Stay", stringValue(strings, "legacy_sentinel_leave_stay"))
+        assertEquals("Leave", stringValue(strings, "legacy_sentinel_leave_anyway"))
     }
 
     @Test
@@ -228,6 +298,13 @@ class LegacySentinelDatTest {
         assertTrue(migration.contains("legacyDat().remove()"))
         assertTrue(migration.contains("readPlain("))
         assertFalse(migration.contains(".delete()"))
+        assertTrue(migration.contains("OnBackPressedCallback"))
+        assertTrue(migration.contains("confirmLeaveUnfinished()"))
+        val answer = functionBody(migration, "REQUEST_KEY_LEAVE,")
+        assertTrue(answer.contains("if (bundle.getBoolean(ConfirmBottomSheet.RESULT_CONFIRMED))"))
+        assertTrue(answer.contains("finishLeave()"))
+        val finishLeave = functionBody(migration, "private fun finishLeave()")
+        assertTrue(finishLeave.contains("postponeLegacyMigration("))
 
         val entry = source("app/src/main/java/com/samourai/sentinel/ui/EntryActivity.kt")
         assertTrue(entry.contains("postponeLegacyMigration("))
@@ -237,6 +314,8 @@ class LegacySentinelDatTest {
         val settings = source("app/src/main/java/com/samourai/sentinel/ui/settings/MainSettingsFragment.kt")
         assertTrue(settings.contains("enablePinOnKeylessInstall("))
         assertTrue(settings.contains("legacySentinel"))
+        assertTrue(settings.contains("legacy_sentinel_summary_clear"))
+        assertTrue(settings.contains("legacy_sentinel_summary_unprotected"))
         assertTrue(settings.contains("LegacySentinelDat(legacySentinelBesideFiles(filesDir))"))
     }
 
@@ -261,6 +340,34 @@ class LegacySentinelDatTest {
         val file = sequenceOf(File(relative), File(relative.removePrefix("app/"))).firstOrNull { it.isFile }
             ?: error("missing $relative from ${File(".").absolutePath}")
         return file.readText()
+    }
+
+    private fun stringValue(xml: String, name: String): String {
+        val marker = "name=\"$name\""
+        val at = xml.indexOf(marker)
+        assertTrue("missing string $name", at >= 0)
+        val open = xml.indexOf('>', at)
+        val close = xml.indexOf("</string>", open)
+        return xml.substring(open + 1, close)
+            .replace("\\'", "'")
+    }
+
+    /** From a signature through the matching closing brace. */
+    private fun functionBody(source: String, signature: String): String {
+        val start = source.indexOf(signature)
+        assertTrue("missing $signature", start >= 0)
+        val open = source.indexOf('{', start)
+        var depth = 0
+        for (i in open until source.length) {
+            when (source[i]) {
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return source.substring(start, i + 1)
+                }
+            }
+        }
+        error("unclosed $signature")
     }
 
     companion object {

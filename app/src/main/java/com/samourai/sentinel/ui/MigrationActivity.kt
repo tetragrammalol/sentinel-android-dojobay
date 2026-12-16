@@ -3,6 +3,7 @@ package com.samourai.sentinel.ui
 import android.os.Bundle
 import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.PubKeyCollection
@@ -20,9 +21,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.access.AccessFactory
+import com.samourai.sentinel.data.db.LegacyMigrationLeave
+import com.samourai.sentinel.data.db.legacyMigrationLeave
 import com.samourai.sentinel.data.db.openLegacySentinelDat
+import com.samourai.sentinel.data.db.postponeLegacyMigration
 import com.samourai.sentinel.helpers.JsonSource
 import com.samourai.sentinel.helpers.SafeJson
+import com.samourai.sentinel.ui.views.ConfirmBottomSheet
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.koin.java.KoinJavaComponent.inject
@@ -43,6 +48,25 @@ class MigrationActivity : AppCompatActivity() {
         binding = ActivityMigrationBinding.inflate(layoutInflater)
         val view = binding.root
         setContentView(view)
+
+        // Stay does not postpone. Only an explicit Leave does.
+        supportFragmentManager.setFragmentResultListener(
+            REQUEST_KEY_LEAVE,
+            this
+        ) { _, bundle ->
+            if (bundle.getBoolean(ConfirmBottomSheet.RESULT_CONFIRMED)) {
+                finishLeave()
+            }
+        }
+
+        // The back key reaches this through ComponentActivity.onBackPressed,
+        // which forwards to the dispatcher. The same handler covers the
+        // lock-screen launch and the Settings launch.
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                confirmLeaveUnfinished()
+            }
+        })
 
         supportFragmentManager.setFragmentResultListener(
             REQUEST_KEY_DOJO_SETUP,
@@ -141,6 +165,50 @@ class MigrationActivity : AppCompatActivity() {
     }
 
     private fun legacyDat() = applicationContext.openLegacySentinelDat()
+
+    /**
+     * #817: back (and any other dispatcher back) keeps the old file.
+     * Ask first. Stay, or dismissing nothing, does not postpone.
+     * Import and start fresh remove the file and do not come through here.
+     */
+    private fun confirmLeaveUnfinished() {
+        if (supportFragmentManager.findFragmentByTag(TAG_LEAVE) != null) return
+        val dat = legacyDat()
+        val key = AccessFactory.getInstance(null).dataKey
+        val choice = legacyMigrationLeave(
+            waiting = dat.isWaiting(),
+            plaintext = dat.isPlaintext(),
+            willEncrypt = key != null && key.isNotEmpty(),
+        )
+        when (choice) {
+            LegacyMigrationLeave.NOT_WAITING -> finishLeave()
+            LegacyMigrationLeave.REMAINS_IN_CLEAR ->
+                showLeavePrompt(R.string.legacy_sentinel_leave_clear)
+            LegacyMigrationLeave.REMAINS_PROTECTED ->
+                showLeavePrompt(R.string.legacy_sentinel_leave_protected)
+        }
+    }
+
+    private fun showLeavePrompt(messageRes: Int) {
+        ConfirmBottomSheet.newInstance(
+            label = getString(R.string.legacy_sentinel_leave_title),
+            message = getString(messageRes),
+            positiveText = getString(R.string.legacy_sentinel_leave_anyway),
+            negativeText = getString(R.string.legacy_sentinel_leave_stay),
+            isCancelable = false,
+            requestKey = REQUEST_KEY_LEAVE,
+        ).show(supportFragmentManager, TAG_LEAVE)
+    }
+
+    /** Leave with the file still available for a later import. */
+    private fun finishLeave() {
+        postponeLegacyMigration(
+            legacyDat(),
+            AccessFactory.getInstance(null).dataKey,
+        )
+        setResult(RESULT_CANCELED)
+        finish()
+    }
 
     private fun readOldData() {
 
@@ -298,5 +366,7 @@ class MigrationActivity : AppCompatActivity() {
     companion object {
         const val TAG_DOJO_SETUP = "migration_dojo_setup_sheet"
         const val REQUEST_KEY_DOJO_SETUP = "migration_dojo_setup_result"
+        const val TAG_LEAVE = "migration_leave_unfinished"
+        const val REQUEST_KEY_LEAVE = "migration_leave_unfinished_result"
     }
 }

@@ -247,8 +247,10 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         )
         pref.isVisible = notice != LegacySentinelNotice.HIDDEN
         pref.summary = when (notice) {
-            LegacySentinelNotice.WAITING_IN_CLEAR ->
+            LegacySentinelNotice.WAITING_IN_CLEAR_UNCOVERED ->
                 getString(R.string.legacy_sentinel_summary_unprotected)
+            LegacySentinelNotice.WAITING_IN_CLEAR ->
+                getString(R.string.legacy_sentinel_summary_clear)
             else -> getString(R.string.legacy_sentinel_summary)
         }
     }

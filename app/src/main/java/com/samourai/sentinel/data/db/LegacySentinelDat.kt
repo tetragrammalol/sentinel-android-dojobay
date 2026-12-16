@@ -1,6 +1,7 @@
 package com.samourai.sentinel.data.db
 
 import android.content.Context
+import com.samourai.sentinel.core.access.AccessFactory
 import timber.log.Timber
 import java.io.File
 import java.io.FileOutputStream
@@ -38,15 +39,28 @@ internal class LegacySentinelDat(
     }
 
     /**
-     * True when the bytes still on disk are not in the current payload
-     * format. An empty or missing file is not plaintext waiting around.
+     * True only when the bytes were read and are not the current payload
+     * format. An empty, missing, encrypted, or unreadable file is not
+     * confirmed plaintext.
      */
-    fun isPlaintext(): Boolean {
-        if (!isWaiting()) return false
+    fun isPlaintext(): Boolean = readForm() == LegacyDatForm.PLAINTEXT
+
+    /**
+     * What is actually on disk. An [LegacyDatForm.UNREADABLE] file is not
+     * treated as protected and is not treated as plaintext.
+     */
+    fun readForm(): LegacyDatForm {
+        if (!isWaiting()) return LegacyDatForm.MISSING
         return try {
-            !PayloadCipher.isModern(file.readText())
+            if (PayloadCipher.isModern(file.readText())) {
+                LegacyDatForm.PROTECTED
+            } else {
+                LegacyDatForm.PLAINTEXT
+            }
         } catch (e: IOException) {
-            false
+            LegacyDatForm.UNREADABLE
+        } catch (e: SecurityException) {
+            LegacyDatForm.UNREADABLE
         }
     }
 
@@ -274,7 +288,21 @@ internal fun postponeLegacyMigration(dat: LegacySentinelDat, dataKey: ByteArray?
     if (dataKey != null && dataKey.isNotEmpty()) {
         return dat.protect(dataKey)
     }
-    return !dat.isPlaintext()
+    // No key: plaintext is expected to remain. Unreadable is not plaintext
+    // we can confirm, and it is not something we can encrypt.
+    return dat.readForm() != LegacyDatForm.PLAINTEXT
+}
+
+/**
+ * #817: a restore that just installed a PIN has the data key in memory.
+ * Encrypt the old file now. Returns false when confirmed plaintext remains.
+ */
+internal fun protectLegacySentinelNow(dat: LegacySentinelDat): Boolean {
+    val key = AccessFactory.getInstance(null).dataKey
+    if (key == null || key.isEmpty()) {
+        return dat.readForm() != LegacyDatForm.PLAINTEXT
+    }
+    return dat.protect(key)
 }
 
 /** What Settings should say about an old `sentinel.dat` that is still present. */
@@ -289,38 +317,63 @@ internal enum class LegacySentinelNotice {
 }
 
 internal fun legacySentinelNotice(
-    waiting: Boolean,
-    plaintext: Boolean,
+    form: LegacyDatForm,
     pinConfigured: Boolean,
-): LegacySentinelNotice = when {
-    !waiting -> LegacySentinelNotice.HIDDEN
-    !plaintext -> LegacySentinelNotice.WAITING
-    pinConfigured -> LegacySentinelNotice.WAITING_IN_CLEAR_UNCOVERED
-    else -> LegacySentinelNotice.WAITING_IN_CLEAR
+): LegacySentinelNotice = when (form) {
+    LegacyDatForm.MISSING -> LegacySentinelNotice.HIDDEN
+    // Unreadable is not "in the clear" and is not "the PIN does not cover it".
+    LegacyDatForm.UNREADABLE -> LegacySentinelNotice.WAITING
+    LegacyDatForm.PROTECTED -> LegacySentinelNotice.WAITING
+    LegacyDatForm.PLAINTEXT -> if (pinConfigured) {
+        LegacySentinelNotice.WAITING_IN_CLEAR_UNCOVERED
+    } else {
+        LegacySentinelNotice.WAITING_IN_CLEAR
+    }
 }
 
 /**
  * #817: what remains if the user leaves migration before import or
- * start fresh. [willEncrypt] is true when a data key is available, so
- * leaving replaces plaintext with the current payload armor. A file
- * that is already encrypted stays protected, and we do not describe it
- * as plaintext.
+ * start fresh. Protected is only claimed when a PIN is configured and
+ * the file is already in the current armor, or plaintext that [willEncrypt]
+ * will replace. An unreadable file is unknown: we do not claim a PIN
+ * protects it.
  */
 internal enum class LegacyMigrationLeave {
     /** Nothing left to keep. Leave without asking. */
     NOT_WAITING,
     /** The file will remain unencrypted. */
     REMAINS_IN_CLEAR,
-    /** The file is, or will be, protected by the PIN. */
+    /** A PIN is configured and the file is or will be in the current armor. */
     REMAINS_PROTECTED,
+    /** The file could not be read, or it is armored with no PIN configured. */
+    REMAINS_UNKNOWN,
 }
 
 internal fun legacyMigrationLeave(
-    waiting: Boolean,
-    plaintext: Boolean,
+    form: LegacyDatForm,
+    pinConfigured: Boolean,
     willEncrypt: Boolean,
-): LegacyMigrationLeave = when {
-    !waiting -> LegacyMigrationLeave.NOT_WAITING
-    !plaintext || willEncrypt -> LegacyMigrationLeave.REMAINS_PROTECTED
-    else -> LegacyMigrationLeave.REMAINS_IN_CLEAR
+): LegacyMigrationLeave = when (form) {
+    LegacyDatForm.MISSING -> LegacyMigrationLeave.NOT_WAITING
+    LegacyDatForm.UNREADABLE -> LegacyMigrationLeave.REMAINS_UNKNOWN
+    LegacyDatForm.PLAINTEXT ->
+        if (pinConfigured && willEncrypt) {
+            LegacyMigrationLeave.REMAINS_PROTECTED
+        } else {
+            LegacyMigrationLeave.REMAINS_IN_CLEAR
+        }
+    LegacyDatForm.PROTECTED ->
+        if (pinConfigured) {
+            LegacyMigrationLeave.REMAINS_PROTECTED
+        } else {
+            LegacyMigrationLeave.REMAINS_UNKNOWN
+        }
+}
+
+/** What a read of `sentinel.dat` found. */
+internal enum class LegacyDatForm {
+    MISSING,
+    PLAINTEXT,
+    PROTECTED,
+    UNREADABLE,
 }

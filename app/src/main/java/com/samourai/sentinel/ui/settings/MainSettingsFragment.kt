@@ -239,19 +239,23 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
      */
     private fun refreshLegacySentinelNotice() {
         val pref = findPreference<Preference>("legacySentinel") ?: return
+        if (!isAdded) return
         val dat = requireContext().openLegacySentinelDat()
-        val notice = legacySentinelNotice(
-            waiting = dat.isWaiting(),
-            plaintext = dat.isPlaintext(),
-            pinConfigured = prefsUtil.isPinConfigured(),
-        )
-        pref.isVisible = notice != LegacySentinelNotice.HIDDEN
-        pref.summary = when (notice) {
-            LegacySentinelNotice.WAITING_IN_CLEAR_UNCOVERED ->
-                getString(R.string.legacy_sentinel_summary_unprotected)
-            LegacySentinelNotice.WAITING_IN_CLEAR ->
-                getString(R.string.legacy_sentinel_summary_clear)
-            else -> getString(R.string.legacy_sentinel_summary)
+        val pinConfigured = prefsUtil.isPinConfigured()
+        settingsScope.launch {
+            val notice = withContext(Dispatchers.IO) {
+                legacySentinelNotice(dat.readForm(), pinConfigured)
+            }
+            if (!isAdded) return@launch
+            val row = findPreference<Preference>("legacySentinel") ?: return@launch
+            row.isVisible = notice != LegacySentinelNotice.HIDDEN
+            row.summary = when (notice) {
+                LegacySentinelNotice.WAITING_IN_CLEAR_UNCOVERED ->
+                    getString(R.string.legacy_sentinel_summary_unprotected)
+                LegacySentinelNotice.WAITING_IN_CLEAR ->
+                    getString(R.string.legacy_sentinel_summary_clear)
+                else -> getString(R.string.legacy_sentinel_summary)
+            }
         }
     }
 

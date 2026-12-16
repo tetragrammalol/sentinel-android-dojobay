@@ -79,6 +79,8 @@
     <string name="legacy_sentinel_leave_title" translatable="false">Leave migration unfinished?</string>
     <string name="legacy_sentinel_leave_clear" translatable="false">The old wallet file will stay on this device unencrypted, in the clear. You can import it later from Settings.</string>
     <string name="legacy_sentinel_leave_protected" translatable="false">The old wallet file will be kept on this device and protected by your PIN, the same way as the rest of your wallet data. You can import it later from Settings.</string>
+    <string name="legacy_sentinel_leave_unknown" translatable="false">The old wallet file will stay on this device. We could not read it, so we cannot say it is protected by a PIN. You can import it later from Settings.</string>
+    <string name="legacy_sentinel_still_clear" translatable="false">The old wallet file is still on this device in the clear. It was not protected.</string>
     <string name="legacy_sentinel_leave_stay" translatable="false">Stay</string>
     <string name="legacy_sentinel_leave_anyway" translatable="false">Leave</string>
     <!-- #420: a current-format restore carries no PIN. The offer is a dialog. -->

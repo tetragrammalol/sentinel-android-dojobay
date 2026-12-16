@@ -118,8 +118,7 @@ class LegacySentinelDatTest {
         assertEquals(
             LegacySentinelNotice.WAITING_IN_CLEAR,
             legacySentinelNotice(
-                waiting = dat.isWaiting(),
-                plaintext = dat.isPlaintext(),
+                form = dat.readForm(),
                 pinConfigured = store.pinEnabled == true,
             ),
         )
@@ -216,26 +215,35 @@ class LegacySentinelDatTest {
     fun settingsNoticeSaysInTheClearWheneverTheFileIsPlaintext() {
         assertEquals(
             LegacySentinelNotice.HIDDEN,
-            legacySentinelNotice(waiting = false, plaintext = true, pinConfigured = false),
+            legacySentinelNotice(LegacyDatForm.MISSING, pinConfigured = false),
         )
         // No PIN, still plaintext: say it is in the clear.
         assertEquals(
             LegacySentinelNotice.WAITING_IN_CLEAR,
-            legacySentinelNotice(waiting = true, plaintext = true, pinConfigured = false),
+            legacySentinelNotice(LegacyDatForm.PLAINTEXT, pinConfigured = false),
         )
         // PIN set, still plaintext: the stronger warning.
         assertEquals(
             LegacySentinelNotice.WAITING_IN_CLEAR_UNCOVERED,
-            legacySentinelNotice(waiting = true, plaintext = true, pinConfigured = true),
+            legacySentinelNotice(LegacyDatForm.PLAINTEXT, pinConfigured = true),
         )
-        // Encrypted, with or without a PIN: do not say it is in the clear.
+        // Encrypted: do not say it is in the clear.
         assertEquals(
             LegacySentinelNotice.WAITING,
-            legacySentinelNotice(waiting = true, plaintext = false, pinConfigured = true),
+            legacySentinelNotice(LegacyDatForm.PROTECTED, pinConfigured = true),
         )
         assertEquals(
             LegacySentinelNotice.WAITING,
-            legacySentinelNotice(waiting = true, plaintext = false, pinConfigured = false),
+            legacySentinelNotice(LegacyDatForm.PROTECTED, pinConfigured = false),
+        )
+        // Unreadable: do not say in the clear, and do not say the PIN fails to cover it.
+        assertEquals(
+            LegacySentinelNotice.WAITING,
+            legacySentinelNotice(LegacyDatForm.UNREADABLE, pinConfigured = false),
+        )
+        assertEquals(
+            LegacySentinelNotice.WAITING,
+            legacySentinelNotice(LegacyDatForm.UNREADABLE, pinConfigured = true),
         )
     }
 
@@ -243,27 +251,52 @@ class LegacySentinelDatTest {
     fun leavingMigrationNamesWhatStaysOnTheDevice() {
         assertEquals(
             LegacyMigrationLeave.NOT_WAITING,
-            legacyMigrationLeave(waiting = false, plaintext = true, willEncrypt = false),
+            legacyMigrationLeave(LegacyDatForm.MISSING, pinConfigured = false, willEncrypt = false),
         )
-        // No data key: the file stays unencrypted.
+        // No data key: the file stays unencrypted, even if a PIN flag is set.
         assertEquals(
             LegacyMigrationLeave.REMAINS_IN_CLEAR,
-            legacyMigrationLeave(waiting = true, plaintext = true, willEncrypt = false),
-        )
-        // A data key means leaving encrypts it. Do not call that plaintext.
-        assertEquals(
-            LegacyMigrationLeave.REMAINS_PROTECTED,
-            legacyMigrationLeave(waiting = true, plaintext = true, willEncrypt = true),
-        )
-        // Already encrypted, whether or not we would encrypt again.
-        assertEquals(
-            LegacyMigrationLeave.REMAINS_PROTECTED,
-            legacyMigrationLeave(waiting = true, plaintext = false, willEncrypt = false),
+            legacyMigrationLeave(LegacyDatForm.PLAINTEXT, pinConfigured = false, willEncrypt = false),
         )
         assertEquals(
-            LegacyMigrationLeave.REMAINS_PROTECTED,
-            legacyMigrationLeave(waiting = true, plaintext = false, willEncrypt = true),
+            LegacyMigrationLeave.REMAINS_IN_CLEAR,
+            legacyMigrationLeave(LegacyDatForm.PLAINTEXT, pinConfigured = true, willEncrypt = false),
         )
+        // A PIN and a data key means leaving encrypts it.
+        assertEquals(
+            LegacyMigrationLeave.REMAINS_PROTECTED,
+            legacyMigrationLeave(LegacyDatForm.PLAINTEXT, pinConfigured = true, willEncrypt = true),
+        )
+        // Already encrypted, and a PIN is configured.
+        assertEquals(
+            LegacyMigrationLeave.REMAINS_PROTECTED,
+            legacyMigrationLeave(LegacyDatForm.PROTECTED, pinConfigured = true, willEncrypt = false),
+        )
+        // Armored bytes with no PIN, or a file we could not read: do not claim a PIN.
+        assertEquals(
+            LegacyMigrationLeave.REMAINS_UNKNOWN,
+            legacyMigrationLeave(LegacyDatForm.PROTECTED, pinConfigured = false, willEncrypt = false),
+        )
+        assertEquals(
+            LegacyMigrationLeave.REMAINS_UNKNOWN,
+            legacyMigrationLeave(LegacyDatForm.UNREADABLE, pinConfigured = false, willEncrypt = false),
+        )
+        assertEquals(
+            LegacyMigrationLeave.REMAINS_UNKNOWN,
+            legacyMigrationLeave(LegacyDatForm.UNREADABLE, pinConfigured = true, willEncrypt = true),
+        )
+    }
+
+    @Test
+    fun freshImportPinProtectsTheOldFile() {
+        val file = sentinelFile()
+        file.writeText(PLAIN)
+        val dat = LegacySentinelDat(file, io)
+        val vault = PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer)
+        vault.protectFreshImport(PIN)
+        assertTrue(protectLegacySentinelNow(dat))
+        assertEquals(LegacyDatForm.PROTECTED, dat.readForm())
+        assertEquals(PLAIN, dat.readPlain(access.dataKey))
     }
 
     @Test
@@ -288,6 +321,11 @@ class LegacySentinelDatTest {
         assertTrue(leaveProtected.contains("protected by your PIN"))
         assertFalse(leaveProtected.contains("in the clear"))
         assertFalse(leaveProtected.contains("unencrypted"))
+        val unknown = stringValue(strings, "legacy_sentinel_leave_unknown")
+        assertTrue(unknown.contains("could not read"))
+        assertFalse(unknown.contains("protected by your PIN"))
+        assertFalse(unknown.contains("in the clear"))
+        assertTrue(stringValue(strings, "legacy_sentinel_still_clear").contains("in the clear"))
         assertEquals("Stay", stringValue(strings, "legacy_sentinel_leave_stay"))
         assertEquals("Leave", stringValue(strings, "legacy_sentinel_leave_anyway"))
     }
@@ -310,6 +348,10 @@ class LegacySentinelDatTest {
         assertTrue(entry.contains("postponeLegacyMigration("))
         assertTrue(entry.contains(".protect(key)"))
         assertTrue(entry.contains("isWaiting()"))
+
+        val restore = source("app/src/main/java/com/samourai/sentinel/ui/settings/ImportBackUpActivity.kt")
+        assertTrue(restore.contains("protectFreshImport("))
+        assertTrue(restore.contains("protectLegacySentinelNow("))
 
         val settings = source("app/src/main/java/com/samourai/sentinel/ui/settings/MainSettingsFragment.kt")
         assertTrue(settings.contains("enablePinOnKeylessInstall("))

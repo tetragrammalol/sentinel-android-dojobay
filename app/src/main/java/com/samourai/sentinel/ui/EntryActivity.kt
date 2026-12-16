@@ -329,11 +329,23 @@ open class EntryActivity : AppCompatActivity() {
             dontDeleteFile = true
             // #817: backing out keeps the file for a later import. When a
             // PIN is already unlocked, replace the plaintext before Home.
-            postponeLegacyMigration(
-                applicationContext.openLegacySentinelDat(),
-                AccessFactory.getInstance(null).dataKey,
-            )
-            navigate()
+            // If that encrypt fails, say so. The file is still in the clear.
+            val key = AccessFactory.getInstance(null).dataKey
+            val promisedProtection = key != null && key.isNotEmpty()
+            lifecycleScope.launch {
+                val protected = withContext(Dispatchers.IO) {
+                    postponeLegacyMigration(applicationContext.openLegacySentinelDat(), key)
+                }
+                if (isFinishing || isDestroyed) return@launch
+                if (promisedProtection && !protected) {
+                    Toast.makeText(
+                        this@EntryActivity,
+                        getString(R.string.legacy_sentinel_still_clear),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+                navigate()
+            }
         }
     }
 

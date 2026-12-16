@@ -1,5 +1,6 @@
 package com.samourai.sentinel.core.access
 
+import com.samourai.sentinel.data.db.LegacyDatForm
 import com.samourai.sentinel.data.db.LegacySentinelDat
 import com.samourai.sentinel.data.db.PayloadChangedException
 import com.samourai.sentinel.data.db.PayloadCipher
@@ -356,7 +357,7 @@ class PinVault(
         // in the clear while this PIN's data key still exists. If that
         // cannot be done, leave the PIN on so the file stays readable.
         // A later failure below encrypts it again.
-        if (legacySentinel != null && legacySentinel.isWaiting() && !legacySentinel.isPlaintext()) {
+        if (legacySentinel != null && legacySentinel.readForm() == LegacyDatForm.PROTECTED) {
             val key = access.dataKey
             if (key == null || key.isEmpty() || !legacySentinel.release(key)) {
                 Timber.w("PIN left unchanged: the old wallet file could not be stored in the clear")

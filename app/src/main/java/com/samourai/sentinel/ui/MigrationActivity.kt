@@ -5,6 +5,7 @@ import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
@@ -19,6 +20,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.access.AccessFactory
 import com.samourai.sentinel.data.db.LegacyMigrationLeave
@@ -28,7 +30,6 @@ import com.samourai.sentinel.data.db.postponeLegacyMigration
 import com.samourai.sentinel.helpers.JsonSource
 import com.samourai.sentinel.helpers.SafeJson
 import com.samourai.sentinel.ui.views.ConfirmBottomSheet
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.koin.java.KoinJavaComponent.inject
 
@@ -38,6 +39,8 @@ class MigrationActivity : AppCompatActivity() {
     private val publicKeys: ArrayList<PubKeyModel> = arrayListOf()
     /** Keys were added this visit. A retry must not add them again. */
     private var imported = false
+    private var leavePromptBusy = false
+    private var leaveBusy = false
     private var dojoPayload: String? = null
     private val collectionRepo: CollectionRepository by inject(CollectionRepository::class.java)
     private val dojoUtil: DojoUtility by inject(DojoUtility::class.java)
@@ -84,8 +87,16 @@ class MigrationActivity : AppCompatActivity() {
         binding.startAsFresh.setOnClickListener {
             confirm(label = "Confirm", message = "This will reset current sentinel database and starts with fresh one", positiveText = "Yes", negativeText = "No") {
                 if (it) {
-                    try {
-                        if (legacyDat().remove()) {
+                    lifecycleScope.launch {
+                        val removed = try {
+                            withContext(Dispatchers.IO) { legacyDat().remove() }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            false
+                        }
+                        if (isFinishing || isDestroyed) return@launch
+                        if (removed) {
                             setResult(RESULT_CANCELED)
                             finish()
                         } else {
@@ -94,13 +105,6 @@ class MigrationActivity : AppCompatActivity() {
                                 getString(R.string.legacy_sentinel_remove_failed),
                             )
                         }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        showFloatingSnackBar(
-                            binding.startAsFresh,
-                            getString(R.string.legacy_sentinel_remove_failed),
-                        )
                     }
                 }
             }
@@ -173,19 +177,30 @@ class MigrationActivity : AppCompatActivity() {
      */
     private fun confirmLeaveUnfinished() {
         if (supportFragmentManager.findFragmentByTag(TAG_LEAVE) != null) return
-        val dat = legacyDat()
-        val key = AccessFactory.getInstance(null).dataKey
-        val choice = legacyMigrationLeave(
-            waiting = dat.isWaiting(),
-            plaintext = dat.isPlaintext(),
-            willEncrypt = key != null && key.isNotEmpty(),
-        )
-        when (choice) {
-            LegacyMigrationLeave.NOT_WAITING -> finishLeave()
-            LegacyMigrationLeave.REMAINS_IN_CLEAR ->
-                showLeavePrompt(R.string.legacy_sentinel_leave_clear)
-            LegacyMigrationLeave.REMAINS_PROTECTED ->
-                showLeavePrompt(R.string.legacy_sentinel_leave_protected)
+        if (leavePromptBusy) return
+        leavePromptBusy = true
+        lifecycleScope.launch {
+            val choice = withContext(Dispatchers.IO) {
+                val access = AccessFactory.getInstance(null)
+                val key = access.dataKey
+                legacyMigrationLeave(
+                    form = legacyDat().readForm(),
+                    pinConfigured = access.isPinProtected || (key != null && key.isNotEmpty()),
+                    willEncrypt = key != null && key.isNotEmpty(),
+                )
+            }
+            leavePromptBusy = false
+            if (isFinishing || isDestroyed) return@launch
+            if (supportFragmentManager.findFragmentByTag(TAG_LEAVE) != null) return@launch
+            when (choice) {
+                LegacyMigrationLeave.NOT_WAITING -> finishLeave()
+                LegacyMigrationLeave.REMAINS_IN_CLEAR ->
+                    showLeavePrompt(R.string.legacy_sentinel_leave_clear)
+                LegacyMigrationLeave.REMAINS_PROTECTED ->
+                    showLeavePrompt(R.string.legacy_sentinel_leave_protected)
+                LegacyMigrationLeave.REMAINS_UNKNOWN ->
+                    showLeavePrompt(R.string.legacy_sentinel_leave_unknown)
+            }
         }
     }
 
@@ -200,14 +215,37 @@ class MigrationActivity : AppCompatActivity() {
         ).show(supportFragmentManager, TAG_LEAVE)
     }
 
-    /** Leave with the file still available for a later import. */
+    /**
+     * Leave with the file still available for a later import.
+     * If we told the user the PIN would protect the file and the encrypt
+     * fails, stay on this screen and say it is still in the clear.
+     */
     private fun finishLeave() {
-        postponeLegacyMigration(
-            legacyDat(),
-            AccessFactory.getInstance(null).dataKey,
-        )
-        setResult(RESULT_CANCELED)
-        finish()
+        if (leaveBusy) return
+        leaveBusy = true
+        val key = AccessFactory.getInstance(null).dataKey
+        val promisedProtection = key != null && key.isNotEmpty()
+        lifecycleScope.launch {
+            val protected = try {
+                withContext(Dispatchers.IO) {
+                    postponeLegacyMigration(legacyDat(), key)
+                }
+            } catch (e: CancellationException) {
+                leaveBusy = false
+                throw e
+            }
+            leaveBusy = false
+            if (isFinishing || isDestroyed) return@launch
+            if (promisedProtection && !protected) {
+                showFloatingSnackBar(
+                    binding.startAsFresh,
+                    getString(R.string.legacy_sentinel_still_clear),
+                )
+                return@launch
+            }
+            setResult(RESULT_CANCELED)
+            finish()
+        }
     }
 
     private fun readOldData() {

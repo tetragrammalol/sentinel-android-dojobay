@@ -31,6 +31,7 @@ import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.data.db.appWalletPayloads
 import com.samourai.sentinel.data.db.openLegacySentinelDat
+import com.samourai.sentinel.data.db.protectLegacySentinelNow
 import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.databinding.ActivityImportBackUpBinding
 import com.samourai.sentinel.tor.EnumTorState
@@ -966,6 +967,11 @@ class ImportBackUpActivity : SentinelActivity() {
                             freshPin,
                             appWalletPayloads(filesDir)
                         )
+                        // The data key is in memory now. Encrypt sentinel.dat
+                        // on this path instead of waiting for the next unlock.
+                        if (!protectLegacySentinelNow(openLegacySentinelDat())) {
+                            Timber.w("Old wallet file is still stored in the clear")
+                        }
                     }
                 }
                 withContext(Dispatchers.Main) {

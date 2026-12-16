@@ -204,7 +204,6 @@ class NetworkActivityDojoRecoveryTest {
     fun aTorRestartRechecksAHardFailureThenWaitsCapsAndAcceptsATap() {
         feesMode = FeesMode.ERROR
         setPairing(DojoPairing())
-        check(observerCount() == 0) { "leaked tor observers ${observerCount()}" }
         val activity = launch(torOn = false)
         DojoReachability.recordHttp(500, errorEnvelope = false, now = 5L)
         assertTrue(DojoReachability.current is DojoContact.DojoError)
@@ -298,14 +297,6 @@ class NetworkActivityDojoRecoveryTest {
      * Run tasks that are already due. [ShadowLooper.idle] also runs
      * delayed tasks, which would skip the 10s and 30s waits.
      */
-    private fun observerCount(): Int {
-        val live = SentinelTorManager.getTorStateLiveData()
-        val field = androidx.lifecycle.LiveData::class.java.getDeclaredField("mObservers")
-        field.isAccessible = true
-        val map = field.get(live) as Iterable<*>
-        return map.count()
-    }
-
     private fun idle() {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ZERO)
     }

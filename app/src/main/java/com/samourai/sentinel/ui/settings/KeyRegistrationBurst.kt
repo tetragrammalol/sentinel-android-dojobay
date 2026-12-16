@@ -13,8 +13,17 @@ sealed interface BurstEvent {
     /** A round is running; done counts attempts, failures included. */
     data class Progress(val done: Int, val total: Int) : BurstEvent
 
-    /** A round completed; every round reports its own delta (#158 leg 2). */
-    data class Finished(val registered: Int, val failed: Int, val total: Int) : BurstEvent
+    /**
+     * A round completed; every round reports its own delta (#158 leg 2).
+     * [retryFailureNote] is empty on the first pass. A retry that is still
+     * partial names the layer (Dojo, transport, or not sent) without a body.
+     */
+    data class Finished(
+        val registered: Int,
+        val failed: Int,
+        val total: Int,
+        val retryFailureNote: String = "",
+    ) : BurstEvent
 }
 
 /**
@@ -72,6 +81,28 @@ object KeyRegistrationBurst {
     @Volatile
     private var hasResidue: Boolean = false
 
+    /** True while a retry of the failed set is the live round (#780). */
+    @Volatile
+    private var retrying: Boolean = false
+
+    /** Attempts in the live round. The session [total] stays the original size. */
+    @Volatile
+    private var attemptTotal: Int = 0
+
+    /**
+     * Paths that have not registered. Only these are sent on retry.
+     * Keys are xpubs. They stay in memory for this process and are not
+     * logged. Cleared on a full success, a fresh burst, or [markFinished].
+     */
+    private val failedPaths = LinkedHashMap<DerivationPathRef, PathFailure>()
+
+    /** Lock-free snapshot for the row. The map itself stays on [this]. */
+    @Volatile
+    private var failedPathCount: Int = 0
+
+    /** Button label. The completion toast uses the same words. */
+    const val RETRY_FAILED_PATHS = "Retry failed paths"
+
     // #409: the observer seam. CopyOnWrite because ticks arrive from the
     // apiScope worker while subscribe/unsubscribe arrive from the main
     // thread.
@@ -86,8 +117,9 @@ object KeyRegistrationBurst {
     @Synchronized
     fun subscribe(listener: (BurstEvent) -> Unit) {
         listeners.add(listener)
-        if (inFlight && total > 0) {
-            listener(BurstEvent.Progress(done, total))
+        val shownTotal = if (retrying) attemptTotal else total
+        if (inFlight && shownTotal > 0) {
+            listener(BurstEvent.Progress(done, shownTotal))
         }
     }
 
@@ -115,18 +147,67 @@ object KeyRegistrationBurst {
     }
 
     /** Items known; zeroes the counters for the round about to run. */
+    @Synchronized
     fun begin(totalCount: Int) {
         total = totalCount
+        attemptTotal = totalCount
         done = 0
         registered = 0
         failed = 0
+        retrying = false
+        failedPaths.clear()
+        failedPathCount = 0
         publish(BurstEvent.Progress(0, totalCount))
     }
 
     /** The attempt counter advances before each item's call (option B). */
+    @Synchronized
     fun onItemStarted(attemptsDone: Int) {
         done = attemptsDone
-        publish(BurstEvent.Progress(done, total))
+        val shownTotal = if (retrying) attemptTotal else total
+        publish(BurstEvent.Progress(done, shownTotal))
+    }
+
+    /** Remember a path that did not register, so a retry can send it again. */
+    @Synchronized
+    internal fun noteFailed(path: DerivationPathRef, layer: RegistrationLayer, httpCode: Int?) {
+        failedPaths[path] = PathFailure(layer, httpCode)
+        failedPathCount = failedPaths.size
+    }
+
+    /**
+     * A retried path registered. Drops it from the failed set and bumps
+     * the cumulative registered count. A path that was not failed is
+     * ignored, so a success cannot be counted twice.
+     */
+    @Synchronized
+    internal fun noteRetrySuccess(path: DerivationPathRef) {
+        if (failedPaths.remove(path) == null) return
+        registered++
+        failed = failedPaths.size
+        failedPathCount = failed
+        if (retrying) {
+            publish(BurstEvent.Progress(done, attemptTotal))
+        }
+    }
+
+    fun hasFailedPaths(): Boolean = failedPathCount > 0
+
+    /**
+     * Single-flight start of a retry. Returns only the paths that failed,
+     * or null when a burst is already live or nothing failed. The caller
+     * must run those paths to [completeRetry]. Does not clear pairing.
+     */
+    @Synchronized
+    internal fun claimRetry(): List<DerivationPathRef>? {
+        if (inFlight || failedPaths.isEmpty()) return null
+        inFlight = true
+        retrying = true
+        attemptTotal = failedPaths.size
+        done = 0
+        val paths = failedPaths.keys.toList()
+        publish(BurstEvent.Progress(0, attemptTotal))
+        return paths
     }
 
     /**
@@ -148,22 +229,56 @@ object KeyRegistrationBurst {
         failed = failedCount
         total = totalCount
         hasResidue = failedCount > 0 || registeredCount < totalCount
+        retrying = false
         inFlight = false
+        if (!hasResidue) {
+            failedPaths.clear()
+            failedPathCount = 0
+        }
         if (registeredCount > 0) {
             DojoReachability.confirmReachable()
         }
         publish(BurstEvent.Finished(registeredCount, failedCount, totalCount))
     }
 
+    /**
+     * A retry round finished. The registered count is whatever
+     * [noteRetrySuccess] accumulated on top of the earlier pass. A full
+     * success clears the failed set and the residue. A partial retry
+     * names the layer on the Finished event.
+     */
+    @Synchronized
+    fun completeRetry() {
+        failed = failedPaths.size
+        hasResidue = failed > 0 || registered < total
+        val note = if (failedPaths.isEmpty()) "" else retryFailureNote(failedPaths.values)
+        retrying = false
+        inFlight = false
+        if (!hasResidue) {
+            failedPaths.clear()
+            failedPathCount = 0
+        } else {
+            failedPathCount = failedPaths.size
+        }
+        if (registered > 0) {
+            DojoReachability.confirmReachable()
+        }
+        publish(BurstEvent.Finished(registered, failed, total, note))
+    }
+
     /** Empty-wallet launch: silent reset, no residue (the #98 silence leg). */
     @Synchronized
     fun markFinished() {
         inFlight = false
+        retrying = false
         done = 0
         total = 0
+        attemptTotal = 0
         registered = 0
         failed = 0
         hasResidue = false
+        failedPaths.clear()
+        failedPathCount = 0
     }
 
     /**
@@ -172,6 +287,7 @@ object KeyRegistrationBurst {
      * caller's rest-state label.
      */
     fun statusText(restLabel: String): String = when {
+        inFlight && retrying -> retryProgressText(done, attemptTotal, registered, total)
         inFlight -> progressText(done, total)
         hasResidue -> residueText(registered, total)
         else -> restLabel
@@ -187,21 +303,46 @@ object KeyRegistrationBurst {
         "Registering paths\u2026\n$attemptsDone of $totalCount"
 
     /**
+     * Retry progress. The last line is the cumulative registered count
+     * and moves as retried paths succeed. The middle line is this round's
+     * attempts, so a run of failures still moves.
+     */
+    fun retryProgressText(
+        attemptsDone: Int,
+        attemptCount: Int,
+        registeredCount: Int,
+        totalCount: Int,
+    ): String =
+        "Registering paths\u2026\n$attemptsDone of $attemptCount\n" +
+            "$registeredCount of $totalCount registered"
+
+    /**
      * Completion vocabulary, delta stated out loud (option B): the partial
      * note names the failed count when there is one; the erase-skip shape
      * (registered < total, failed == 0) gets the retry note without a
-     * "0 failed" wart.
+     * "0 failed" wart. The note points at [RETRY_FAILED_PATHS].
+     * [retryFailureNote] is the layer line from a retry that failed again.
      */
-    fun resultText(registeredCount: Int, failedCount: Int, totalCount: Int): String {
+    fun resultText(
+        registeredCount: Int,
+        failedCount: Int,
+        totalCount: Int,
+        retryFailureNote: String = "",
+    ): String {
         val partial = failedCount > 0 || registeredCount < totalCount
         return if (partial) {
             val failedNote = if (failedCount > 0) ", $failedCount failed" else ""
+            val layer = if (retryFailureNote.isBlank()) "" else ". $retryFailureNote"
             "Dojo connected ($registeredCount of $totalCount derivation paths " +
-                "registered$failedNote - retry pairing to re-register)"
+                "registered$failedNote - $RETRY_FAILED_PATHS$layer)"
         } else {
             "Dojo connected ($registeredCount derivation paths registered)"
         }
     }
+
+    /** Shown when Retry failed paths is tapped with no pairing endpoint. */
+    fun retryUnavailableText(): String =
+        "Dojo is not connected. $RETRY_FAILED_PATHS once it is."
 
     /**
      * #720: compact enough to sit under the title beside Details and

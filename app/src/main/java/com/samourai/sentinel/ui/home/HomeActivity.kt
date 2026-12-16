@@ -21,6 +21,7 @@ import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.progressindicator.CircularProgressIndicator
 import com.google.android.material.shape.ShapeAppearanceModel
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.ConnectionIndicator
@@ -273,10 +274,11 @@ class HomeActivity : SentinelActivity() {
         // FAB never teleports, and suppress no-op text rewrites.
         val target = if (state is SyncState.Idle) View.GONE else View.VISIBLE
         if (banner.visibility != target) {
-            TransitionManager.beginDelayedTransition(
-                binding.root as ViewGroup,
-                ChangeBounds().setDuration(250L)
-            )
+            // #820: the glide is for the FAB. Leave the circle out of the
+            // transition so the layout animation does not pause its drawable.
+            val glide = ChangeBounds().setDuration(250L)
+            glide.excludeTarget(progress, true)
+            TransitionManager.beginDelayedTransition(binding.root as ViewGroup, glide)
         }
 
         fun setText(s: String) {
@@ -286,6 +288,13 @@ class HomeActivity : SentinelActivity() {
             }
         }
 
+        // #820: one decision for the circle. Progress ticks must not
+        // touch a spinner that is already spinning.
+        when (bannerSpinner(state)) {
+            BannerSpinner.Spinning -> showSpinning(progress)
+            BannerSpinner.Hidden -> hideSpinner(progress)
+        }
+
         when (state) {
             is SyncState.Idle -> {
                 banner.visibility = View.GONE
@@ -293,39 +302,13 @@ class HomeActivity : SentinelActivity() {
 
             is SyncState.WaitingForTor -> {
                 banner.visibility = View.VISIBLE
-                progress.visibility = View.VISIBLE
                 retry.visibility = View.GONE
-                // #94: determinate bootstrap % on the banner indicator -
-                // same threshold as the text below it.
-                if (state.progress in 1..99) {
-                    if (progress.isIndeterminate) {
-                        // Mode switches must never run on a VISIBLE indicator;
-                        // INVISIBLE keeps the slot without drawing.
-                        progress.visibility = View.INVISIBLE
-                        progress.isIndeterminate = false
-                        progress.visibility = View.VISIBLE
-                    }
-                    progress.setProgressCompat(state.progress, true)
-                }
-                setText(
-                    if (state.progress in 1..99) {
-                        "Connecting via Tor\u2026 ${state.progress}%"
-                    } else {
-                        "Connecting via Tor\u2026"
-                    }
-                )
+                setText(torBootBannerText(state.progress))
             }
 
             is SyncState.Syncing -> {
                 banner.visibility = View.VISIBLE
                 retry.visibility = View.GONE
-                // #94: a Tor bar frozen at N% must not ride through the
-                // sync round - reset to indeterminate behind INVISIBLE.
-                if (!progress.isIndeterminate) {
-                    progress.visibility = View.INVISIBLE
-                    progress.isIndeterminate = true
-                }
-                progress.visibility = View.VISIBLE
                 val base = if (state.total > 1) {
                     "Syncing ${state.done} of ${state.total} collections\u2026"
                 } else {
@@ -341,18 +324,17 @@ class HomeActivity : SentinelActivity() {
             }
 
             is SyncState.Success -> {
-                progress.visibility = View.GONE
-                // #94: re-arm indeterminate behind GONE for the next cycle.
-                progress.isIndeterminate = true
                 retry.visibility = View.GONE
                 setText("Updated just now")
                 banner.visibility = View.VISIBLE
                 // Briefly confirm, then glide out of the way.
                 banner.postDelayed({
                     if (model.syncState().value is SyncState.Success) {
+                        val glide = ChangeBounds().setDuration(250L)
+                        glide.excludeTarget(progress, true)
                         TransitionManager.beginDelayedTransition(
                             binding.root as ViewGroup,
-                            ChangeBounds().setDuration(250L)
+                            glide
                         )
                         banner.visibility = View.GONE
                     }
@@ -361,12 +343,36 @@ class HomeActivity : SentinelActivity() {
 
             is SyncState.Failed -> {
                 banner.visibility = View.VISIBLE
-                progress.visibility = View.GONE
-                // #94: re-arm indeterminate behind GONE for the next cycle.
-                progress.isIndeterminate = true
                 setText(state.reason)
                 retry.visibility = if (state.retryable) View.VISIBLE else View.GONE
             }
+        }
+    }
+
+    /**
+     * Indeterminate circle. A mode switch runs while the view is
+     * INVISIBLE: Material 1.4 throws if a visible indicator is switched
+     * to indeterminate. Setting VISIBLE on a circle that is already
+     * indeterminate and visible does not run, so a progress tick does
+     * not restart the spin.
+     */
+    private fun showSpinning(indicator: CircularProgressIndicator) {
+        if (!indicator.isIndeterminate) {
+            indicator.visibility = View.INVISIBLE
+            indicator.isIndeterminate = true
+        }
+        if (indicator.visibility != View.VISIBLE) {
+            indicator.visibility = View.VISIBLE
+        }
+    }
+
+    /** Gone, and indeterminate again, so the next climb starts spinning. */
+    private fun hideSpinner(indicator: CircularProgressIndicator) {
+        if (indicator.visibility != View.GONE) {
+            indicator.visibility = View.GONE
+        }
+        if (!indicator.isIndeterminate) {
+            indicator.isIndeterminate = true
         }
     }
 

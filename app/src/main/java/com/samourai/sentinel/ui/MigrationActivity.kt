@@ -1,6 +1,5 @@
 package com.samourai.sentinel.ui
 
-import android.content.Context
 import android.os.Bundle
 import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
@@ -20,17 +19,20 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import com.samourai.sentinel.R
+import com.samourai.sentinel.core.access.AccessFactory
+import com.samourai.sentinel.data.db.openLegacySentinelDat
 import com.samourai.sentinel.helpers.JsonSource
 import com.samourai.sentinel.helpers.SafeJson
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.koin.java.KoinJavaComponent.inject
-import java.io.File
 
 class MigrationActivity : AppCompatActivity() {
 
     private val scope = CoroutineScope(Dispatchers.IO)
     private val publicKeys: ArrayList<PubKeyModel> = arrayListOf()
+    /** Keys were added this visit. A retry must not add them again. */
+    private var imported = false
     private var dojoPayload: String? = null
     private val collectionRepo: CollectionRepository by inject(CollectionRepository::class.java)
     private val dojoUtil: DojoUtility by inject(DojoUtility::class.java)
@@ -59,13 +61,22 @@ class MigrationActivity : AppCompatActivity() {
             confirm(label = "Confirm", message = "This will reset current sentinel database and starts with fresh one", positiveText = "Yes", negativeText = "No") {
                 if (it) {
                     try {
-                        val dir: File = applicationContext.getDir("wallet", Context.MODE_PRIVATE)
-                        val file = File(dir, "sentinel.dat")
-                        file.delete()
-                        setResult(RESULT_CANCELED)
-                        finish()
+                        if (legacyDat().remove()) {
+                            setResult(RESULT_CANCELED)
+                            finish()
+                        } else {
+                            showFloatingSnackBar(
+                                binding.startAsFresh,
+                                getString(R.string.legacy_sentinel_remove_failed),
+                            )
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
-                        showFloatingSnackBar(binding.startAsFresh, "Error ${e.message}")
+                        showFloatingSnackBar(
+                            binding.startAsFresh,
+                            getString(R.string.legacy_sentinel_remove_failed),
+                        )
                     }
                 }
             }
@@ -100,24 +111,36 @@ class MigrationActivity : AppCompatActivity() {
 
     private fun migratePubKeys() {
         CoroutineScope(Dispatchers.Main).launch {
-            withContext(Dispatchers.IO) {
-                val pubKeyCollection = PubKeyCollection(
-                        collectionLabel = "Sentinel",
-                        pubs = publicKeys,
-                        balance = 0,
-                )
-                collectionRepo.addNew(pubKeyCollection)
-                val dir: File = applicationContext.getDir("wallet", Context.MODE_PRIVATE)
-                val file = File(dir, "sentinel.dat")
-                file.delete()
+            val removed = withContext(Dispatchers.IO) {
+                if (!imported) {
+                    val pubKeyCollection = PubKeyCollection(
+                            collectionLabel = "Sentinel",
+                            pubs = publicKeys,
+                            balance = 0,
+                    )
+                    collectionRepo.addNew(pubKeyCollection)
+                    imported = true
+                }
+                legacyDat().remove()
             }
             binding.progressBar.isIndeterminate = false
+            if (!removed) {
+                binding.importBtn.isEnabled = true
+                binding.startAsFresh.isEnabled = true
+                showFloatingSnackBar(
+                    binding.importBtn,
+                    getString(R.string.legacy_sentinel_remove_failed),
+                )
+                return@launch
+            }
             showFloatingSnackBar(binding.importBtn, text = "Migrated ${publicKeys.size} public keys", actionText = "Ok", actionClick = {
                 setResult(RESULT_OK)
                 finish()
             })
         }
     }
+
+    private fun legacyDat() = applicationContext.openLegacySentinelDat()
 
     private fun readOldData() {
 
@@ -128,12 +151,11 @@ class MigrationActivity : AppCompatActivity() {
                 .start()
 
 
-        val dir: File = applicationContext.getDir("wallet", Context.MODE_PRIVATE)
-        val file = File(dir, "sentinel.dat")
+        val dat = legacyDat()
 
         scope.launch {
             try {
-                val payload = file.readText()
+                val payload = dat.readPlain(AccessFactory.getInstance(null).dataKey)
                 // #555: sentinel.dat is untrusted stored input; SafeJson
                 // caps depth and value count before org.json runs.
                 val json = SafeJson.parseObject(

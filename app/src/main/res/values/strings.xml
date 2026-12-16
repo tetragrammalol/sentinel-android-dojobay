@@ -71,6 +71,10 @@
     <string name="pin_erase_confirm_no" translatable="false">Cancel</string>
     <string name="pin_erase_done" translatable="false">Wallet data erased</string>
     <string name="pin_unsealed_warning" translatable="false">User PIN code enabled, but this device\'s keystore was unavailable, so the saved PIN data is not sealed to this device. Sentinel will seal it on a later unlock; the seal only protects it from then on. A longer PIN is recommended.</string>
+    <string name="legacy_sentinel_title" translatable="false">Older wallet data</string>
+    <string name="legacy_sentinel_summary" translatable="false">A wallet file from an older version of Sentinel is still on this device. Import it, or start fresh, to remove it.</string>
+    <string name="legacy_sentinel_summary_unprotected" translatable="false">A wallet file from an older version of Sentinel is still on this device in the clear. The PIN does not cover it yet. Import it, or start fresh, to remove it.</string>
+    <string name="legacy_sentinel_remove_failed" translatable="false">Could not remove the old wallet file. It is still on this device.</string>
     <!-- #420: a current-format restore carries no PIN. The offer is a dialog. -->
     <string name="restore_pin_offer_title" translatable="false">No PIN on this device</string>
     <string name="restore_pin_offer_message" translatable="false">This backup has no PIN on this device. Set a PIN now?</string>

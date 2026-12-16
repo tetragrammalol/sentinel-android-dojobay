@@ -30,6 +30,7 @@ import com.samourai.sentinel.core.access.PinVault
 import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.data.db.appWalletPayloads
+import com.samourai.sentinel.data.db.openLegacySentinelDat
 import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.databinding.ActivityImportBackUpBinding
 import com.samourai.sentinel.tor.EnumTorState
@@ -1583,6 +1584,7 @@ class ImportBackUpActivity : SentinelActivity() {
                         PinVault(prefsUtil),
                         chosen,
                         appWalletPayloads(filesDir),
+                        openLegacySentinelDat(),
                     )
                 }
             } catch (e: CancellationException) {

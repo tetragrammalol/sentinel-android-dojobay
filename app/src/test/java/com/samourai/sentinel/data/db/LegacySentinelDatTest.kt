@@ -1,0 +1,270 @@
+package com.samourai.sentinel.data.db
+
+import com.samourai.sentinel.core.access.AccessFactory
+import com.samourai.sentinel.core.access.MemoryPinMaterialStore
+import com.samourai.sentinel.core.access.NoAtRestSealer
+import com.samourai.sentinel.core.access.PinVault
+import com.samourai.sentinel.ui.settings.enablePinOnKeylessInstall
+import com.samourai.wallet.crypto.AesGcm
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.File
+import java.security.SecureRandom
+
+/**
+ * #817: postponing migration must not leave `sentinel.dat` in the clear
+ * once a PIN exists, and a failed unlink must not leave the bytes behind.
+ *
+ * The file stays until the user imports it or starts fresh. These tests
+ * run the real [LegacySentinelDat] and [PinVault] code on a temp file.
+ */
+class LegacySentinelDatTest {
+
+    private val access = AccessFactory.getInstance(null)
+    private val io = TestPayloadRecordIo()
+    private val dirs = ArrayList<File>()
+
+    @Before
+    fun reset() {
+        AccessFactory.setClockForTest { 0L }
+        io.reset()
+        clearAccess()
+    }
+
+    @After
+    fun cleanup() {
+        io.reset()
+        clearAccess()
+        AccessFactory.setClockForTest(null)
+        dirs.forEach { it.deleteRecursively() }
+    }
+
+    @Test
+    fun postponedMigrationKeepsTheFileAndEncryptsItWhenAPinIsUnlocked() {
+        val file = sentinelFile()
+        file.writeText(PLAIN)
+        val dat = LegacySentinelDat(file, io)
+
+        // No PIN yet: the rest of the wallet is plaintext too, so this stays readable.
+        assertFalse(postponeLegacyMigration(dat, null))
+        assertEquals(PLAIN, file.readText())
+        assertTrue(dat.isWaiting())
+        assertTrue(dat.isPlaintext())
+
+        val key = ByteArray(AesGcm.KEY_LEN)
+        SecureRandom().nextBytes(key)
+        assertTrue(postponeLegacyMigration(dat, key))
+
+        assertTrue("the file stays so it can still be imported", dat.isWaiting())
+        assertFalse(dat.isPlaintext())
+        assertTrue(PayloadCipher.isModern(file.readText()))
+        assertEquals(PLAIN, dat.readPlain(key))
+        assertFalse("plaintext is not left beside the file", File(file.path + ".bak").exists())
+        assertFalse(File(file.path + ".tmp").exists())
+        assertFalse(file.readText().contains("Savings"))
+
+        // A second postpone does not mint a second copy or drop the data.
+        assertTrue(postponeLegacyMigration(dat, key))
+        assertEquals(PLAIN, dat.readPlain(key))
+        assertFalse(File(file.path + ".bak").exists())
+    }
+
+    @Test
+    fun pinEnableWithTheOldFilePresentEncryptsItAndLeavesItImportable() {
+        val file = sentinelFile()
+        file.writeText(PLAIN)
+        val dat = LegacySentinelDat(file, io)
+        val store = MemoryPinMaterialStore()
+
+        enablePinOnKeylessInstall(
+            PinVault(store, access, NoAtRestSealer),
+            PIN,
+            emptyList(),
+            dat,
+        )
+
+        val key = access.dataKey
+        assertTrue(key != null && key.isNotEmpty())
+        assertEquals(true, store.pinEnabled)
+        assertTrue(PayloadCipher.isModern(file.readText()))
+        assertEquals("the old wallet can still be imported", PLAIN, dat.readPlain(key))
+        assertTrue(dat.isWaiting())
+        assertFalse(dat.isPlaintext())
+        assertFalse(File(file.path + ".bak").exists())
+        assertFalse(File(file.path + ".tmp").exists())
+    }
+
+    @Test
+    fun pinRemovalWritesTheOldFileBackInTheClear() {
+        val file = sentinelFile()
+        file.writeText(PLAIN)
+        val dat = LegacySentinelDat(file, io)
+        val store = MemoryPinMaterialStore()
+        val vault = PinVault(store, access, NoAtRestSealer)
+        enablePinOnKeylessInstall(vault, PIN, emptyList(), dat)
+        assertTrue(PayloadCipher.isModern(file.readText()))
+
+        assertTrue(vault.disable(PIN, emptyList(), dat))
+        assertEquals(PLAIN, file.readText())
+        assertEquals(false, store.pinEnabled)
+        assertTrue(dat.isPlaintext())
+        assertFalse(File(file.path + ".bak").exists())
+    }
+
+    @Test
+    fun pinRemovalLeavesThePinOnWhenTheOldFileCannotBeWrittenBack() {
+        val file = sentinelFile()
+        file.writeText(PLAIN)
+        val dat = LegacySentinelDat(file, io)
+        val store = MemoryPinMaterialStore()
+        val vault = PinVault(store, access, NoAtRestSealer)
+        enablePinOnKeylessInstall(vault, PIN, emptyList(), dat)
+        val encrypted = file.readText()
+
+        io.renameOverride = { from, _ ->
+            if (from.name == "sentinel.dat.tmp") false else null
+        }
+        assertFalse(vault.disable(PIN, emptyList(), dat))
+        assertEquals("ciphertext kept", encrypted, file.readText())
+        assertEquals(true, store.pinEnabled)
+        assertEquals(PLAIN, dat.readPlain(access.dataKey))
+        assertFalse(File(file.path + ".tmp").exists())
+    }
+
+    @Test
+    fun failedRenameDuringPinEnableLeavesThePlaintextUntouched() {
+        val file = sentinelFile()
+        file.writeText(PLAIN)
+        val dat = LegacySentinelDat(file, io)
+        io.renameOverride = { from, _ ->
+            if (from.name == "sentinel.dat.tmp") false else null
+        }
+
+        enablePinOnKeylessInstall(
+            PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer),
+            PIN,
+            emptyList(),
+            dat,
+        )
+
+        assertEquals(PLAIN, file.readText())
+        assertFalse(File(file.path + ".tmp").exists())
+        assertFalse(File(file.path + ".bak").exists())
+    }
+
+    @Test
+    fun failedUnlinkEmptiesTheFileAndRetries() {
+        val file = sentinelFile()
+        file.writeText(PLAIN)
+        val dat = LegacySentinelDat(file, io)
+        var attempts = 0
+        var lengthAtRetry = -1L
+        io.deleteOverride = { target ->
+            if (target.name == "sentinel.dat") {
+                attempts++
+                if (attempts == 1) {
+                    false
+                } else {
+                    lengthAtRetry = target.length()
+                    null
+                }
+            } else {
+                null
+            }
+        }
+
+        assertTrue(dat.remove())
+        assertEquals(2, attempts)
+        assertEquals("emptied before the retry", 0L, lengthAtRetry)
+        assertFalse(file.exists())
+        assertFalse(dat.isWaiting())
+    }
+
+    @Test
+    fun unlinkThatCannotSucceedLeavesTheFileEmpty() {
+        val file = sentinelFile()
+        file.writeText(PLAIN)
+        File(file.path + ".tmp").writeText(PLAIN)
+        val dat = LegacySentinelDat(file, io)
+        io.deleteOverride = { target ->
+            if (target.name == "sentinel.dat" || target.name == "sentinel.dat.tmp") false else null
+        }
+
+        assertTrue(dat.remove())
+        assertTrue(file.exists())
+        assertEquals("no plaintext left in the file", 0L, file.length())
+        assertEquals(0L, File(file.path + ".tmp").length())
+        assertFalse(dat.isWaiting())
+        assertFalse(dat.isPlaintext())
+    }
+
+    @Test
+    fun settingsNoticeTracksAFileThatIsStillWaiting() {
+        assertEquals(
+            LegacySentinelNotice.HIDDEN,
+            legacySentinelNotice(waiting = false, plaintext = true, pinConfigured = true),
+        )
+        assertEquals(
+            LegacySentinelNotice.WAITING,
+            legacySentinelNotice(waiting = true, plaintext = true, pinConfigured = false),
+        )
+        assertEquals(
+            LegacySentinelNotice.WAITING_IN_CLEAR,
+            legacySentinelNotice(waiting = true, plaintext = true, pinConfigured = true),
+        )
+        assertEquals(
+            LegacySentinelNotice.WAITING,
+            legacySentinelNotice(waiting = true, plaintext = false, pinConfigured = true),
+        )
+    }
+
+    @Test
+    fun migrationAndPinEnableCallTheOldFileHelpers() {
+        val migration = source("app/src/main/java/com/samourai/sentinel/ui/MigrationActivity.kt")
+        assertTrue(migration.contains("legacyDat().remove()"))
+        assertTrue(migration.contains("readPlain("))
+        assertFalse(migration.contains(".delete()"))
+
+        val entry = source("app/src/main/java/com/samourai/sentinel/ui/EntryActivity.kt")
+        assertTrue(entry.contains("postponeLegacyMigration("))
+        assertTrue(entry.contains(".protect(key)"))
+        assertTrue(entry.contains("isWaiting()"))
+
+        val settings = source("app/src/main/java/com/samourai/sentinel/ui/settings/MainSettingsFragment.kt")
+        assertTrue(settings.contains("enablePinOnKeylessInstall("))
+        assertTrue(settings.contains("legacySentinel"))
+        assertTrue(settings.contains("LegacySentinelDat(legacySentinelBesideFiles(filesDir))"))
+    }
+
+    private fun sentinelFile(): File {
+        val root = File.createTempFile("legacy-dat-", "")
+        root.delete()
+        root.mkdirs()
+        dirs.add(root)
+        val dir = File(root, "app_wallet")
+        dir.mkdirs()
+        return File(dir, LegacySentinelDat.FILE_NAME)
+    }
+
+    private fun clearAccess() {
+        access.clearDataKey()
+        access.pin = null
+        access.setPinProtected(false)
+        access.setIsLoggedIn(false)
+    }
+
+    private fun source(relative: String): String {
+        val file = sequenceOf(File(relative), File(relative.removePrefix("app/"))).firstOrNull { it.isFile }
+            ?: error("missing $relative from ${File(".").absolutePath}")
+        return file.readText()
+    }
+
+    companion object {
+        private const val PIN = "24680"
+        private const val PLAIN = """{"bip84":[{"zpub6rSYNTHETICxxxx":"Savings"}]}"""
+    }
+}

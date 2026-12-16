@@ -16,6 +16,8 @@ import com.samourai.sentinel.core.access.PrefsPinMaterialStore
 import com.samourai.sentinel.core.access.UnlockResult
 import com.samourai.sentinel.data.db.SentinelRoomDb
 import com.samourai.sentinel.data.db.appWalletPayloads
+import com.samourai.sentinel.data.db.openLegacySentinelDat
+import com.samourai.sentinel.data.db.postponeLegacyMigration
 import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.data.repository.FeeRepository
 import com.samourai.sentinel.disguise.DisguiseCoordinator
@@ -30,7 +32,6 @@ import com.samourai.sentinel.ui.views.LockScreenDialog
 import kotlinx.coroutines.*
 import org.koin.java.KoinJavaComponent.inject
 import timber.log.Timber
-import java.io.File
 
 /**
  * The lock / no-PIN entry. Launchers reach it through the
@@ -113,7 +114,21 @@ open class EntryActivity : AppCompatActivity() {
         lifecycleScope.launch {
             val result = try {
                 withContext(Dispatchers.IO) {
-                    PinVault(prefsUtil).unlock(pin, appWalletPayloads(filesDir))
+                    val unlocked = PinVault(prefsUtil).unlock(pin, appWalletPayloads(filesDir))
+                    // #817: a postponed sentinel.dat is not one of the payload
+                    // files. Encrypt it once the data key is in hand, and keep
+                    // it so the migration screen can still import it.
+                    if (unlocked == UnlockResult.Success) {
+                        // The vault writes the key on the process instance.
+                        // The same object Koin injects in the app.
+                        val key = AccessFactory.getInstance(null).dataKey
+                        if (key != null && key.isNotEmpty()) {
+                            if (!applicationContext.openLegacySentinelDat().protect(key)) {
+                                Timber.w("Old wallet file is still stored in the clear")
+                            }
+                        }
+                    }
+                    unlocked
                 }
             } catch (e: CancellationException) {
                 // The activity is gone; nothing below may touch its UI.
@@ -211,6 +226,7 @@ open class EntryActivity : AppCompatActivity() {
                             noBackupDir = noBackupDir,
                             prefsUtil = prefsUtil,
                             erasePayloadFiles = { eraseWalletPayloadFiles(filesDir) },
+                            legacySentinel = applicationContext.openLegacySentinelDat(),
                             eraseStoredRows = {
                                 // A database that cannot be opened holds nothing
                                 // readable; the rest of the erase must still run.
@@ -300,19 +316,23 @@ open class EntryActivity : AppCompatActivity() {
     }
 
     private fun checkMigration(): Boolean {
-        if(dontDeleteFile){
+        if (dontDeleteFile) {
             return false
         }
-        val dir: File = applicationContext.getDir("wallet", Context.MODE_PRIVATE)
-        val file = File(dir, "sentinel.dat")
-        Timber.i(file.exists().toString());
-        return file.exists()
+        // An emptied file (unlink failed, contents wiped) is not waiting.
+        return applicationContext.openLegacySentinelDat().isWaiting()
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 20) {
-            dontDeleteFile = true;
+            dontDeleteFile = true
+            // #817: backing out keeps the file for a later import. When a
+            // PIN is already unlocked, replace the plaintext before Home.
+            postponeLegacyMigration(
+                applicationContext.openLegacySentinelDat(),
+                AccessFactory.getInstance(null).dataKey,
+            )
             navigate()
         }
     }

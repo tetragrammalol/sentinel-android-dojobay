@@ -35,11 +35,13 @@ internal data class ReceiveOfferUpdate(
     val selection: ReceiveOfferSelection,
     val generation: Int,
     val resolution: ReceiveOfferResolution,
+    val paymentChecking: Boolean = false,
 )
 
 /**
- * Loads the next-fresh offer from authoritative history, never by advancing
- * a counter locally. Only the visible Fragment keeps the walk active.
+ * Resolves the next-fresh address without changing a stored counter.
+ * Hidden fragments retain their request and parked reservation, but only
+ * the visible fragment runs a walk.
  */
 class ReceiveViewModel : ViewModel() {
 
@@ -85,33 +87,29 @@ class ReceiveViewModel : ViewModel() {
                 val phase = states[current.collection.id]?.phase
                 if (phase == lastInboundPhase) return@collect
                 lastInboundPhase = phase
-                if (visible && phase != null) requestOffer(current)
+                if (!visible || phase == null) return@collect
+                requestOffer(
+                    target = current,
+                    paymentChecking = phase == InboundCollectionRefreshCoordinator.Phase.QUEUED ||
+                        phase == InboundCollectionRefreshCoordinator.Phase.SYNCING,
+                )
             }
         }
     }
 
-    /** Stores selection while hidden; resolves it only while visible. */
     internal fun requestOffer(collection: PubKeyCollection, pub: PubKeyModel) {
         pubKeyCollection = collection
         val next = Request(collection, pub)
         request = next
+        lastInboundPhase = inbound.states.value[collection.id]?.phase
         offerJob?.cancel()
-        val generation = ++requestGeneration
         currentOfferAddress = null
         _offer.value = ReceiveOfferUpdate(
             next.selection,
-            generation,
+            ++requestGeneration,
             ReceiveOfferResolution.Waiting(FreshnessState.SYNCING),
         )
         if (visible) requestOffer(next)
-    }
-
-    internal fun clearOffer() {
-        request = null
-        offerJob?.cancel()
-        requestGeneration++
-        currentOfferAddress = null
-        _offer.value = null
     }
 
     internal fun setVisible(isVisible: Boolean) {
@@ -125,7 +123,11 @@ class ReceiveViewModel : ViewModel() {
         request?.let { requestOffer(it) }
     }
 
-    private fun requestOffer(target: Request, attempt: Int = 0) {
+    private fun requestOffer(
+        target: Request,
+        attempt: Int = 0,
+        paymentChecking: Boolean = false,
+    ) {
         offerJob?.cancel()
         val generation = ++requestGeneration
         currentOfferAddress = null
@@ -133,6 +135,7 @@ class ReceiveViewModel : ViewModel() {
             target.selection,
             generation,
             ReceiveOfferResolution.Waiting(FreshnessState.SYNCING),
+            paymentChecking,
         )
         offerJob = viewModelScope.launch(Dispatchers.Default) {
             val resolution = try {
@@ -140,10 +143,7 @@ class ReceiveViewModel : ViewModel() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Timber.w(
-                    "Receive offer failed: %s",
-                    e.javaClass.simpleName,
-                )
+                Timber.w("Receive offer failed: %s", e.javaClass.simpleName)
                 ReceiveOfferResolution.Unverified
             }
             withContext(Dispatchers.Main) {
@@ -153,25 +153,18 @@ class ReceiveViewModel : ViewModel() {
                     return@withContext
                 }
                 val ready = resolution as? ReceiveOfferResolution.Ready
-                if (ready != null && ready.offer.address in
-                    OwnAddressReservations.heldByOthers(offerReservation) &&
-                    attempt < 3
-                ) {
-                    // Another screen claimed this address during our read.
-                    requestOffer(target, attempt + 1)
+                val taken = ready != null && ready.offer.address in
+                    OwnAddressReservations.heldByOthers(offerReservation)
+                if (taken && attempt < 3) {
+                    requestOffer(target, attempt + 1, paymentChecking)
                     return@withContext
                 }
                 currentOfferAddress = ready?.offer?.address
                 _offer.value = ReceiveOfferUpdate(
                     target.selection,
                     generation,
-                    if (ready != null && ready.offer.address in
-                        OwnAddressReservations.heldByOthers(offerReservation)
-                    ) {
-                        ReceiveOfferResolution.Unverified
-                    } else {
-                        resolution
-                    },
+                    if (taken) ReceiveOfferResolution.Unverified else resolution,
+                    paymentChecking,
                 )
             }
         }
@@ -179,21 +172,17 @@ class ReceiveViewModel : ViewModel() {
 
     private suspend fun loadOffer(target: Request): ReceiveOfferResolution {
         val holders = collectionRepository.collectionsSnapshot()
-            .flatMap { it.pubs }
-            .filter { it.pubKey == target.pub.pubKey }
-        val historyKeys = holders.map { holder ->
-            // Re-read each holder's own collection id, not by relying on its
-            // label or assuming the currently visible collection.
-            collectionRepository.collectionsSnapshot()
-                .firstOrNull { collection -> holder in collection.pubs }
-                ?.id
-                ?.let { it to holder.pubKey }
-        }.filterNotNull().distinct()
-
+            .flatMap { collection ->
+                collection.pubs
+                    .filter { it.pubKey == target.pub.pubKey }
+                    .map { collection.id to it }
+            }
+        val historyKeys = (holders.map { it.first to it.second.pubKey } +
+            (target.collection.id to target.pub.pubKey)).distinct()
         val allPubKeys = (historyKeys.map { it.second } + target.pub.pubKey).distinct()
-        val beforeHistory = currentFreshnessState(allPubKeys)
-        if (beforeHistory != FreshnessState.CONFIRMED) {
-            return ReceiveOfferResolution.Waiting(beforeHistory)
+        val stateBeforeHistory = currentFreshnessState(allPubKeys)
+        if (stateBeforeHistory != FreshnessState.CONFIRMED) {
+            return ReceiveOfferResolution.Waiting(stateBeforeHistory)
         }
 
         val historyAddresses = HashSet<String>()
@@ -207,7 +196,6 @@ class ReceiveViewModel : ViewModel() {
         val params = SentinelState.getNetworkParam()
             ?: return ReceiveOfferResolution.Unverified
         val network = RecentlyPaidOwnAddresses.networkName(SentinelState.isTestNet())
-
         RecentlyPaidOwnAddresses.pruneSeen(network) { script ->
             addressOfScript(script, params)?.let { it in historyAddresses } == true
         }
@@ -215,7 +203,7 @@ class ReceiveViewModel : ViewModel() {
             RecentlyPaidOwnAddresses.containsAddress(network, address, params)
         }
         val beforeWalk = worseFreshness(
-            beforeHistory,
+            stateBeforeHistory,
             currentFreshnessState(allPubKeys),
         )
         if (beforeWalk != FreshnessState.CONFIRMED) {
@@ -226,20 +214,20 @@ class ReceiveViewModel : ViewModel() {
             ?: return ReceiveOfferResolution.Unverified
         if (addressType == AddressTypes.ADDRESS) {
             val address = target.pub.pubKey
-            return if (address in historyAddresses || address in labelled ||
+            val used = address in historyAddresses || address in labelled ||
                 address in reserved || recentlyPaid(address)
-            ) {
-                ReceiveOfferResolution.NoneFresh
-            } else {
-                ReceiveOfferResolution.Ready(
-                    VerifiedReceiveOffer(
-                        target.collection.id,
-                        target.pub.pubKey,
-                        address,
-                        target.pub.account_index,
-                    ),
-                )
+            if (used) return ReceiveOfferResolution.NoneFresh
+            if (currentFreshnessState(allPubKeys) != FreshnessState.CONFIRMED) {
+                return ReceiveOfferResolution.Waiting(currentFreshnessState(allPubKeys))
             }
+            return ReceiveOfferResolution.Ready(
+                VerifiedReceiveOffer(
+                    target.collection.id,
+                    target.pub.pubKey,
+                    address,
+                    target.pub.account_index,
+                ),
+            )
         }
 
         return resolveVerifiedReceiveOffer(
@@ -248,7 +236,7 @@ class ReceiveViewModel : ViewModel() {
             type = addressType,
             startIndex = maxOf(
                 target.pub.account_index,
-                holders.maxOfOrNull { it.account_index } ?: 0,
+                holders.maxOfOrNull { it.second.account_index } ?: 0,
             ),
             historyAddresses = historyAddresses,
             labelledAddresses = labelled,

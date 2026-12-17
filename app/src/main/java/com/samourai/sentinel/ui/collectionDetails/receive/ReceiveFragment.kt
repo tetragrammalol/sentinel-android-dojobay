@@ -186,6 +186,9 @@ class ReceiveFragment : Fragment() {
                 else -> clearDisplayedOffer(display)
             }
         }
+        // #730: the collection arrives before attach (checkIntent),
+        // so the ViewModel learns it with the first live view.
+        receiveViewModel.setCollection(collection)
         requestSelectedOffer()
     }
 
@@ -433,8 +436,11 @@ class ReceiveFragment : Fragment() {
     fun setCollection(collection: PubKeyCollection) {
         val previousPub = selectedPubKey
         this.collection = collection
-        receiveViewModel.setCollection(collection)
         if (view != null) {
+            // #730: the ViewModel store exists only once this
+            // fragment is attached; checkIntent hands the collection
+            // over during onCreate, before that, so the touch waits.
+            receiveViewModel.setCollection(collection)
             selectedPubKey = previousPub
             setUpSpinner()
             setUpToolBar()

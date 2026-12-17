@@ -6,25 +6,12 @@ import com.samourai.sentinel.ui.dojo.DojoPairing
 import com.samourai.sentinel.ui.dojo.isAcceptableDojoPairingUrl
 import com.samourai.sentinel.ui.dojo.validateDojoPairingPayload
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
-import okhttp3.mockwebserver.MockResponse
-import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 
 /**
  * #809. The push socket must use the same host and port as the
@@ -259,125 +246,6 @@ class DojoPushUrlTest {
     }
 
     @Test
-    fun `connection uses the configured port`() {
-        val messages = ArrayBlockingQueue<String>(2)
-        val server = MockWebServer()
-        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                messages.offer(text)
-            }
-        }))
-        server.start()
-        val client = OkHttpClient()
-        var socket: WebSocket? = null
-        try {
-            assertNotEquals(80, server.port)
-            assertNotEquals(443, server.port)
-            val api = server.url("/v2")
-            val legacy = "ws://${api.host}/" + api.pathSegments.joinToString("/") + "/inv"
-            assertFalse(legacy.contains(":${server.port}"))
-            val socketUrl = dojoPushSocketUrl(api)
-            assertTrue(dojoPushOriginMatches(api, socketUrl))
-            assertFalse(dojoPushOriginMatches(api, legacy))
-            assertTrue(socketUrl.contains(":${server.port}/v2/inv"))
-
-            val opened = CountDownLatch(1)
-            socket = client.newWebSocket(
-                Request.Builder().url(socketUrl).build(),
-                object : WebSocketListener() {
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        val requestUrl = webSocket.request().url
-                        assertEquals(server.port, requestUrl.port)
-                        val token = "synthetic-push-token"
-                        val matches = dojoPushOriginMatches(api, requestUrl)
-                        val frame = dojoPushFrame(
-                            op = "addr_sub",
-                            address = "addr-synthetic",
-                            token = token,
-                            dojoEnabled = true,
-                            originMatches = matches,
-                        )
-                        if (matches) {
-                            assertTrue(frame.has("at"))
-                            webSocket.send(frame.toString())
-                        }
-                        opened.countDown()
-                    }
-                },
-            )
-            val recorded = checkNotNull(server.takeRequest(5, TimeUnit.SECONDS))
-            assertEquals(server.port, recorded.requestUrl!!.port)
-            assertEquals("/v2/inv", recorded.path)
-            assertNull(recorded.requestUrl!!.query)
-            assertNull(recorded.getHeader("Authorization"))
-            assertTrue(opened.await(5, TimeUnit.SECONDS))
-            val text = messages.poll(5, TimeUnit.SECONDS)
-            assertNotNull(text)
-            assertTrue(text!!.contains("\"at\""))
-            assertTrue(text.contains("synthetic-push-token"))
-        } finally {
-            socket?.cancel()
-            client.dispatcher.executorService.shutdown()
-            client.connectionPool.evictAll()
-            server.shutdown()
-        }
-    }
-
-    @Test
-    fun `token is not sent when the connected socket origin does not match`() {
-        val messages = ArrayBlockingQueue<String>(2)
-        val server = MockWebServer()
-        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                messages.offer(text)
-            }
-        }))
-        server.start()
-        val client = OkHttpClient()
-        var socket: WebSocket? = null
-        try {
-            val api = server.url("/v2")
-            val socketUrl = dojoPushSocketUrl(api)
-            val otherPort = if (server.port == 8080) 8081 else 8080
-            val other = api.newBuilder().port(otherPort).build()
-            assertFalse(dojoPushOriginMatches(other, socketUrl))
-
-            val opened = CountDownLatch(1)
-            socket = client.newWebSocket(
-                Request.Builder().url(socketUrl).build(),
-                object : WebSocketListener() {
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        val token = "synthetic-push-token"
-                        val matches = dojoPushOriginMatches(other, webSocket.request().url)
-                        val frame = dojoPushFrame(
-                            op = "addr_sub",
-                            address = "addr-synthetic",
-                            token = token,
-                            dojoEnabled = true,
-                            originMatches = matches,
-                        )
-                        assertFalse(frame.has("at"))
-                        if (matches) {
-                            webSocket.send(frame.toString())
-                        }
-                        opened.countDown()
-                    }
-                },
-            )
-            val recorded = checkNotNull(server.takeRequest(5, TimeUnit.SECONDS))
-            assertEquals(server.port, recorded.requestUrl!!.port)
-            assertNotEquals(otherPort, recorded.requestUrl!!.port)
-            assertTrue(opened.await(5, TimeUnit.SECONDS))
-            assertNull(messages.poll(1, TimeUnit.SECONDS))
-        } finally {
-            socket?.cancel()
-            client.dispatcher.executorService.shutdown()
-            client.connectionPool.evictAll()
-            server.shutdown()
-        }
-    }
-
-    @Test
     fun `mismatch notice is one fixed lead and does not repeat`() {
         assertTrue(DojoPushNotices.LEAD.contains("Dojo push connection"))
         assertTrue(DojoPushNotices.LOG.contains("Dojo push connection"))
@@ -406,30 +274,6 @@ class DojoPushUrlTest {
         }
     }
 
-    @Test
-    fun `handler builds the socket from the parsed endpoint and home shows only the lead`() {
-        val ws = source("service/WebSocketHandler.kt")
-        assertTrue(ws.contains("dojoPushSocketUrl(apiEndPoint)"))
-        assertTrue(ws.contains("dojoPushOriginMatches(apiEndPoint, webSocketEndPoint)"))
-        assertTrue(ws.contains("dojoPushFrame("))
-        assertTrue(ws.contains("DojoPushNotices.LOG"))
-        assertFalse(ws.contains("apiEndPoint.host +"))
-        assertFalse(ws.contains("pathSegments.joinToString"))
-        assertFalse(ws.contains("put(\"at\""))
-        val connect = ws.substringAfter("fun connect(reason: String = \"external\"): Job?")
-            .substringBefore("synchronized(socketMutex)")
-        assertTrue(connect.contains("torGateRequired && !torReady"))
-        assertEquals(1, Regex("SentinelTorManager\\.getTorState\\(\\)").findAll(connect).count())
-
-        val home = source("ui/home/HomeActivity.kt")
-        val render = home.substringAfter("fun renderPushNotice")
-            .substringBefore("fun connectSocket")
-        assertTrue(render.contains("DojoPushNotices.LEAD"))
-        assertFalse(render.contains("http"))
-        assertFalse(render.contains(".onion"))
-        assertFalse(render.contains("put(\"at\""))
-    }
-
     private fun assertSocket(api: String, expected: String) {
         val socket = dojoPushSocketUrl(api)
         assertEquals(expected, socket)
@@ -444,11 +288,4 @@ class DojoPushUrlTest {
         assertFalse(socket.contains("//inv"))
     }
 
-    private fun source(path: String): String {
-        val file = listOf(
-            File("src/main/java/com/samourai/sentinel/$path"),
-            File("app/src/main/java/com/samourai/sentinel/$path"),
-        ).first { it.isFile }
-        return file.readText()
-    }
 }

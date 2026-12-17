@@ -395,7 +395,7 @@ class SendFragment : Fragment() {
         // #730: the explicit recompose tap - ViewModel-owned and
         // fail-safe; the button only ever enables on a STALE
         // verdict, and Broadcast stays reachable throughout.
-        fragmentSpendBinding.fragmentBroadcastTx.staleOfferRecomposeBtn.setOnClickListener {
+        fragmentSpendBinding.fragmentBroadcastTx.staleOfferRecomposeButton.setOnClickListener {
             viewModel.recomposeStaleOffer()
         }
 
@@ -1061,10 +1061,10 @@ class SendFragment : Fragment() {
         sheet.staleOfferWarning.text = decision.warning.orEmpty()
         sheet.staleOfferWarning.visibility =
             if (decision.warning == null) View.GONE else View.VISIBLE
-        sheet.staleOfferRecomposeBtn.text = decision.recomposeLabel.orEmpty()
-        sheet.staleOfferRecomposeBtn.visibility =
+        sheet.staleOfferRecomposeButton.text = decision.recomposeLabel.orEmpty()
+        sheet.staleOfferRecomposeButton.visibility =
             if (decision.recomposeLabel == null) View.GONE else View.VISIBLE
-        sheet.staleOfferRecomposeBtn.isEnabled = decision.recomposeEnabled
+        sheet.staleOfferRecomposeButton.isEnabled = decision.recomposeEnabled
     }
 
     private fun closeUnsignedScreen() {

@@ -17,9 +17,11 @@ import com.samourai.sentinel.helpers.fromUntrustedJson
 import com.samourai.sentinel.tor.EnumTorState
 import com.samourai.sentinel.tor.SentinelTorManager
 import com.samourai.sentinel.ui.home.HomeActivity
+import com.samourai.sentinel.ui.collectionDetails.CollectionDetailsActivity
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.util.MonetaryUtil
 import com.samourai.sentinel.util.PaymentNotifications
+import com.samourai.sentinel.util.paymentNotificationTarget
 import kotlinx.coroutines.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
@@ -567,25 +569,9 @@ class WebSocketHandler : WebSocketListener() {
             if (amount <= 0)
                 return
 
-            // Not posted while Hide as Tasks is on: the system prints the
-            // app name above every notification. The refresh below still runs.
-            PaymentNotifications.post(
-                context = context,
-                id = tx.locktime,
-                formattedAmount = "${monetaryUtil.formatToBtc(amount)} BTC",
-                streetMode = prefsUtil.streetMode == true,
-                hideAsTasks = prefsUtil.hideAsTasks == true,
-                contentIntent = {
-                    PendingIntent.getActivity(
-                        context, 0, Intent(context, HomeActivity::class.java),
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-                },
-            )
-
-            // One request per affected collection, even when several of its
-            // pubs appear in the transaction. The application-lived
-            // coordinator performs the authoritative fetch and coalesces any
-            // further hints that arrive while that fetch is running.
+            // #730: the collections this payment touches, named before
+            // the notification is posted, so the tap target below and
+            // the refresh request read one and the same snapshot.
             val keys = mutableSetOf<String>()
             tx.inputs.forEach { input ->
                 input.prev_out?.xpub?.m?.let(keys::add)
@@ -599,6 +585,43 @@ class WebSocketHandler : WebSocketListener() {
                         collection.pubs.any { pub -> pub.pubKey in keys }
                     }
                 }
+            // #730: the tap opens the affected collection when the
+            // payment is received into exactly one; Home when it is
+            // received into several or none could be named - never a
+            // guess between collections. Only the collection id rides
+            // the intent; no address, transaction or key ever does.
+            val tapTarget = paymentNotificationTarget(matchingCollectionIds)
+
+            // Not posted while Hide as Tasks is on: the system prints the
+            // app name above every notification. The refresh below still runs.
+            PaymentNotifications.post(
+                context = context,
+                id = tx.locktime,
+                formattedAmount = "${monetaryUtil.formatToBtc(amount)} BTC",
+                streetMode = prefsUtil.streetMode == true,
+                hideAsTasks = prefsUtil.hideAsTasks == true,
+                contentIntent = {
+                    // The request code varies with the target:
+                    // PendingIntent matching reads the intent's
+                    // component, not its extras, so a shared code would
+                    // rewrite the tap of every still-showing payment
+                    // notification.
+                    val open = if (tapTarget != null) {
+                        Intent(context, CollectionDetailsActivity::class.java)
+                            .putExtra("collection", tapTarget)
+                    } else {
+                        Intent(context, HomeActivity::class.java)
+                    }
+                    PendingIntent.getActivity(
+                        context, tapTarget?.hashCode() ?: 0, open,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                },
+            )
+
+            // One request per affected collection, even when several of its
+            // pubs appear in the transaction. The application-lived
+            // coordinator performs the authoritative fetch and coalesces any
+            // further hints that arrive while that fetch is running.
             inboundRefreshes.request(matchingCollectionIds)
         } catch (e: Exception) {
             Timber.e(e)

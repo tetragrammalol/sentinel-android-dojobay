@@ -30,6 +30,7 @@ import com.samourai.sentinel.util.UtxoMetaUtil
 import com.samourai.sentinel.data.db.dao.TxDao
 import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.data.repository.LabelRepository
+import com.samourai.sentinel.service.InboundCollectionRefreshCoordinator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import java.io.File
@@ -100,6 +101,13 @@ class SendViewModel : ViewModel() {
     private val txDao: TxDao by inject(TxDao::class.java)
     private val labelRepository: LabelRepository by inject(LabelRepository::class.java)
     private val collectionRepository: CollectionRepository by inject(CollectionRepository::class.java)
+    /**
+     * #730: the process-lived inbound refresh coordinator, the same
+     * singleton the websocket wiring and ReceiveViewModel consume.
+     */
+    private val inbound: InboundCollectionRefreshCoordinator by inject(
+        InboundCollectionRefreshCoordinator::class.java,
+    )
     /**
      * #643 / #741: the miner fee readout follows the wallet's display
      * selection. Street mode does not mask it.
@@ -221,6 +229,19 @@ class SendViewModel : ViewModel() {
      */
     private val _freshReview = MutableLiveData<Int?>(null)
     val freshReview: LiveData<Int?> = _freshReview
+
+    /**
+     * #730: the reviewed offer's state under inbound refreshes of
+     * its own collection - warning only, never a block: whatever
+     * this says, the reviewed transaction stays exactly what the
+     * user reviewed. Null when there is no reviewed automatic
+     * offer to have an opinion about.
+     */
+    private val _offerReview = MutableLiveData<OfferReviewState?>(null)
+    internal val offerReview: LiveData<OfferReviewState?> = _offerReview
+
+    /** #730: the last phase the review reacted to, so equal consecutive phases fire once. */
+    private var lastOfferPhase: InboundCollectionRefreshCoordinator.Phase? = null
 
     private val _minerFee = MutableLiveData("")
     val minerFee: LiveData<String> = _minerFee
@@ -500,6 +521,11 @@ class SendViewModel : ViewModel() {
         // #679: hold-and-re-render rides the bus, not the dao - a failed
         // round rewrites nothing, so this is the only end-of-round notice.
         SyncStateBus.syncState.observeForever(syncStateObserver)
+        // #730: an inbound refresh of the reviewed offer's collection
+        // re-reads the review's offer state. Warning only.
+        viewModelScope.launch {
+            inbound.states.collect { states -> onInboundStates(states) }
+        }
     }
 
     /**
@@ -1121,7 +1147,13 @@ class SendViewModel : ViewModel() {
         // #729: the label rides only if it is for the very address this
         // review pays; it is written when a broadcast pays it.
         val pendingLabel = labelDraft?.takeIf { it.address == address }
-        reviewedPsbt = ReviewedPsbt(raw.copyOf(), outpoints, address, pendingLabel)
+        reviewedPsbt = ReviewedPsbt(raw.copyOf(), outpoints, address, pendingLabel, reviewedOffer())
+        // #730: the review's offer state starts from the phase the
+        // coordinator is in right now - a refresh that already
+        // finished while the form was filled says so at open, not
+        // on the next websocket hint.
+        lastOfferPhase = null
+        onInboundStates(inbound.states.value)
         if (pendingLabel != null) PendingDestinationLabel.arm(this, pendingLabel)
         _psbt.value = Hex.toHexString(raw)
         return true
@@ -1472,6 +1504,8 @@ class SendViewModel : ViewModel() {
         // #729: a closed review leaves no label behind.
         PendingDestinationLabel.disarm(this)
         reviewedPsbt = null
+        // #730: a closed review has no offer state.
+        _offerReview.value = null
         snapshotError = null
         _psbt.value = ""
         diagramGeneration++
@@ -1917,12 +1951,121 @@ class SendViewModel : ViewModel() {
         super.onCleared()
     }
 
+    /**
+     * #730: the automatic offer this review pays, or null when the
+     * destination is not a verified own-collection pick. Frozen
+     * next to the reviewed bytes at [makeTx]: the pub's type and
+     * counter are read from the collection store, and historyKeys
+     * names every import of the key, so a duplicate import cannot
+     * hide a payment from a later staleness re-check. A store that
+     * cannot be read leaves no offer - no opinion, nothing blocked.
+     */
+    private fun reviewedOffer(): ReviewedOffer? {
+        val own = destination as? Destination.Own ?: return null
+        if (!own.verified || own.freshAddress != address) return null
+        return try {
+            val holders = readOwnOutputCollections().flatMap { c ->
+                c.pubs.filter { it.pubKey == own.pubKey }.map { c.id to it }
+            }
+            val pub = holders.firstOrNull()?.second ?: return null
+            ReviewedOffer(
+                collectionId = own.collectionId,
+                address = own.freshAddress,
+                pubKey = own.pubKey,
+                type = pub.type,
+                start = pub.account_index,
+                index = destinationWalkedIndex,
+                historyKeys = holders.map { it.first to it.second.pubKey }.distinct(),
+                exclude = emptySet(),
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.e(e, "reviewed offer: collection store unreadable")
+            null
+        }
+    }
+
+    /**
+     * #730: an inbound refresh of the reviewed offer's collection
+     * moved. QUEUED and SYNCING suspend the review on the checking
+     * note (the tables may be half-rewritten); a terminal phase
+     * reads the evidence as it now stands and publishes STALE or
+     * CURRENT. Unreadable evidence publishes nothing - the state
+     * the review shows stands, the failure is logged, and the next
+     * phase change retries. No state here ever blocks anything.
+     */
+    private fun onInboundStates(
+        states: Map<String, InboundCollectionRefreshCoordinator.State>,
+    ) {
+        val offer = reviewedPsbt?.offer ?: return
+        val phase = states[offer.collectionId]?.phase ?: return
+        if (phase == lastOfferPhase) return
+        lastOfferPhase = phase
+        if (phase == InboundCollectionRefreshCoordinator.Phase.QUEUED ||
+            phase == InboundCollectionRefreshCoordinator.Phase.SYNCING
+        ) {
+            _offerReview.postValue(OfferReviewState.CHECKING)
+            return
+        }
+        viewModelScope.launch(Dispatchers.Default) {
+            val stale = reviewedOfferStale(offer)
+            withContext(Dispatchers.Main) {
+                if (reviewedPsbt?.offer !== offer) return@withContext
+                offerStateAfterInboundRefresh(phase, stale)?.let { _offerReview.value = it }
+            }
+        }
+    }
+
+    /**
+     * #730: is the reviewed offer's address used as the evidence
+     * now stands? The same doors the fresh walk trusts: the synced
+     * history of every import of the key, the handed-out labels,
+     * the recently-paid list, and the stored receive counter. Null
+     * when any of it cannot be read - no opinion, never a guess.
+     */
+    private suspend fun reviewedOfferStale(offer: ReviewedOffer): Boolean? = try {
+        val history = HashSet<String>()
+        for ((collectionId, pubKey) in offer.historyKeys.distinct()) {
+            txDao.getAllForPub(collectionId, pubKey)
+                .flatMap { tx -> tx.out }
+                .mapNotNullTo(history) { it.addr }
+        }
+        val labelled = labelRepository.labelledAddrRefs()
+        val params = SentinelState.getNetworkParam()
+        if (params == null) {
+            Timber.e("reviewed offer staleness: no network parameters")
+            null
+        } else {
+            val network = RecentlyPaidOwnAddresses.networkName(SentinelState.isTestNet())
+            val counter = readOwnOutputCollections()
+                .flatMap { it.pubs }
+                .firstOrNull { it.pubKey == offer.pubKey }
+                ?.account_index
+            reviewedOfferIsStale(
+                address = offer.address,
+                index = offer.index,
+                counter = counter,
+                usedAddresses = history,
+                isLabelled = { it in labelled },
+                isRecentlyPaid = { RecentlyPaidOwnAddresses.containsAddress(network, it, params) },
+            )
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Timber.e(e, "reviewed offer staleness check failed")
+        null
+    }
+
     private class ReviewedPsbt(
         val bytes: ByteArray,
         val outpoints: Set<String>,
         val destination: String,
         /** #729: the label armed for this review, shown by the diagram until a broadcast stores it. */
         val pendingLabel: PendingDestinationLabel.Entry?,
+        /** #730: the automatic offer this review pays, when the destination is a verified own pick. */
+        val offer: ReviewedOffer?,
     )
 }
 

@@ -74,4 +74,17 @@ class StaleOfferReviewTest {
         assertNull(offerStateAfterInboundRefresh(Phase.FAILED, null))
         assertNull(offerStateAfterInboundRefresh(null, true))
     }
+
+    @Test
+    fun `reviewed offer staleness follows the same doors as the fresh walk`() {
+        val fresh = { address: String -> false }
+        assertTrue(reviewedOfferIsStale("addr", 3, 5, setOf("addr"), fresh, fresh))
+        assertTrue(reviewedOfferIsStale("addr", 3, 5, emptySet(), { it == "addr" }, fresh))
+        assertTrue(reviewedOfferIsStale("addr", 3, 5, emptySet(), fresh, { it == "addr" }))
+        assertTrue(reviewedOfferIsStale("addr", 3, 5, emptySet(), fresh, fresh))
+        assertFalse(reviewedOfferIsStale("addr", 5, 5, emptySet(), fresh, fresh))
+        assertFalse(reviewedOfferIsStale("addr", 7, 5, emptySet(), fresh, fresh))
+        assertFalse(reviewedOfferIsStale("addr", null, 5, emptySet(), fresh, fresh))
+        assertFalse(reviewedOfferIsStale("addr", 3, null, emptySet(), fresh, fresh))
+    }
 }

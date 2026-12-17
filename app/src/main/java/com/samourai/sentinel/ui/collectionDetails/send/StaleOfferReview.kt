@@ -72,6 +72,8 @@ internal data class ReviewedOffer(
     val pubKey: String,
     val type: AddressTypes?,
     val start: Int,
+    /** #730: where the walk landed - a counter advanced past it handed the address out. */
+    val index: Int?,
     val historyKeys: List<Pair<String, String>>,
     val exclude: Set<String>,
 )
@@ -109,3 +111,22 @@ internal fun offerStateAfterInboundRefresh(
 
     null -> null
 }
+
+/**
+ * #730: whether the reviewed offer's address is used as the caller's
+ * evidence stands. The same doors the fresh walk trusts - the synced
+ * history, the handed-out labels, the recently-paid list - plus the
+ * stored receive counter: a counter advanced past the offer's index
+ * means the Dojo handed the address out, exactly the rule the used-
+ * own-address verdict applies. Pure: the caller reads everything.
+ */
+internal fun reviewedOfferIsStale(
+    address: String,
+    index: Int?,
+    counter: Int?,
+    usedAddresses: Set<String>,
+    isLabelled: (String) -> Boolean,
+    isRecentlyPaid: (String) -> Boolean,
+): Boolean =
+    freshnessOf(address, usedAddresses, isLabelled, isRecentlyPaid) != null ||
+        (index != null && counter != null && index < counter)

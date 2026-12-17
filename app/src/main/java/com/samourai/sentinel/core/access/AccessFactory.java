@@ -11,6 +11,7 @@ import org.jetbrains.annotations.NotNull;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
 
 //import android.util.Log;
@@ -30,8 +31,11 @@ public class AccessFactory {
     private static String _pin = "";
     private static boolean isPinProtected = false;
     private static byte[] dataKey = null;
+    /** #787: bumped on each installed key and each idle clear, under [secretLock]. */
+    private static int secretGeneration = 0;
+    private static final Object secretLock = new Object();
     /** #787: non-zero while a legacy payload migration is inside this process. */
-    private static int legacyMigrationDepth = 0;
+    private static final AtomicInteger legacyMigrationDepth = new AtomicInteger(0);
     private static final PayloadSession payloadSession = new PayloadSession();
 
     private static AccessFactory instance = null;
@@ -98,15 +102,23 @@ public class AccessFactory {
      */
     @Nullable
     public byte[] getDataKey() {
-        return dataKey;
+        synchronized (secretLock) {
+            return dataKey;
+        }
     }
 
     public void setDataKey(@Nullable byte[] key) {
-        if (dataKey != null && dataKey != key) {
-            Arrays.fill(dataKey, (byte) 0);
+        synchronized (secretLock) {
+            if (dataKey != null && dataKey != key) {
+                Arrays.fill(dataKey, (byte) 0);
+            }
+            dataKey = key;
+            if (key != null) {
+                secretGeneration++;
+            }
         }
-        dataKey = key;
-        // A lock that is still waiting out a write must not wipe this key.
+        // Wake a clear that is waiting on a write. The clear is bound to
+        // the generation it captured, so it cannot wipe this key.
         if (key != null) {
             payloadSession.noteKeyInstalled();
         }
@@ -114,6 +126,37 @@ public class AccessFactory {
 
     public void clearDataKey() {
         setDataKey(null);
+    }
+
+    /** Generation of the key currently installed. A clear captures this. */
+    public int secretGeneration() {
+        synchronized (secretLock) {
+            return secretGeneration;
+        }
+    }
+
+    /**
+     * #787: wipe the key and the PIN string only when [expected] is still
+     * the installed generation. A clear scheduled before a fresh unlock
+     * sees a newer generation and leaves the new key in place.
+     *
+     * @return true when this call wiped the secrets for [expected]
+     */
+    public boolean clearSecretsIfGeneration(int expected) {
+        synchronized (secretLock) {
+            if (secretGeneration != expected) {
+                return false;
+            }
+            if (dataKey != null) {
+                Arrays.fill(dataKey, (byte) 0);
+                dataKey = null;
+            }
+            if (legacyMigrationDepth.get() == 0) {
+                _pin = null;
+            }
+            secretGeneration++;
+            return true;
+        }
     }
 
     /** #787: idle-lock gate for payload reads, writes, and background jobs. */
@@ -144,15 +187,19 @@ public class AccessFactory {
      * payloads with the PIN.
      */
     public void dropPinForLock() {
-        if (legacyMigrationDepth > 0) {
-            return;
+        synchronized (secretLock) {
+            if (legacyMigrationDepth.get() > 0) {
+                return;
+            }
+            _pin = null;
         }
-        _pin = null;
     }
 
     /** #787: a legacy migration is reading previous-format payloads. */
     public void beginLegacyMigration() {
-        legacyMigrationDepth++;
+        synchronized (secretLock) {
+            legacyMigrationDepth.incrementAndGet();
+        }
     }
 
     /**
@@ -161,16 +208,18 @@ public class AccessFactory {
      * The data key is what later reads use.
      */
     public void endLegacyMigration(boolean stillNeeded) {
-        if (legacyMigrationDepth > 0) {
-            legacyMigrationDepth--;
-        }
-        if (!stillNeeded && legacyMigrationDepth == 0) {
-            _pin = null;
+        synchronized (secretLock) {
+            int left = legacyMigrationDepth.updateAndGet(v -> v > 0 ? v - 1 : 0);
+            if (!stillNeeded && left == 0) {
+                _pin = null;
+            }
         }
     }
 
     public boolean isLegacyMigrationActive() {
-        return legacyMigrationDepth > 0;
+        synchronized (secretLock) {
+            return legacyMigrationDepth.get() > 0;
+        }
     }
 
     /**
@@ -208,6 +257,16 @@ public class AccessFactory {
 
     public void updatePin() {
         lastPin = clock.getAsLong();
+        IdleSecretWatch.INSTANCE.arm();
+    }
+
+    /** Milliseconds until [isTimedOut] becomes true. Zero when already due. */
+    public long millisUntilTimeout() {
+        if (lastPin == NEVER) {
+            return 0L;
+        }
+        long remain = TIMEOUT_DELAY - (clock.getAsLong() - lastPin);
+        return remain <= 0L ? 0L : remain;
     }
 
     /**
@@ -251,8 +310,10 @@ public class AccessFactory {
         isLoggedIn = false;
         isPinProtected = false;
         sessionAdmitted = false;
-        legacyMigrationDepth = 0;
+        legacyMigrationDepth.set(0);
+        secretGeneration = 0;
         lastPin = NEVER;
         payloadSession.resetState();
+        IdleSecretWatch.INSTANCE.clearForTest();
     }
 }

@@ -1,6 +1,7 @@
 package com.samourai.sentinel.core.access
 
 import timber.log.Timber
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -40,6 +41,13 @@ class PayloadSession {
     private val lockThread: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "payload-session-lock").apply { isDaemon = true }
     }
+
+    /**
+     * A payload write may hold the key only this long. After that the
+     * idle clear runs anyway, so a hung write cannot keep the key.
+     */
+    @Volatile
+    var writeHoldBoundMs: Long = 5_000L
 
     fun register(job: Job) {
         jobs.removeAll { it.name == job.name }
@@ -107,29 +115,36 @@ class PayloadSession {
      * leaves. A second lock does not cancel a clear that is already
      * waiting.
      */
-    fun lock(clear: () -> Unit) {
+    /** Like [lock], but the clear always runs on the lock thread. */
+    internal fun lockDeferred(clear: () -> Unit) {
         val gen = markPaused()
-        scheduleClear(gen, clear)
+        lockThread.execute {
+            if (awaitIdle(gen, writeHoldBoundMs)) clear()
+        }
     }
 
-    /** Test seam: block until the clear has run or [waitMs] elapses. */
+    fun lock(clear: () -> Unit) {
+        val gen = markPaused()
+        val busy = synchronized(monitor) { operations.get() > 0 }
+        if (!busy) {
+            clear()
+            return
+        }
+        lockThread.execute {
+            if (awaitIdle(gen, writeHoldBoundMs)) clear()
+        }
+    }
+
+    /**
+     * Block until the clear has run. A write still inside [enter] may
+     * finish first. When [waitMs] elapses the clear runs anyway.
+     */
     fun lockBlocking(waitMs: Long, clear: () -> Unit): Boolean {
         val gen = markPaused()
-        val deadline = System.currentTimeMillis() + waitMs
-        synchronized(monitor) {
-            while (operations.get() > 0 && generation == gen && isPaused &&
-                System.currentTimeMillis() < deadline
-            ) {
-                val left = deadline - System.currentTimeMillis()
-                if (left <= 0) break
-                monitor.wait(left)
-            }
-            if (generation == gen && isPaused && operations.get() == 0) {
-                clear()
-                return true
-            }
-            return false
-        }
+        val run = awaitIdle(gen, waitMs)
+        if (!run) return false
+        clear()
+        return true
     }
 
     /**
@@ -164,7 +179,9 @@ class PayloadSession {
         for (job in listeners) {
             try {
                 job.resumeAfterUnlock()
-            } catch (e: Throwable) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 Timber.w("payload resume listener failed: %s", e.javaClass.simpleName)
             }
         }
@@ -200,7 +217,9 @@ class PayloadSession {
         for (job in notify) {
             try {
                 job.pauseForIdleLock()
-            } catch (e: Throwable) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 Timber.w("payload pause listener failed: %s", e.javaClass.simpleName)
             }
         }
@@ -209,31 +228,24 @@ class PayloadSession {
 
     private fun bypassed(): Boolean = (bypass.get() ?: 0) > 0
 
-    private fun scheduleClear(gen: Int, clear: () -> Unit) {
-        val busy = synchronized(monitor) { operations.get() > 0 }
-        if (!busy && clearIfCurrent(gen, clear)) return
-        // A write can begin in the gap after the idle check. Wait for it.
-        // A newer key bumps [generation], so this clear will not wipe it.
-        lockThread.execute {
-            synchronized(monitor) {
-                while (operations.get() > 0 && generation == gen && isPaused) {
-                    monitor.wait(1_000)
-                }
-                if (generation == gen && isPaused && operations.get() == 0) {
-                    clear()
-                }
-            }
-        }
-    }
-
-    /** Re-check under the monitor so a key installed since [gen] is kept. */
-    private fun clearIfCurrent(gen: Int, clear: () -> Unit): Boolean {
+    /**
+     * Wait until payload IO finishes, the pause generation moves, or
+     * [waitMs] elapses. The clear itself runs outside this monitor so
+     * it can take the secret lock without deadlocking.
+     *
+     * @return true when this pause is still the one that should clear
+     */
+    private fun awaitIdle(gen: Int, waitMs: Long): Boolean {
         synchronized(monitor) {
-            if (generation == gen && isPaused && operations.get() == 0) {
-                clear()
-                return true
+            val deadline = System.currentTimeMillis() + waitMs
+            while (operations.get() > 0 && generation == gen && isPaused &&
+                System.currentTimeMillis() < deadline
+            ) {
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0L) break
+                monitor.wait(left.coerceAtMost(250L))
             }
-            return false
+            return isPaused
         }
     }
 }

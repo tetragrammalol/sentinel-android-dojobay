@@ -48,6 +48,7 @@ class DojoUtility {
         this.dojoPayload = payload
         // See setDojoPayload: apiKey must track dojoPayload.
         this.apiKey = payload.pairing?.apikey
+        rememberUnlockedDojo(apiKey, payload.pairing?.url)
         // The previous pairing's tokens go before the endpoint moves, as in
         // commitPairedDojo. Otherwise a request in the gap before the new
         // login answer lands carries the old Dojo's token to the imported
@@ -80,20 +81,22 @@ class DojoUtility {
     }
 
     private fun readPayload(): DojoPairing? {
-        // #787: do not open the payload while the idle lock has the key.
-        if (com.samourai.sentinel.core.access.AccessFactory.getInstance(null).payloadSession.isPaused) {
-            return dojoPayload
+        // A lock that already dropped the key must not return the old pairing.
+        // The store read throws when the session is paused, including a lock
+        // that lands while this read is inside decrypt. [read] catches that
+        // and drops the in-memory copy instead of crashing the coroutine.
+        val paused = com.samourai.sentinel.core.access.AccessFactory.getInstance(null)
+            .payloadSession.isPaused
+        if (!dojoStore.file.exists()) {
+            if (paused) throw com.samourai.sentinel.core.access.PayloadLockedException()
+            return null
         }
         // #258: no log here. Debug builds printed the whole pairing
         // (apikey + onion URL) on every read; the data classes also
         // redact their toString() now (see DojoPairing.kt), so no
         // future log line can leak them by accident. One store read,
         // one return - the old line parsed the payload twice.
-        return if (dojoStore.file.exists()) {
-            dbHandler.getDojoStore().read<DojoPairing>()
-        } else {
-            null
-        }
+        return dbHandler.getDojoStore().read<DojoPairing>()
     }
 
     fun clearDojo() {
@@ -104,6 +107,7 @@ class DojoUtility {
             dojoStore.deleteAll()
         }
         dojoPayload = null
+        DojoUnlockedSecrets.conceal()
         // Clear the credentials too, so a later re-pair cannot accidentally
         // authenticate against the new Dojo with the old key.
         apiKey = null
@@ -196,17 +200,30 @@ class DojoUtility {
         // Tests set the companion flag so this does not race a payload
         // they store on the calling thread. Production leaves it false.
         if (skipAsyncPayloadRead) return
-        CoroutineScope(Dispatchers.Default).launch {
-            dojoPayload = readPayload()
-            if (dojoPayload != null) {
-                prefsUtil.apiEndPointTor = dojoPayload?.pairing?.url
-                prefsUtil.apiEndPoint = dojoPayload?.pairing?.url
-                prefsUtil.dojoExplorerUrl = dojoPayload?.explorer?.url
-                prefsUtil.dojoExplorerType = dojoPayload?.explorer?.type
-                apiKey = dojoPayload?.pairing?.apikey
-                apiService.setAccessToken(prefsUtil.refreshToken)
+        dojoReadScope.launch {
+            when (val outcome = readDojoPayloadSafely { readPayload() }) {
+                is DojoPayloadRead.Loaded -> {
+                    dojoPayload = outcome.payload
+                    if (dojoPayload != null) {
+                        prefsUtil.apiEndPointTor = dojoPayload?.pairing?.url
+                        prefsUtil.apiEndPoint = dojoPayload?.pairing?.url
+                        prefsUtil.dojoExplorerUrl = dojoPayload?.explorer?.url
+                        prefsUtil.dojoExplorerType = dojoPayload?.explorer?.type
+                        apiKey = dojoPayload?.pairing?.apikey
+                        rememberUnlockedDojo(apiKey, dojoPayload?.pairing?.url)
+                        apiService.setAccessToken(prefsUtil.refreshToken)
+                    }
+                }
+                DojoPayloadRead.Locked -> concealForIdleLock()
             }
         }
+    }
+
+    /** Drop the in-memory API key and onion. Stored prefs are read again after unlock. */
+    fun concealForIdleLock() {
+        dojoPayload = null
+        apiKey = null
+        DojoUnlockedSecrets.conceal()
     }
 
     fun store() {
@@ -224,6 +241,7 @@ class DojoUtility {
         val payload = fromJSON<DojoPairing>(payloadString)
             ?: throw  Exception("Invalid payload")
         this.dojoPayload = payload
+        rememberUnlockedDojo(payload.pairing?.apikey, payload.pairing?.url)
         // Must be kept in sync with dojoPayload. apiKey is the only credential
         // that can re-authenticate once the refresh token has also expired; if
         // it is left null here, token refresh silently no-ops and balances stop
@@ -257,6 +275,7 @@ class DojoUtility {
         dojoPayload = fromJSON(dojoPairing.toString())
         // See setDojoPayload: apiKey must track dojoPayload.
         apiKey = dojoPayload?.pairing?.apikey
+        rememberUnlockedDojo(apiKey, dojoPayload?.pairing?.url)
         notePairingChanged()
     }
 
@@ -285,6 +304,59 @@ class DojoUtility {
          * [Dispatchers.Default].
          */
         internal var skipAsyncPayloadRead: Boolean = false
+
+        internal var dojoReadScope: CoroutineScope =
+            CoroutineScope(Dispatchers.Default + SupervisorJob())
+    }
+}
+
+internal object DojoUnlockedSecrets {
+    @Volatile var apiKey: String? = null
+    @Volatile var onion: String? = null
+
+    fun remember(apiKey: String?, onion: String?) {
+        this.apiKey = apiKey
+        this.onion = onion
+    }
+
+    fun conceal() {
+        apiKey = null
+        onion = null
+    }
+}
+
+internal fun rememberUnlockedDojo(apiKey: String?, onion: String?) {
+    DojoUnlockedSecrets.remember(apiKey, onion)
+}
+
+/**
+ * A cleared key must not crash the background read, and must not leave
+ * the previous pairing in memory.
+ */
+internal sealed class DojoPayloadRead {
+    data class Loaded(val payload: DojoPairing?) : DojoPayloadRead()
+    object Locked : DojoPayloadRead()
+}
+
+internal fun readDojoPayloadSafely(read: () -> DojoPairing?): DojoPayloadRead {
+    return try {
+        DojoPayloadRead.Loaded(read())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: com.samourai.sentinel.core.access.PayloadLockedException) {
+        DojoPayloadRead.Locked
+    } catch (e: Exception) {
+        DojoPayloadRead.Locked
+    }
+}
+
+internal fun concealDojoMemory() {
+    DojoUnlockedSecrets.conceal()
+    try {
+        val koin = org.koin.core.context.GlobalContext.getOrNull() ?: return
+        koin.get<DojoUtility>().concealForIdleLock()
+    } catch (e: Exception) {
+        // No graph yet, or this process has no Dojo utility.
     }
 }
 

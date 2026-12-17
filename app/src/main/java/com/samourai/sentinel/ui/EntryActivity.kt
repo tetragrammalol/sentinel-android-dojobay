@@ -32,6 +32,7 @@ import com.samourai.sentinel.util.UtxoMetaUtil
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.views.KdfProgressOverlay
 import com.samourai.sentinel.ui.views.LockScreenDialog
+import com.samourai.sentinel.ui.views.PinHandoff
 import kotlinx.coroutines.*
 import org.koin.java.KoinJavaComponent.inject
 import timber.log.Timber
@@ -79,7 +80,7 @@ open class EntryActivity : AppCompatActivity() {
             this
         ) { _, bundle ->
             supportFragmentManager.clearFragmentResult(REQUEST_KEY_UNLOCK_PIN)
-            onUnlockPin(bundle.getString(LockScreenDialog.RESULT_PIN).orEmpty())
+            onUnlockPin(pinCharsForUnlock(bundle))
         }
         dontDeleteFile = savedInstanceState?.getBoolean(STATE_MIGRATION_POSTPONED, false) == true
         if (dontDeleteFile && shouldContinuePostponedMigration(
@@ -112,13 +113,23 @@ open class EntryActivity : AppCompatActivity() {
         }
     }
 
-    private fun onUnlockPin(pin: String) {
+    private fun pinCharsForUnlock(bundle: Bundle): CharArray {
+        val handed = PinHandoff.take()
+        if (handed.isNotEmpty()) return handed
+        val legacy = bundle.getString(LockScreenDialog.RESULT_PIN)
+        bundle.remove(LockScreenDialog.RESULT_PIN)
+        return legacy?.toCharArray() ?: CharArray(0)
+    }
+
+    private fun onUnlockPin(pin: CharArray) {
         val dialog = supportFragmentManager.findFragmentByTag(TAG_UNLOCK_PIN) as? LockScreenDialog
         if (!prefsUtil.isPinConfigured() || dialog == null) {
+            pin.fill('\u0000')
             dialog?.dismiss()
             return
         }
         if (unlockBusy) {
+            pin.fill('\u0000')
             return
         }
         unlockBusy = true
@@ -129,29 +140,33 @@ open class EntryActivity : AppCompatActivity() {
         // any payload still in the previous format before navigation.
         lifecycleScope.launch {
             val result = try {
-                withContext(Dispatchers.IO) {
-                    val unlocked = PinVault(prefsUtil).unlock(pin, appWalletPayloads(filesDir))
-                    // #817: a postponed sentinel.dat is not one of the payload
-                    // files. Encrypt it once the data key is in hand, and keep
-                    // it so the migration screen can still import it.
-                    if (unlocked == UnlockResult.Success) {
-                        // The vault writes the key on the process instance.
-                        // The same object Koin injects in the app.
-                        val key = AccessFactory.getInstance(null).dataKey
-                        if (key != null && key.isNotEmpty()) {
-                            if (!applicationContext.openLegacySentinelDat().protect(key)) {
-                                Timber.w("Could not protect the old wallet file")
+                try {
+                    withContext(Dispatchers.IO) {
+                        val unlocked = PinVault(prefsUtil).unlock(pin, appWalletPayloads(filesDir))
+                        // A postponed sentinel.dat is not one of the payload
+                        // files. Encrypt it once the data key is in hand, and keep
+                        // it so the migration screen can still import it.
+                        if (unlocked == UnlockResult.Success) {
+                            // The vault writes the key on the process instance.
+                            // The same object Koin injects in the app.
+                            val key = AccessFactory.getInstance(null).dataKey
+                            if (key != null && key.isNotEmpty()) {
+                                if (!applicationContext.openLegacySentinelDat().protect(key)) {
+                                    Timber.w("Could not protect the old wallet file")
+                                }
                             }
                         }
+                        unlocked
                     }
-                    unlocked
+                } catch (e: CancellationException) {
+                    // The activity is gone; nothing below may touch its UI.
+                    throw e
+                } catch (e: Exception) {
+                    Timber.e(e, "Unlock failed")
+                    UnlockResult.Unavailable("Could not open saved unlock data. Try again.")
                 }
-            } catch (e: CancellationException) {
-                // The activity is gone; nothing below may touch its UI.
-                throw e
-            } catch (e: Exception) {
-                Timber.e(e, "Unlock failed")
-                UnlockResult.Unavailable("Could not open saved unlock data. Try again.")
+            } finally {
+                pin.fill('\u0000')
             }
             // #528: dismiss, the debug line, and every verdict arm sit
             // inside one finally. Busy drops when this screen stays

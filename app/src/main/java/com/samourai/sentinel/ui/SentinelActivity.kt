@@ -15,7 +15,10 @@ import androidx.core.content.ContextCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.access.AccessFactory
+import com.samourai.sentinel.core.access.IdleSecretWatch
+import com.samourai.sentinel.core.access.lockIdleSecrets
 import com.samourai.sentinel.core.access.shouldDisplayWalletSurface
+import java.lang.ref.WeakReference
 import com.samourai.sentinel.ui.fragments.AddNewPubKeyBottomSheet
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.views.applyScreenshotPolicy
@@ -113,7 +116,17 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
      */
     final override fun onResume() {
         super.onResume()
+        resumedActivity = WeakReference(this)
         relocking = false
+        // A lock that already dropped the key must not resume wallet work
+        // or draw it, even if this instance never saw the timeout itself.
+        if (accessFactory.payloadSession.isPaused) {
+            hideWalletSurface()
+            if (prefsUtil.isPinConfigured()) {
+                lockInPlace()
+            }
+            return
+        }
         // Prefs are nullable by design (GenericPrefDelegate<T?>); `!!` here crashed
         // on a fresh install and after clearAll().
         if (prefsUtil.isPinConfigured() && accessFactory.isTimedOut) {
@@ -139,16 +152,25 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
     protected open fun onAdmittedResume() {}
 
     /**
-     * #772: the notes dialog is a separate window. Leaving this screen,
+     * The notes dialog is a separate window. Leaving this screen,
      * including a stop or the lock screen covering it, closes that
      * window first so it cannot stay visible over the PIN pad. Closing
      * it here is not a dismissal, so the notes can show again after unlock.
      */
     override fun onPause() {
+        if (resumedActivity?.get() === this) {
+            resumedActivity = null
+        }
         if (!isChangingConfigurations) {
             WhatsNew.dismiss(supportFragmentManager)
         }
         super.onPause()
+    }
+
+    /** The idle timer reached a resumed screen. No touch and no extra resume. */
+    internal fun lockFromTimer() {
+        if (!prefsUtil.isPinConfigured() || !accessFactory.isTimedOut) return
+        lockInPlace()
     }
 
     /** #290: true while a re-lock launched from this activity is on its way up. */
@@ -185,12 +207,10 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
         // Hide decrypted content before the lock window is up, and before
         // a recreation of this activity can draw it.
         hideWalletSurface()
-        // Pause payload jobs first. The key is overwritten once no payload
-        // write is still using it, including a write that outlives this call.
-        accessFactory.payloadSession.lock {
-            accessFactory.dropPinForLock()
-            accessFactory.clearDataKey()
-        }
+        IdleSecretWatch.cancelPending()
+        // Pause payload work, then wipe the key from this session. A hung
+        // write cannot hold that key past the session's bound.
+        lockIdleSecrets(accessFactory)
         startActivity(EntryActivity.relockIntent(this))
     }
 
@@ -331,6 +351,13 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
     companion object {
         const val CAMERA_PERMISSION = 20
         const val NOTIF_PERMISSION = 33
+
+        @Volatile
+        private var resumedActivity: WeakReference<SentinelActivity>? = null
+
+        internal fun lockResumedFromTimer() {
+            resumedActivity?.get()?.lockFromTimer()
+        }
     }
 
 }

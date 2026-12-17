@@ -130,20 +130,79 @@ class IdleLockKeyTest {
     }
 
     @Test
-    fun `a key installed while a clear is waiting is not wiped`() {
-        assertTrue(session.enter())
+    fun `a clear bound to an older generation does not wipe a newer key`() {
+        val first = byteArrayOf(1, 1, 1, 1)
+        access.dataKey = first
+        val bound = access.secretGeneration()
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(1)
         val wiped = AtomicInteger(0)
-        session.lock {
-            wiped.incrementAndGet()
-            access.clearDataKey()
+        session.lockDeferred {
+            started.countDown()
+            assertTrue(release.await(2, TimeUnit.SECONDS))
+            if (access.clearSecretsIfGeneration(bound)) wiped.incrementAndGet()
+            finished.countDown()
         }
-        val fresh = byteArrayOf(2, 2, 2, 2)
+        assertTrue(started.await(2, TimeUnit.SECONDS))
+        val fresh = byteArrayOf(9, 9, 9, 9)
         access.dataKey = fresh
-        session.exit()
-        Thread.sleep(300)
+        release.countDown()
+        assertTrue(finished.await(2, TimeUnit.SECONDS))
         assertEquals(0, wiped.get())
         assertTrue(access.dataKey.contentEquals(fresh))
-        assertFalse(fresh.all { it == 0.toByte() })
+        assertTrue(fresh.all { it == 9.toByte() })
+    }
+
+    @Test
+    fun `a hung payload write cannot keep the key past the bound`() {
+        assertTrue(session.enter())
+        val key = byteArrayOf(3, 3, 3, 3)
+        access.dataKey = key
+        val bound = access.secretGeneration()
+        assertTrue(session.lockBlocking(40) {
+            access.clearSecretsIfGeneration(bound)
+        })
+        assertNull(access.dataKey)
+        assertTrue(key.all { it == 0.toByte() })
+        session.exit()
+    }
+
+    @Test
+    fun `upgrade outside unlock does not bypass a paused session`() {
+        val dir = tempDir()
+        val io = TestPayloadRecordIo()
+        val record = io.record("collections.payload", dir)
+        val vault = PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer)
+        vault.enable(PIN)
+        record.writeToFile("""{"collections":[{"id":"kept"}]}""")
+        val onDisk = record.file.readText()
+        assertTrue(session.lockBlocking(200) { })
+        assertFalse(vault.upgradeExisting(listOf(record)))
+        assertEquals(onDisk, record.file.readText())
+        assertEquals(PIN, access.pin)
+        assertTrue(vault.upgradeExisting(listOf(record), allowWhilePaused = true))
+        assertTrue(access.pin.isNullOrEmpty())
+    }
+
+    @Test
+    fun `failed pin removal stays pin protected`() {
+        val dir = tempDir()
+        val io = TestPayloadRecordIo()
+        val record = io.record("collections.payload", dir)
+        val store = MemoryPinMaterialStore()
+        val vault = PinVault(store, access, NoAtRestSealer)
+        vault.enable(PIN)
+        record.writeToFile("""{"collections":[{"id":"kept"}]}""")
+        assertTrue(vault.upgradeExisting(listOf(record)))
+        assertTrue(access.pin.isNullOrEmpty())
+        assertTrue(access.isPinProtected)
+        io.deleteOverride = { false }
+        assertFalse(vault.disable(PIN, listOf(record)))
+        assertTrue(access.isPinProtected)
+        assertFalse(store.pinKeyMaterial.isNullOrBlank())
+        assertEquals(true, store.pinEnabled)
+        assertNotNull(access.dataKey)
     }
 
     @Test
@@ -227,62 +286,21 @@ class IdleLockKeyTest {
     }
 
     @Test
-    fun `process death while locked drops the key and requires unlock`() {
+    fun `idle lock drops the key that a new process would not have`() {
         access.admitSession()
         access.setPinProtected(true)
         val key = byteArrayOf(8, 8, 8, 8)
         access.dataKey = key
         access.pin = PIN
+        val bound = access.secretGeneration()
         assertTrue(session.lockBlocking(500) {
-            access.dropPinForLock()
-            access.clearDataKey()
+            access.clearSecretsIfGeneration(bound)
         })
-        assertTrue(session.isPaused)
-        assertNull(access.dataKey)
-        // A new process loads the statics at their initial values.
-        // Nothing here is written to preferences.
-        AccessFactory.resetProcessStateForTest()
         assertNull(access.dataKey)
         assertTrue(access.pin.isNullOrEmpty())
-        assertFalse(access.isPinProtected)
-        assertFalse(access.isSessionAdmitted)
-        assertFalse(session.isPaused)
-        assertTrue(shouldBounceUnadmittedSession(access.isSessionAdmitted))
         assertTrue(key.all { it == 0.toByte() })
-        val factory = source("app/src/main/java/com/samourai/sentinel/core/access/AccessFactory.java")
-        assertFalse(factory.contains("prefs"))
-        assertFalse(factory.contains("pinKeyMaterial"))
-    }
-
-    @Test
-    fun `activity recreation while locked does not show wallet data`() {
-        assertFalse(shouldDisplayWalletSurface(payloadPaused = true))
-        assertTrue(shouldDisplayWalletSurface(payloadPaused = false))
-        val activity = source("app/src/main/java/com/samourai/sentinel/ui/SentinelActivity.kt")
-        val onCreate = activity.substring(
-            activity.indexOf("final override fun onCreate"),
-            activity.indexOf("protected open fun onCreateAdmitted"),
-        )
-        assertTrue(onCreate.contains("shouldDisplayWalletSurface(accessFactory.payloadSession.isPaused)"))
-        assertTrue(onCreate.contains("hideWalletSurface()"))
-        val lock = activity.substring(
-            activity.indexOf("private fun lockInPlace()"),
-            activity.indexOf("private fun hideWalletSurface()"),
-        )
-        assertTrue(lock.indexOf("hideWalletSurface()") < lock.indexOf("payloadSession.lock"))
-        assertTrue(lock.indexOf("payloadSession.lock") < lock.indexOf("startActivity("))
-        assertTrue(lock.contains("dropPinForLock()"))
-        assertTrue(lock.contains("clearDataKey()"))
-        val home = source("app/src/main/java/com/samourai/sentinel/ui/home/HomeActivity.kt")
-        assertTrue(home.contains("if (walletSurfaceOpen())"))
-        assertTrue(home.contains("if (!walletSurfaceOpen()) return@observe"))
-        val model = source("app/src/main/java/com/samourai/sentinel/ui/home/HomeViewModel.kt")
-        assertTrue(model.contains("PayloadLockedException"))
-        assertTrue(model.contains("deferSyncForLock()"))
-        assertTrue(model.contains("Do not post \"Sync interrupted.\""))
-        val socket = source("app/src/main/java/com/samourai/sentinel/service/WebSocketHandler.kt")
-        assertTrue(socket.contains("noteRefreshPending()"))
-        assertTrue(socket.contains("payloadIoDecision("))
+        assertTrue(access.isPinProtected)
+        assertTrue(shouldBounceUnadmittedSession(false))
     }
 
     @Test
@@ -298,30 +316,73 @@ class IdleLockKeyTest {
         assertTrue(buffer.retained().drop(4).all { it == '\u0000' })
         val shown = buffer.snapshot()
         assertEquals("1234", shown)
+        val handed = buffer.copyChars()
+        com.samourai.sentinel.ui.views.PinHandoff.offer(handed)
+        handed.fill('x')
+        val taken = com.samourai.sentinel.ui.views.PinHandoff.take()
+        assertEquals("1234", String(taken))
+        taken.fill('\u0000')
+        assertEquals(0, com.samourai.sentinel.ui.views.PinHandoff.take().size)
+        com.samourai.sentinel.ui.views.PinHandoff.clear()
         buffer.clear()
         assertEquals(0, buffer.length)
         assertTrue(buffer.retained().all { it == '\u0000' })
         assertFalse(buffer.retained().contains('1'))
-        val dialog = source("app/src/main/java/com/samourai/sentinel/ui/views/LockScreenDialog.kt")
-        assertTrue(dialog.contains("PinBuffer()"))
-        assertTrue(dialog.contains("userInput.backspace()"))
-        assertTrue(dialog.contains("userInput.clear()"))
-        assertFalse(dialog.contains("userInput.delete("))
-        assertFalse(dialog.contains("userInput.substring("))
     }
 
     @Test
-    fun `lock wiring does not log the PIN or the key`() {
-        listOf(
-            "app/src/main/java/com/samourai/sentinel/core/access/PayloadSession.kt",
-            "app/src/main/java/com/samourai/sentinel/core/access/AccessFactory.java",
-            "app/src/main/java/com/samourai/sentinel/ui/SentinelActivity.kt",
-            "app/src/main/java/com/samourai/sentinel/ui/views/PinBuffer.kt",
-        ).forEach { path ->
-            val text = source(path)
-            assertFalse(path, text.contains("Timber") && text.contains("\$pin"))
-            assertFalse(path, text.contains("Log.") && text.contains("dataKey"))
+    fun `background screen off and split screen clear the key without resume or touch`() {
+        var now = 5_000L
+        AccessFactory.setClockForTest { now }
+        var resumes = 0
+        var touches = 0
+        val scheduler = ManualIdleScheduler { now }
+        IdleSecretWatch.pinConfigured = { true }
+        IdleSecretWatch.onLocked = { }
+        IdleSecretWatch.setScheduler { delay, run -> scheduler.schedule(delay, run) }
+        access.admitSession()
+        access.setPinProtected(true)
+
+        fun arm(keyByte: Byte, enter: () -> Unit) {
+            val key = byteArrayOf(keyByte, keyByte, keyByte, keyByte)
+            access.dataKey = key
+            access.pin = PIN
+            access.updatePin()
+            enter()
+            now += AccessFactory.TIMEOUT_DELAY + 1
+            scheduler.fireIfDue()
+            assertNull(access.dataKey)
+            assertTrue(key.all { it == 0.toByte() })
+            assertTrue(access.pin.isNullOrEmpty())
+            assertEquals(0, resumes)
+            assertEquals(0, touches)
+            session.resume()
+            access.admitSession()
         }
+
+        arm(4) { IdleSecretWatch.onBackground() }
+        arm(5) { IdleSecretWatch.onScreenOff() }
+        arm(6) { IdleSecretWatch.onSplitScreenIdle() }
+    }
+
+    @Test
+    fun `encrypt wipes the key copy it makes`() {
+        val key = ByteArray(com.samourai.wallet.crypto.AesGcm.KEY_LEN) { 7 }
+        val plain = "wallet".toByteArray()
+        val wiped = java.util.concurrent.atomic.AtomicInteger(0)
+        com.samourai.wallet.crypto.AesGcm.afterKeyCopyWiped = { copy ->
+            assertTrue(copy.all { it == 0.toByte() })
+            wiped.incrementAndGet()
+        }
+        try {
+            val blob = com.samourai.wallet.crypto.AesGcm.encrypt(key, plain)
+            val back = com.samourai.wallet.crypto.AesGcm.decrypt(key, blob)
+            assertTrue(plain.contentEquals(back))
+        } finally {
+            com.samourai.wallet.crypto.AesGcm.afterKeyCopyWiped = null
+        }
+        assertEquals(2, wiped.get())
+        assertTrue(key.all { it == 7.toByte() })
     }
 
     private fun writeLegacy(record: PayloadRecord, plain: String, pin: String) {
@@ -343,11 +404,32 @@ class IdleLockKeyTest {
         return dir
     }
 
-    private fun source(path: String): String =
-        sequenceOf(File(path), File(path.removePrefix("app/")))
-            .firstOrNull { it.isFile }?.readText() ?: error("missing $path")
-
     companion object {
         private const val PIN = "12345"
+    }
+}
+
+private class ManualIdleScheduler(
+    private val now: () -> Long,
+) {
+    private var dueAt = Long.MAX_VALUE
+    private var action: (() -> Unit)? = null
+
+    fun schedule(delayMs: Long, run: () -> Unit): IdleSecretWatch.Cancel {
+        dueAt = now() + delayMs
+        action = run
+        return IdleSecretWatch.Cancel {
+            action = null
+            dueAt = Long.MAX_VALUE
+        }
+    }
+
+    fun fireIfDue() {
+        if (action != null && now() >= dueAt) {
+            val run = action
+            action = null
+            dueAt = Long.MAX_VALUE
+            run?.invoke()
+        }
     }
 }

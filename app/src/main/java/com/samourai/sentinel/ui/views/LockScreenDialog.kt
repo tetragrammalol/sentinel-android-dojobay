@@ -102,16 +102,27 @@ class LockScreenDialog() : DialogFragment() {
         // erase, import PIN).
         requireActivity().window.acquireHideUntrustedOverlays(this)
         binding.pinEntryView.setConfirmClickListener {
-            val pin = userInput.snapshot()
-            // The listener holds the only copy that has to survive this tap.
+            val chars = userInput.copyChars()
             userInput.clear()
             val key = requestKey
-            if (key.isNotEmpty()) {
+            if (purpose == PURPOSE_UNLOCK) {
+                // The unlock listener takes this array and wipes it.
+                // The result bundle does not carry the PIN.
+                PinHandoff.offer(chars)
+                chars.fill('\u0000')
+                if (key.isNotEmpty()) {
+                    parentFragmentManager.setFragmentResult(key, Bundle())
+                }
+            } else if (key.isNotEmpty()) {
+                val pin = String(chars)
+                chars.fill('\u0000')
                 parentFragmentManager.setFragmentResult(
                     key,
                     Bundle().apply { putString(RESULT_PIN, pin) }
                 )
             } else {
+                val pin = String(chars)
+                chars.fill('\u0000')
                 onConfirm?.invoke(pin)
             }
         }

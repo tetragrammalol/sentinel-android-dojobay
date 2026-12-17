@@ -34,9 +34,18 @@ internal suspend fun registerListedPaths(
     var cursor = 0
     try {
         if (!retry) {
-            KeyRegistrationBurst.begin(unique.size, pairingGeneration)
+            // A discard or a pairing change after markStarted() and before
+            // this point must not send the snapshotted list. begin() also
+            // refuses when that flag is already set.
+            val stale = KeyRegistrationBurst.isInvalidated() ||
+                readGeneration() != pairingGeneration
+            if (stale || !KeyRegistrationBurst.begin(unique.size, pairingGeneration)) {
+                cursor = unique.size
+                registered = 0
+                failed = 0
+            }
         }
-        for (index in unique.indices) {
+        if (cursor == 0) for (index in unique.indices) {
             val path = unique[index]
             cursor = index
             val stale = KeyRegistrationBurst.isInvalidated() ||

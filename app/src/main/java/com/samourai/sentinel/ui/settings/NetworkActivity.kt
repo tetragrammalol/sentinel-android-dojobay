@@ -322,6 +322,11 @@ class NetworkActivity : SentinelActivity() {
         apiScope.launch(networkExceptionHandler) {
             var roundRan = false
             try {
+                // Generation first, then the snapshot. A discard or a
+                // re-pair in this window leaves invalidated set; begin()
+                // will not clear it, and we do not send the snapshot.
+                val readGeneration = { DojoReportedVersion.pairingGeneration() }
+                val pairingGeneration = readGeneration()
                 val toImport = mutableListOf<DerivationPathRef>()
 
                 repository.collectionsSnapshot().forEach { collection ->
@@ -338,20 +343,22 @@ class NetworkActivity : SentinelActivity() {
                 if (toImport.isEmpty()) {
                     return@launch
                 }
+                if (KeyRegistrationBurst.isInvalidated() || readGeneration() != pairingGeneration) {
+                    return@launch
+                }
 
                 // #98: per-item progress on the Dojo row, completion tally
                 // at the end. #158: the holder mirrors the round so a
                 // re-entered screen renders from state. #780: a non-ok
                 // HTTP answer is a failed path, not a registration.
                 roundRan = true
-                val generation = { DojoReportedVersion.pairingGeneration() }
                 registerListedPaths(
                     paths = toImport,
                     retry = false,
                     endpointEnabled = { prefsUtil.isAPIEndpointEnabled() },
                     send = { registerOne(it.pubKey, it.purpose) },
-                    pairingGeneration = generation(),
-                    readGeneration = generation,
+                    pairingGeneration = pairingGeneration,
+                    readGeneration = readGeneration,
                 )
             } catch (e: CancellationException) {
                 // #129 discipline: cancellation is rethrown, never laundered.

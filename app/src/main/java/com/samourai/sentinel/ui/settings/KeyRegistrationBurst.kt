@@ -162,15 +162,23 @@ object KeyRegistrationBurst {
             return false
         }
         inFlight = true
+        // A discard after this gate, and before begin(), must stay visible.
+        // Clearing the flag here, not in begin(), is what makes that window fail closed.
+        invalidated = false
         return true
     }
 
     /**
      * Items known; zeroes the counters for the round about to run.
      * [pairingGeneration] is the pairing this set belongs to.
+     * False when [discardFailedPaths] ran after [markStarted]: the caller
+     * must not send the list it already snapshotted.
      */
     @Synchronized
-    fun begin(totalCount: Int, pairingGeneration: Long = 0L) {
+    fun begin(totalCount: Int, pairingGeneration: Long = 0L): Boolean {
+        if (invalidated) {
+            return false
+        }
         total = totalCount
         attemptTotal = totalCount
         done = 0
@@ -178,11 +186,11 @@ object KeyRegistrationBurst {
         failed = 0
         retrying = false
         retryRoundRegistered = 0
-        invalidated = false
         boundGeneration = pairingGeneration
         failedPaths.clear()
         failedPathCount = 0
         publish(BurstEvent.Progress(0, totalCount))
+        return true
     }
 
     /** The attempt counter advances before each item's call (option B). */

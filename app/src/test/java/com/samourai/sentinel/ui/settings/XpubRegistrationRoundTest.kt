@@ -373,6 +373,30 @@ class XpubRegistrationRoundTest {
     }
 
     @Test
+    fun `a discard between markStarted and begin sends nothing`() = runBlocking {
+        DojoReachability.recordHttp(500, errorEnvelope = false, now = 10L)
+        val sent = mutableListOf<String>()
+        assertTrue(KeyRegistrationBurst.markStarted())
+        KeyRegistrationBurst.discardFailedPaths()
+        assertFalse(KeyRegistrationBurst.begin(2))
+        registerListedPaths(
+            paths = listOf(path("deleted"), path("also")),
+            retry = false,
+            endpointEnabled = { true },
+            send = { item ->
+                sent += item.pubKey
+                accepted()
+            },
+        )
+        assertTrue(sent.isEmpty())
+        assertFalse(KeyRegistrationBurst.inFlight)
+        assertFalse(KeyRegistrationBurst.hasFailedPaths())
+        assertFalse(KeyRegistrationBurst.isInvalidated())
+        assertEquals("Enabled", KeyRegistrationBurst.statusText("Enabled"))
+        assertTrue(DojoReachability.current is com.samourai.sentinel.core.DojoContact.DojoError)
+    }
+
+    @Test
     fun `a first pass stops sending once the run is invalidated`() = runBlocking {
         DojoReachability.recordHttp(500, errorEnvelope = false, now = 10L)
         val sent = mutableListOf<String>()

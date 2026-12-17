@@ -1,5 +1,8 @@
 package com.samourai.sentinel.ui.collectionDetails.send
 
+import com.samourai.sentinel.data.AddressTypes
+import com.samourai.sentinel.service.InboundCollectionRefreshCoordinator.Phase
+
 internal const val STALE_OFFER_RECOMPOSE = "Recompose with fresh address"
 internal const val STALE_OFFER_WARNING =
     "This receive address may now be used. The reviewed transaction has not " +
@@ -54,4 +57,55 @@ internal fun offerReviewDecision(
         recomposeLabel = STALE_OFFER_RECOMPOSE,
         recomposeEnabled = false,
     )
+}
+
+/**
+ * #730: the automatic offer a reviewed transaction pays - everything a
+ * re-check of "is this address still fresh?" needs, frozen next to the
+ * reviewed bytes at compose time. Only a verified own-collection pick
+ * ever builds one; every other destination is NOT_AUTOMATIC_OFFER and
+ * the review never warns about it.
+ */
+internal data class ReviewedOffer(
+    val collectionId: String,
+    val address: String,
+    val pubKey: String,
+    val type: AddressTypes?,
+    val start: Int,
+    val historyKeys: List<Pair<String, String>>,
+    val exclude: Set<String>,
+)
+
+/**
+ * #730: what an inbound refresh of the reviewed offer's own collection
+ * does to the review's offer state. Null is "no opinion": the review
+ * keeps the state it already shows.
+ *
+ * QUEUED and SYNCING are invalidation boundaries - the collection's
+ * tables may be half-rewritten, so the review suspends replacement
+ * with the checking note instead of judging from them. SYNCED and
+ * FAILED are terminal: the local evidence is read as it now stands
+ * (SYNCED rewrote it; FAILED left it untouched) and the reviewed
+ * address is STALE when any of it says the address was used, CURRENT
+ * when none does. Evidence that cannot be read changes nothing, and
+ * neither state ever blocks the broadcast: the reviewed transaction
+ * stays exactly what the user reviewed.
+ */
+internal fun offerStateAfterInboundRefresh(
+    phase: Phase?,
+    isStale: Boolean?,
+): OfferReviewState? = when (phase) {
+    Phase.QUEUED,
+    Phase.SYNCING,
+    -> OfferReviewState.CHECKING
+
+    Phase.SYNCED,
+    Phase.FAILED,
+    -> when (isStale) {
+        null -> null
+        true -> OfferReviewState.STALE
+        false -> OfferReviewState.CURRENT
+    }
+
+    null -> null
 }

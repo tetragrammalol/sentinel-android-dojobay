@@ -1,5 +1,7 @@
 package com.samourai.sentinel.ui.collectionDetails.send
 
+import com.samourai.sentinel.service.InboundCollectionRefreshCoordinator.Phase
+
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -45,5 +47,31 @@ class StaleOfferReviewTest {
         val decision = offerReviewDecision(OfferReviewState.UNAVAILABLE)
         assertEquals(STALE_OFFER_UNAVAILABLE, decision.warning)
         assertFalse(decision.recomposeEnabled)
+    }
+
+    @Test
+    fun `queued and syncing refreshes suspend the review with the checking note`() {
+        assertEquals(OfferReviewState.CHECKING, offerStateAfterInboundRefresh(Phase.QUEUED, null))
+        assertEquals(OfferReviewState.CHECKING, offerStateAfterInboundRefresh(Phase.QUEUED, true))
+        assertEquals(OfferReviewState.CHECKING, offerStateAfterInboundRefresh(Phase.SYNCING, false))
+    }
+
+    @Test
+    fun `a synced refresh reads the evidence as it now stands`() {
+        assertEquals(OfferReviewState.STALE, offerStateAfterInboundRefresh(Phase.SYNCED, true))
+        assertEquals(OfferReviewState.CURRENT, offerStateAfterInboundRefresh(Phase.SYNCED, false))
+    }
+
+    @Test
+    fun `a failed refresh still judges the unchanged local evidence`() {
+        assertEquals(OfferReviewState.STALE, offerStateAfterInboundRefresh(Phase.FAILED, true))
+        assertEquals(OfferReviewState.CURRENT, offerStateAfterInboundRefresh(Phase.FAILED, false))
+    }
+
+    @Test
+    fun `unreadable evidence and absent phases change nothing`() {
+        assertNull(offerStateAfterInboundRefresh(Phase.SYNCED, null))
+        assertNull(offerStateAfterInboundRefresh(Phase.FAILED, null))
+        assertNull(offerStateAfterInboundRefresh(null, true))
     }
 }

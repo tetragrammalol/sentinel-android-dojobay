@@ -33,7 +33,6 @@ class PsbtFileExportSourceTest {
         assertTrue(share.contains("PsbtShareFiles.create("))
         assertTrue(share.contains("PsbtShareFiles.chooser("))
         assertTrue(share.contains("documentAlreadyExists = false"))
-        assertTrue(share.contains("catch (t: Throwable)"))
         assertFalse(share.contains("PSBT_transaction.psbt"))
         assertFalse(share.contains("!!"))
         assertFalse(share.contains("getPSBT"))

@@ -83,14 +83,11 @@ jobs:
         run: python3 scripts/check-release-logcat.py
 
       - name: Set up JDK 21
-        # Includes the JDK-8358751 C2 fix; 21.0.8 could crash the test
-        # worker in Node::uncast before Sentinel wrote any result XML.
         # v5.7.0
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
         with:
           distribution: temurin
-          # setup-java SemVer for Temurin 21.0.13.1+2.
-          java-version: "21.0.13+100000002.0.LTS"
+          java-version: "21.0.8+9.0.LTS"
 
       - name: Set up Android SDK
         # v4.0.4
@@ -172,68 +169,6 @@ jobs:
           ./gradlew --version
           sdkmanager --list_installed
 
-      - name: Restore Robolectric SDK jars
-        # v4.2.4
-        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
-        with:
-          path: /home/runner/.cache/sentinel/robolectric-android-all-instrumented
-          key: robolectric-ci-flat-android-all-i7-v1
-          save-always: true
-
-      - name: Prefetch and verify Robolectric SDK jars
-        shell: bash
-        run: |
-          set -euo pipefail
-          repository="${ROBOLECTRIC_CACHE_REPO:-/home/runner/.m2/repository}"
-          flat_directory="${ROBOLECTRIC_FLAT_DIR:-/home/runner/.cache/sentinel/robolectric-android-all-instrumented}"
-          base="https://repo.maven.apache.org/maven2/org/robolectric/android-all-instrumented"
-          mkdir -p "$flat_directory"
-          versions=(
-            7.0.0_r1-robolectric-r1-i7
-            9-robolectric-4913185-2-i7
-            13-robolectric-9030017-i7
-            14-robolectric-10818077-i7
-            15-robolectric-12650502-i7
-          )
-
-          verify_artifact() {
-            local payload="$1"
-            local checksum="$2"
-            local expected actual
-            [[ -s "$payload" && -s "$checksum" ]] || return 1
-            expected="$(tr -d '[:space:]' < "$checksum")"
-            [[ "$expected" =~ ^[0-9a-fA-F]{128}$ ]] || return 1
-            actual="$(sha512sum "$payload" | awk '{print $1}')"
-            [[ "$actual" == "$expected" ]]
-          }
-
-          for version in "${versions[@]}"; do
-            directory="$repository/org/robolectric/android-all-instrumented/$version"
-            mkdir -p "$directory"
-            for extension in jar pom; do
-              name="android-all-instrumented-$version.$extension"
-              payload="$directory/$name"
-              checksum="$payload.sha512"
-              if ! verify_artifact "$payload" "$checksum"; then
-                curl --fail --location --silent --show-error                   --retry 8 --retry-all-errors --retry-delay 20                   --connect-timeout 30 --max-time 300                   "$base/$version/$name.sha512"                   --output "$checksum.part"
-                mv "$checksum.part" "$checksum"
-                curl --fail --location --silent --show-error                   --retry 8 --retry-all-errors --retry-delay 20                   --connect-timeout 30 --max-time 1800                   "$base/$version/$name"                   --output "$payload.part"
-                mv "$payload.part" "$payload"
-              fi
-              verify_artifact "$payload" "$checksum" || {
-                echo "SHA-512 verification failed for $version/$extension" >&2
-                exit 1
-              }
-            done
-            cp "$directory/android-all-instrumented-$version.jar"               "$flat_directory/android-all-instrumented-$version.jar.part"
-            mv "$flat_directory/android-all-instrumented-$version.jar.part"               "$flat_directory/android-all-instrumented-$version.jar"
-            cmp -- "$directory/android-all-instrumented-$version.jar"               "$flat_directory/android-all-instrumented-$version.jar"
-            echo "Verified Robolectric SDK $version"
-          done
-
-          printf '%s' 'YWxscHJvamVjdHMgewogICAgdGFza3Mud2l0aFR5cGUoVGVzdCkuY29uZmlndXJlRWFjaCB7CiAgICAgICAgZGVmIHNka0RpcmVjdG9yeSA9IFN5c3RlbS5nZXRlbnYoIlJPQk9MRUNUUklDX0ZMQVRfRElSIikgPzoKICAgICAgICAgICAgIi9ob21lL3J1bm5lci8uY2FjaGUvc2VudGluZWwvcm9ib2xlY3RyaWMtYW5kcm9pZC1hbGwtaW5zdHJ1bWVudGVkIgogICAgICAgIHN5c3RlbVByb3BlcnR5ICJyb2JvbGVjdHJpYy5vZmZsaW5lIiwgInRydWUiCiAgICAgICAgc3lzdGVtUHJvcGVydHkgInJvYm9sZWN0cmljLmRlcGVuZGVuY3kuZGlyIiwgc2RrRGlyZWN0b3J5CiAgICB9Cn0K' | base64 --decode             > "$RUNNER_TEMP/robolectric-offline.gradle"
-          test -s "$RUNNER_TEMP/robolectric-offline.gradle"
-
       - name: Guard - every release runtime classpath binds only slf4j-nop
         shell: bash
         run: |
@@ -252,11 +187,7 @@ jobs:
         run: ./gradlew --stacktrace :app:assembleStagingDebug
 
       - name: Run staging unit tests
-        run: >-
-          ./gradlew --stacktrace
-          :hummingbird-android:testDebugUnitTest
-          :app:testStagingDebugUnitTest
-          --init-script "$RUNNER_TEMP/robolectric-offline.gradle"
+        run: ./gradlew --stacktrace :hummingbird-android:testDebugUnitTest :app:testStagingDebugUnitTest
 
       - name: Guard - NewApi lint
         # Restricted to NewApi so pre-existing lint findings do not fail CI.

@@ -80,6 +80,7 @@ import kotlinx.coroutines.withContext
 import org.bouncycastle.util.encoders.Hex
 import org.koin.java.KoinJavaComponent.inject
 import timber.log.Timber
+import java.io.File
 import java.math.BigDecimal
 import java.math.BigInteger
 import java.security.MessageDigest
@@ -459,21 +460,7 @@ class SendFragment : Fragment() {
             popup.menuInflater.inflate(R.menu.send_share_menu, popup.menu)
             popup.setOnMenuItemClickListener {
                 when (it.itemId) {
-                    R.id.menu_share_as_text -> {
-                        val psbtString = viewModel.psbtLive.value
-                        val sendIntent: Intent = Intent().apply {
-                            action = Intent.ACTION_SEND
-                            putExtra(Intent.EXTRA_TEXT, psbtString)
-                            type = "text/plain"
-                        }
-                        val shareIntent = Intent.createChooser(sendIntent, null)
-                        try {
-                            startActivity(shareIntent)
-                        } catch (t: Throwable) {
-                            Timber.w(t, "PSBT text share failed")
-                            toast(R.string.send_share_failed)
-                        }
-                    }
+                    R.id.menu_share_as_text -> sharePsbtAsText()
                     R.id.menu_save_as_psbt -> {
                         sharePSBTFile()
                     }
@@ -673,6 +660,33 @@ class SendFragment : Fragment() {
     }
 
 
+    private fun sharePsbtAsText() {
+        val psbtString = viewModel.psbtLive.value
+        val sendIntent: Intent = Intent().apply {
+            action = Intent.ACTION_SEND
+            putExtra(Intent.EXTRA_TEXT, psbtString)
+            type = "text/plain"
+        }
+        val shareIntent = Intent.createChooser(sendIntent, null)
+        try {
+            startActivity(shareIntent)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w(e, "PSBT text share failed")
+            toast(R.string.send_share_failed)
+        }
+    }
+
+    /**
+     * Removes a share cache file that was not handed off.
+     * A false return is logged without the path or the PSBT payload.
+     */
+    private fun deleteShareCache(psbtFile: File) {
+        if (psbtFile.delete()) return
+        Timber.w("PSBT share cache file was not deleted")
+    }
+
     /**
      * #566: share the reviewed bytes. The cache file is that snapshot,
      * not whatever the composer holds after a resume. A failure here
@@ -699,10 +713,17 @@ class SendFragment : Fragment() {
                 psbtFile
             )
             startActivity(PsbtShareFiles.chooser(uri))
-        } catch (t: Throwable) {
-            // A chooser/setup failure must not leave the newly written PSBT behind.
-            psbtFile.delete()
-            Timber.w(t, "PSBT share failed")
+        } catch (e: CancellationException) {
+            // Cancellation is not a share failure. We still remove the cache
+            // file, then let the cancellation propagate.
+            deleteShareCache(psbtFile)
+            throw e
+        } catch (e: Exception) {
+            // A chooser or setup failure removes the cache file we just wrote.
+            // When deletion returns false, we log a warning with no path and
+            // no payload.
+            deleteShareCache(psbtFile)
+            Timber.w(e, "PSBT share failed")
             toast(R.string.send_share_failed)
         }
     }
@@ -1013,8 +1034,8 @@ class SendFragment : Fragment() {
             unsignedScreen.tryClose()
             return
         }
-        // #566: the reviewed PSBT does not outlive the screen. The
-        // cache file is a separate follow-up and is not deleted here.
+        // #566: the reviewed PSBT does not outlive the screen.
+        // clearReviewedPsbt deletes the share cache file.
         cancelQr()
         viewModel.clearReviewedPsbt()
         val unsigned = fragmentSpendBinding.fragmentBroadcastTx.unsignedTxView

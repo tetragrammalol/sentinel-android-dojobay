@@ -130,3 +130,15 @@ internal fun reviewedOfferIsStale(
 ): Boolean =
     freshnessOf(address, usedAddresses, isLabelled, isRecentlyPaid) != null ||
         (index != null && counter != null && index < counter)
+
+/**
+ * #730: where the recompose walk starts - the highest stored
+ * receive counter of the offer's key, never below the offer's own
+ * index (the address was proven handed out, used or not). Both
+ * inputs clamp at zero; neither can overflow.
+ */
+internal fun recomposeWalkStart(counter: Int, offerIndex: Int?): Int =
+    maxOf(
+        counter.coerceAtLeast(0),
+        (offerIndex ?: 0).coerceAtLeast(0),
+    )

@@ -392,6 +392,12 @@ class SendFragment : Fragment() {
         // only, never a block. Null hides the card: no reviewed
         // automatic offer, or no opinion about it.
         viewModel.offerReview.observe(viewLifecycleOwner) { renderOfferReview() }
+        // #730: the explicit recompose tap - ViewModel-owned and
+        // fail-safe; the button only ever enables on a STALE
+        // verdict, and Broadcast stays reachable throughout.
+        fragmentSpendBinding.fragmentBroadcastTx.staleOfferRecomposeBtn.setOnClickListener {
+            viewModel.recomposeStaleOffer()
+        }
 
         viewModel.validSpend.observe(viewLifecycleOwner) {
             fragmentSpendBinding.composeBtn.isEnabled = it
@@ -1044,6 +1050,13 @@ class SendFragment : Fragment() {
             return
         }
         val decision = offerReviewDecision(state)
+        // #730: a state that owes nothing (CURRENT) hides the card
+        // entirely - an empty card with margins is not silence,
+        // it is clutter.
+        if (decision.warning == null && decision.recomposeLabel == null) {
+            sheet.staleOfferCard.visibility = View.GONE
+            return
+        }
         sheet.staleOfferCard.visibility = View.VISIBLE
         sheet.staleOfferWarning.text = decision.warning.orEmpty()
         sheet.staleOfferWarning.visibility =

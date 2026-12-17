@@ -80,6 +80,8 @@ class SendViewModel : ViewModel() {
     @Volatile
     private var destination: Destination = Destination.External("")
     private var ownDestinationJob: Job? = null
+    /** #730: the recompose tap in flight, if any. */
+    private var recomposeJob: Job? = null
     private var destinationGeneration = 0
 
     /**
@@ -1864,6 +1866,100 @@ class SendViewModel : ViewModel() {
     @VisibleForTesting
     internal var walkAddressVerified: (String, PubKeyModel, Int) -> Boolean =
         { address, pub, index -> walkAddressMatches(address, pub.pubKey, pub.type, index) }
+
+    /**
+     * #730: the explicit Recompose with fresh address tap. Re-walks
+     * the reviewed offer's collection past everything known used,
+     * and only a verified fresh address no other Send screen holds
+     * is committed; the same amount, fee and coin selection then
+     * compose again and the new snapshot replaces the old one
+     * atomically - the QR, the fingerprint and the diagram re-land
+     * from the live psbt channel on their own. The review never
+     * closes: the destination fields are set directly, never
+     * through the setters that invalidate a reviewed snapshot.
+     *
+     * Fail-safe at every step: a walk that finds nothing, a
+     * re-derivation that does not reproduce, an address another
+     * screen took, an unreadable store, or a compose that will not
+     * land publishes UNAVAILABLE and leaves the reviewed bytes
+     * byte-for-byte untouched - what the user reviewed stays
+     * exactly as it was, broadcastable. The tap is advisory
+     * machinery, never a gate.
+     */
+    fun recomposeStaleOffer() {
+        val snapshot = reviewedPsbt ?: return
+        val offer = snapshot.offer ?: return
+        if (_offerReview.value != OfferReviewState.STALE) return
+        if (recomposeJob?.isActive == true) return
+        _offerReview.value = OfferReviewState.CHECKING
+        val activeIsTestnet = SentinelState.isTestNet()
+        recomposeJob = viewModelScope.launch(Dispatchers.Default) {
+            val holders = readOwnOutputCollections().flatMap { c ->
+                c.pubs.filter { it.pubKey == offer.pubKey }.map { c to it }
+            }
+            val pub = holders.firstOrNull()?.second
+            val walked: Pair<FreshWalk, Boolean>? = if (pub == null) {
+                null
+            } else {
+                val start = recomposeWalkStart(
+                    holders.maxOfOrNull { it.second.account_index } ?: 0,
+                    offer.index,
+                )
+                try {
+                    walkOwnFresh(
+                        pub, start, offer.historyKeys,
+                        setOf(offer.address), activeIsTestnet,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.e(e, "recompose walk failed")
+                    null
+                }
+            }
+            val found = (walked?.first as? FreshWalk.Found)
+                ?.takeIf { walked?.second == true }
+            val fresh = found?.let { it.address to it.index }
+            if (fresh == null ||
+                fresh.first in OwnAddressReservations.heldByOthers(ownAddressClaim)
+            ) {
+                withContext(Dispatchers.Main) {
+                    if (reviewedPsbt === snapshot) {
+                        _offerReview.value = OfferReviewState.UNAVAILABLE
+                    }
+                }
+                return@launch
+            }
+            withContext(Dispatchers.Main) {
+                // The review may have closed while the walk ran -
+                // then nothing is published and nothing moves.
+                if (reviewedPsbt !== snapshot) return@withContext
+                destination = Destination.Own(offer.collectionId, offer.pubKey, fresh.first, true)
+                address = fresh.first
+                destinationWalkedIndex = fresh.second
+                lastConfirmedFromSwap = false
+                clearOwnFreshness()
+                warmOwnOutputScan(fresh.first)
+                if (!prepareSpend()) {
+                    _offerReview.value = OfferReviewState.UNAVAILABLE
+                }
+            }
+            job?.join()
+            withContext(Dispatchers.Main) {
+                if (reviewedPsbt !== snapshot) return@withContext
+                val composed = _validSpend.value == true && makeTx()
+                if (!composed) {
+                    _offerReview.value = OfferReviewState.UNAVAILABLE
+                    return@withContext
+                }
+                buildTxDiagram()
+                // #730: the new offer is judged against the next
+                // coordinator emission, whatever phase it is in.
+                lastOfferPhase = null
+                _offerReview.value = OfferReviewState.CURRENT
+            }
+        }
+    }
 
     private fun clearOwnFreshness() {
         ownWalkRecord = null

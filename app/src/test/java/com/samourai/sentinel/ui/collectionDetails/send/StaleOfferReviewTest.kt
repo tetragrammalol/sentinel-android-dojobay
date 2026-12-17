@@ -87,4 +87,13 @@ class StaleOfferReviewTest {
         assertFalse(reviewedOfferIsStale("addr", null, 5, emptySet(), fresh, fresh))
         assertFalse(reviewedOfferIsStale("addr", 3, null, emptySet(), fresh, fresh))
     }
+
+    @Test
+    fun `recompose walks from the counter but never below the offer index`() {
+        assertEquals(5, recomposeWalkStart(5, 3))
+        assertEquals(7, recomposeWalkStart(5, 7))
+        assertEquals(3, recomposeWalkStart(-2, 3))
+        assertEquals(0, recomposeWalkStart(-2, null))
+        assertEquals(4, recomposeWalkStart(4, 4))
+    }
 }

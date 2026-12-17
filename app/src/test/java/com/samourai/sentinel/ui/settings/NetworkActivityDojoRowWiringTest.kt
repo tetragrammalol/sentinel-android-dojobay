@@ -25,6 +25,7 @@ import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.webview.ExplorerRepository
 import com.samourai.sentinel.helpers.fromJSON
+import kotlinx.coroutines.Job
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -367,6 +368,40 @@ class NetworkActivityDojoRowWiringTest {
         assertFalse(KeyRegistrationBurst.hasFailedPaths())
         assertEquals(DojoStatusRow.CONNECTED, activity.status().text.toString())
         assertFalse(activity.status().text.toString().contains("registered"))
+    }
+
+    @Test
+    fun `an all-fail retry does not cancel an active Dojo probe`() {
+        setTor(EnumTorState.ON, 100, proxy = true)
+        setPairing(fromJSON<DojoPairing>("""{"pairing":{"type":"dojo.api","version":"1.27.0","apikey":"k","url":"http://dojo.example/v2"}}""")!!)
+        val activity = launch()
+        val seen = mutableListOf<BurstEvent>()
+        val listener: (BurstEvent) -> Unit = { seen.add(it) }
+        KeyRegistrationBurst.subscribe(listener)
+        try {
+            KeyRegistrationBurst.markStarted()
+            KeyRegistrationBurst.begin(2)
+            KeyRegistrationBurst.noteFailed(DerivationPathRef("left", "bip84"), RegistrationLayer.DOJO, 400)
+            KeyRegistrationBurst.complete(1, 1, 2)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            val probe = Job()
+            val field = NetworkActivity::class.java.getDeclaredField("dojoProbe")
+            field.isAccessible = true
+            field.set(activity, probe)
+
+            assertEquals(listOf("left"), KeyRegistrationBurst.claimRetry()?.map { it.pubKey })
+            KeyRegistrationBurst.completeRetry()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            val finished = seen.filterIsInstance<BurstEvent.Finished>().last()
+            assertTrue(finished.registered > 0)
+            assertFalse(finished.confirmedReachable)
+            assertTrue(probe.isActive)
+            assertFalse(probe.isCancelled)
+        } finally {
+            KeyRegistrationBurst.unsubscribe(listener)
+        }
     }
 
     private fun setTor(state: EnumTorState, progress: Int, proxy: Boolean) {

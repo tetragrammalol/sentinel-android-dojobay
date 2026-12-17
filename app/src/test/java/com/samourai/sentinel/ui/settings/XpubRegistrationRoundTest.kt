@@ -305,6 +305,9 @@ class XpubRegistrationRoundTest {
         assertTrue(DojoReachability.current is com.samourai.sentinel.core.DojoContact.Reachable)
         DojoReachability.recordHttp(500, errorEnvelope = false, now = 20L)
         val generation = DojoReachability.generation
+        val seen = mutableListOf<BurstEvent>()
+        val listener: (BurstEvent) -> Unit = { seen.add(it) }
+        KeyRegistrationBurst.subscribe(listener)
         val retry = KeyRegistrationBurst.claimRetry()
         registerListedPaths(
             paths = retry!!,
@@ -312,8 +315,82 @@ class XpubRegistrationRoundTest {
             endpointEnabled = { true },
             send = { rejected(400) },
         )
+        KeyRegistrationBurst.unsubscribe(listener)
         assertTrue(DojoReachability.current is com.samourai.sentinel.core.DojoContact.DojoError)
         assertEquals(generation, DojoReachability.generation)
+        val finished = seen.filterIsInstance<BurstEvent.Finished>().last()
+        assertTrue(finished.registered > 0)
+        assertFalse(finished.confirmedReachable)
+    }
+
+    @Test
+    fun `invalidating after the first send stops the rest of a retry`() = runBlocking {
+        assertTrue(KeyRegistrationBurst.markStarted())
+        registerListedPaths(
+            paths = listOf(path("a"), path("b"), path("c")),
+            retry = false,
+            endpointEnabled = { true },
+            send = { item -> if (item.pubKey == "a") accepted() else rejected(400) },
+        )
+        val sent = mutableListOf<String>()
+        val retry = KeyRegistrationBurst.claimRetry()
+        registerListedPaths(
+            paths = retry!!,
+            retry = true,
+            endpointEnabled = { true },
+            send = { item ->
+                sent += item.pubKey
+                KeyRegistrationBurst.discardFailedPaths()
+                rejected(400)
+            },
+        )
+        assertEquals(listOf("b"), sent)
+        assertFalse(KeyRegistrationBurst.hasFailedPaths())
+        assertFalse(KeyRegistrationBurst.isInvalidated())
+    }
+
+    @Test
+    fun `a pairing change mid-flight stops the remaining sends`() = runBlocking {
+        var generation = 4L
+        DojoReachability.recordHttp(500, errorEnvelope = false, now = 10L)
+        val sent = mutableListOf<String>()
+        assertTrue(KeyRegistrationBurst.markStarted())
+        registerListedPaths(
+            paths = listOf(path("a"), path("b"), path("c")),
+            retry = false,
+            endpointEnabled = { true },
+            pairingGeneration = 4L,
+            readGeneration = { generation },
+            send = { item ->
+                sent += item.pubKey
+                if (item.pubKey == "a") generation = 9L
+                accepted()
+            },
+        )
+        assertEquals(listOf("a"), sent)
+        assertFalse(KeyRegistrationBurst.hasFailedPaths())
+        assertTrue(DojoReachability.current is com.samourai.sentinel.core.DojoContact.DojoError)
+    }
+
+    @Test
+    fun `a first pass stops sending once the run is invalidated`() = runBlocking {
+        DojoReachability.recordHttp(500, errorEnvelope = false, now = 10L)
+        val sent = mutableListOf<String>()
+        assertTrue(KeyRegistrationBurst.markStarted())
+        registerListedPaths(
+            paths = listOf(path("a"), path("b"), path("c")),
+            retry = false,
+            endpointEnabled = { true },
+            send = { item ->
+                sent += item.pubKey
+                if (item.pubKey == "a") KeyRegistrationBurst.discardFailedPaths()
+                accepted()
+            },
+        )
+        assertEquals(listOf("a"), sent)
+        assertFalse(KeyRegistrationBurst.hasFailedPaths())
+        assertFalse(KeyRegistrationBurst.isInvalidated())
+        assertTrue(DojoReachability.current is com.samourai.sentinel.core.DojoContact.DojoError)
     }
 
     @Test

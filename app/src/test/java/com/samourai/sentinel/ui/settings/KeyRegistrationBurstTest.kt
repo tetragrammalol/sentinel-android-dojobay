@@ -143,7 +143,7 @@ class KeyRegistrationBurstTest {
                 BurstEvent.Progress(0, 3),
                 BurstEvent.Progress(1, 3),
                 BurstEvent.Progress(2, 3),
-                BurstEvent.Finished(2, 1, 3)
+                BurstEvent.Finished(2, 1, 3, confirmedReachable = true)
             ),
             seen
         )

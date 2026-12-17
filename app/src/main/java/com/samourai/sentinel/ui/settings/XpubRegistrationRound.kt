@@ -15,8 +15,10 @@ import kotlinx.coroutines.CancellationException
  * A pass always finishes the burst (complete / completeRetry), including
  * when [send] is cancelled. Paths not yet tried are marked failed so
  * Retry can send them. Cancellation still propagates after that.
- * [readGeneration] is read again at the end. A pairing change in
- * between drops the set instead of confirming reachability.
+ * Before each send we stop if the run was invalidated or the pairing
+ * generation changed, so a delete or a re-pair mid-flight does not
+ * send the paths still queued. [readGeneration] is read again at the
+ * end. A pairing change drops the set instead of confirming reachability.
  */
 internal suspend fun registerListedPaths(
     paths: List<DerivationPathRef>,
@@ -37,10 +39,21 @@ internal suspend fun registerListedPaths(
         for (index in unique.indices) {
             val path = unique[index]
             cursor = index
-            if (!endpointEnabled()) {
-                for (rest in index until unique.size) {
-                    KeyRegistrationBurst.noteFailed(unique[rest], RegistrationLayer.NOT_SENT, null)
-                    if (!retry) failed++
+            val stale = KeyRegistrationBurst.isInvalidated() ||
+                readGeneration() != pairingGeneration
+            if (stale || !endpointEnabled()) {
+                // A pairing change or a cleared set must not keep these
+                // paths, and must not send them. An endpoint that went
+                // away still records them so Retry can send them later.
+                if (!stale) {
+                    for (rest in index until unique.size) {
+                        KeyRegistrationBurst.noteFailed(
+                            unique[rest],
+                            RegistrationLayer.NOT_SENT,
+                            null,
+                        )
+                        if (!retry) failed++
+                    }
                 }
                 cursor = unique.size
                 break

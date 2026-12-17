@@ -479,7 +479,7 @@ class NetworkActivity : SentinelActivity() {
                     // started during the burst so its in-flight fees
                     // call cannot sit in Checking, and so a hanging
                     // probe cannot later trip Could not confirm.
-                    if (event.registered > 0) {
+                    if (event.confirmedReachable) {
                         dojoProbe?.cancel()
                         dojoProbe = null
                         dojoCheckingSince = null

@@ -23,6 +23,8 @@ sealed interface BurstEvent {
         val failed: Int,
         val total: Int,
         val retryFailureNote: String = "",
+        /** True only when this round registered at least one path. */
+        val confirmedReachable: Boolean = false,
     ) : BurstEvent
 }
 
@@ -114,6 +116,7 @@ object KeyRegistrationBurst {
      * collections, or the pairing changed. An in-flight round must not
      * put those paths back or confirm reachability when it finishes.
      */
+    @Volatile
     private var invalidated: Boolean = false
 
     /** Button label. The completion toast uses the same words. */
@@ -216,6 +219,9 @@ object KeyRegistrationBurst {
 
     fun hasFailedPaths(): Boolean = failedPathCount > 0
 
+    /** True after [discardFailedPaths] until this round finishes or a new one begins. */
+    fun isInvalidated(): Boolean = invalidated
+
     /**
      * Single-flight start of a retry. Returns only failed paths that are
      * still in [stillPresent] and that belong to [pairingGeneration].
@@ -310,10 +316,18 @@ object KeyRegistrationBurst {
             failedPaths.clear()
             failedPathCount = 0
         }
-        if (registeredCount > 0) {
+        val confirmed = registeredCount > 0
+        if (confirmed) {
             DojoReachability.confirmReachable()
         }
-        publish(BurstEvent.Finished(registeredCount, failedCount, totalCount))
+        publish(
+            BurstEvent.Finished(
+                registeredCount,
+                failedCount,
+                totalCount,
+                confirmedReachable = confirmed,
+            )
+        )
     }
 
     /**
@@ -341,10 +355,19 @@ object KeyRegistrationBurst {
         } else {
             failedPathCount = failedPaths.size
         }
-        if (registeredThisRound > 0) {
+        val confirmed = registeredThisRound > 0
+        if (confirmed) {
             DojoReachability.confirmReachable()
         }
-        publish(BurstEvent.Finished(registered, failed, total, note))
+        publish(
+            BurstEvent.Finished(
+                registered,
+                failed,
+                total,
+                note,
+                confirmedReachable = confirmed,
+            )
+        )
     }
 
     /** Drop residue and the failed set without confirming reachability. */

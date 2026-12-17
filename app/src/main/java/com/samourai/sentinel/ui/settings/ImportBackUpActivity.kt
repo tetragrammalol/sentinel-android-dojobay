@@ -31,6 +31,9 @@ import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.data.db.appWalletPayloads
 import com.samourai.sentinel.data.db.openLegacySentinelDat
+import com.samourai.sentinel.data.db.LegacyFailureWord
+import com.samourai.sentinel.data.db.LegacyPostponeOutcome
+import com.samourai.sentinel.data.db.legacyFailureWord
 import com.samourai.sentinel.data.db.protectLegacySentinelNow
 import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.databinding.ActivityImportBackUpBinding
@@ -941,6 +944,7 @@ class ImportBackUpActivity : SentinelActivity() {
         var xpubImport: Pair<Int, Int>? = null
         var dojoPairingFailed = false
         var customExplorerRejected = false
+        var legacyProtect = LegacyPostponeOutcome.CLEAR_OF_PLAINTEXT
         // #420: captured before protectFreshImport. A legacy verifier on
         // a keyless install enables during the import, and reading PIN
         // state again at the end would hide the "already had a PIN" case
@@ -969,12 +973,30 @@ class ImportBackUpActivity : SentinelActivity() {
                         )
                         // The data key is in memory now. Encrypt sentinel.dat
                         // on this path instead of waiting for the next unlock.
-                        if (!protectLegacySentinelNow(openLegacySentinelDat())) {
-                            Timber.w("Old wallet file is still stored in the clear")
+                        legacyProtect = protectLegacySentinelNow(openLegacySentinelDat())
+                        if (legacyProtect != LegacyPostponeOutcome.CLEAR_OF_PLAINTEXT) {
+                            Timber.w("Could not protect the old wallet file")
                         }
                     }
                 }
                 withContext(Dispatchers.Main) {
+                    if (!isFinishing && !isDestroyed) {
+                        when (legacyFailureWord(promisedProtection = freshPin != null, legacyProtect)) {
+                            LegacyFailureWord.STILL_IN_CLEAR ->
+                                Toast.makeText(
+                                    this@ImportBackUpActivity,
+                                    getString(R.string.legacy_sentinel_still_clear),
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            LegacyFailureWord.COULD_NOT_PROTECT ->
+                                Toast.makeText(
+                                    this@ImportBackUpActivity,
+                                    getString(R.string.legacy_sentinel_could_not_protect),
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            LegacyFailureWord.NONE -> Unit
+                        }
+                    }
                     // #358: the derive is over. Dismiss here as well
                     // (idempotent, and a no-op when no PIN was saved)
                     // before the Tor and network legs, which keep the

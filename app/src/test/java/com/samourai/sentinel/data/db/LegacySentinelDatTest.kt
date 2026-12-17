@@ -50,14 +50,14 @@ class LegacySentinelDatTest {
         val dat = LegacySentinelDat(file, io)
 
         // No PIN yet: the rest of the wallet is plaintext too, so this stays readable.
-        assertFalse(postponeLegacyMigration(dat, null))
+        assertEquals(LegacyPostponeOutcome.STILL_PLAINTEXT, postponeLegacyMigration(dat, null))
         assertEquals(PLAIN, file.readText())
         assertTrue(dat.isWaiting())
         assertTrue(dat.isPlaintext())
 
         val key = ByteArray(AesGcm.KEY_LEN)
         SecureRandom().nextBytes(key)
-        assertTrue(postponeLegacyMigration(dat, key))
+        assertEquals(LegacyPostponeOutcome.CLEAR_OF_PLAINTEXT, postponeLegacyMigration(dat, key))
 
         assertTrue("the file stays so it can still be imported", dat.isWaiting())
         assertFalse(dat.isPlaintext())
@@ -68,7 +68,7 @@ class LegacySentinelDatTest {
         assertFalse(file.readText().contains("Savings"))
 
         // A second postpone does not mint a second copy or drop the data.
-        assertTrue(postponeLegacyMigration(dat, key))
+        assertEquals(LegacyPostponeOutcome.CLEAR_OF_PLAINTEXT, postponeLegacyMigration(dat, key))
         assertEquals(PLAIN, dat.readPlain(key))
         assertFalse(File(file.path + ".bak").exists())
     }
@@ -272,9 +272,9 @@ class LegacySentinelDatTest {
             LegacyMigrationLeave.REMAINS_PROTECTED,
             legacyMigrationLeave(LegacyDatForm.PROTECTED, pinConfigured = true, willEncrypt = false),
         )
-        // Armored bytes with no PIN, or a file we could not read: do not claim a PIN.
+        // Armored bytes and no PIN: say it is protected form, not that we failed to read it.
         assertEquals(
-            LegacyMigrationLeave.REMAINS_UNKNOWN,
+            LegacyMigrationLeave.REMAINS_ARMORED_NO_PIN,
             legacyMigrationLeave(LegacyDatForm.PROTECTED, pinConfigured = false, willEncrypt = false),
         )
         assertEquals(
@@ -294,9 +294,104 @@ class LegacySentinelDatTest {
         val dat = LegacySentinelDat(file, io)
         val vault = PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer)
         vault.protectFreshImport(PIN)
-        assertTrue(protectLegacySentinelNow(dat))
+        assertEquals(LegacyPostponeOutcome.CLEAR_OF_PLAINTEXT, protectLegacySentinelNow(dat))
         assertEquals(LegacyDatForm.PROTECTED, dat.readForm())
         assertEquals(PLAIN, dat.readPlain(access.dataKey))
+    }
+
+    @Test
+    fun unreadablePostponeIsNotCalledStillPlaintext() {
+        val file = sentinelFile()
+        file.writeText("not-json")
+        assertTrue(file.setReadable(false))
+        val dat = LegacySentinelDat(file, io)
+        val key = ByteArray(AesGcm.KEY_LEN) { 4 }
+        assertEquals(LegacyPostponeOutcome.COULD_NOT_PROTECT, postponeLegacyMigration(dat, key))
+        assertEquals(
+            LegacyFailureWord.COULD_NOT_PROTECT,
+            legacyFailureWord(promisedProtection = true, LegacyPostponeOutcome.COULD_NOT_PROTECT),
+        )
+        file.setReadable(true)
+    }
+
+    @Test
+    fun failureWordSaysInTheClearOnlyWhenTheBytesArePlaintext() {
+        assertEquals(
+            LegacyFailureWord.NONE,
+            legacyFailureWord(promisedProtection = false, LegacyPostponeOutcome.STILL_PLAINTEXT),
+        )
+        assertEquals(
+            LegacyFailureWord.STILL_IN_CLEAR,
+            legacyFailureWord(promisedProtection = true, LegacyPostponeOutcome.STILL_PLAINTEXT),
+        )
+        assertEquals(
+            LegacyFailureWord.COULD_NOT_PROTECT,
+            legacyFailureWord(promisedProtection = true, LegacyPostponeOutcome.COULD_NOT_PROTECT),
+        )
+        assertEquals(
+            LegacyFailureWord.NONE,
+            legacyFailureWord(promisedProtection = true, LegacyPostponeOutcome.CLEAR_OF_PLAINTEXT),
+        )
+    }
+
+    @Test
+    fun postponedMigrationRetriesWhenTheScreenIsGone() {
+        assertEquals(
+            PostponedMigrationStep.RETRY_ON_NEXT_CREATE,
+            postponedMigrationStep(
+                activityUsable = false,
+                hadKey = true,
+                outcome = LegacyPostponeOutcome.STILL_PLAINTEXT,
+            ),
+        )
+        assertEquals(
+            PostponedMigrationStep.GO_HOME_STILL_PLAINTEXT,
+            postponedMigrationStep(
+                activityUsable = true,
+                hadKey = true,
+                outcome = LegacyPostponeOutcome.STILL_PLAINTEXT,
+            ),
+        )
+        assertEquals(
+            PostponedMigrationStep.GO_HOME_COULD_NOT_PROTECT,
+            postponedMigrationStep(
+                activityUsable = true,
+                hadKey = true,
+                outcome = LegacyPostponeOutcome.COULD_NOT_PROTECT,
+            ),
+        )
+        assertEquals(
+            PostponedMigrationStep.GO_HOME,
+            postponedMigrationStep(
+                activityUsable = true,
+                hadKey = false,
+                outcome = LegacyPostponeOutcome.STILL_PLAINTEXT,
+            ),
+        )
+        assertFalse(
+            shouldContinuePostponedMigration(
+                postponed = true,
+                relock = false,
+                sessionAdmitted = false,
+                pinConfigured = true,
+            ),
+        )
+        assertTrue(
+            shouldContinuePostponedMigration(
+                postponed = true,
+                relock = false,
+                sessionAdmitted = true,
+                pinConfigured = true,
+            ),
+        )
+        assertTrue(
+            shouldContinuePostponedMigration(
+                postponed = true,
+                relock = false,
+                sessionAdmitted = false,
+                pinConfigured = false,
+            ),
+        )
     }
 
     @Test
@@ -325,7 +420,15 @@ class LegacySentinelDatTest {
         assertTrue(unknown.contains("could not read"))
         assertFalse(unknown.contains("protected by your PIN"))
         assertFalse(unknown.contains("in the clear"))
+        val armored = stringValue(strings, "legacy_sentinel_leave_armored_no_pin")
+        assertTrue(armored.contains("protected form"))
+        assertTrue(armored.contains("No PIN is set"))
+        assertFalse(armored.contains("could not read"))
+        assertFalse(armored.contains("in the clear"))
         assertTrue(stringValue(strings, "legacy_sentinel_still_clear").contains("in the clear"))
+        val couldNot = stringValue(strings, "legacy_sentinel_could_not_protect")
+        assertTrue(couldNot.contains("could not read or protect"))
+        assertFalse(couldNot.contains("in the clear"))
         assertEquals("Stay", stringValue(strings, "legacy_sentinel_leave_stay"))
         assertEquals("Leave", stringValue(strings, "legacy_sentinel_leave_anyway"))
     }
@@ -343,15 +446,26 @@ class LegacySentinelDatTest {
         assertTrue(answer.contains("finishLeave()"))
         val finishLeave = functionBody(migration, "private fun finishLeave()")
         assertTrue(finishLeave.contains("postponeLegacyMigration("))
+        assertTrue(finishLeave.contains("legacy_sentinel_still_clear"))
+        assertTrue(finishLeave.contains("legacy_sentinel_could_not_protect"))
+        assertTrue(migration.contains("isStateSaved"))
+        assertTrue(migration.contains("isFinishing || isDestroyed"))
+        assertTrue(migration.contains("canCommitFragment()"))
 
         val entry = source("app/src/main/java/com/samourai/sentinel/ui/EntryActivity.kt")
         assertTrue(entry.contains("postponeLegacyMigration("))
         assertTrue(entry.contains(".protect(key)"))
         assertTrue(entry.contains("isWaiting()"))
+        assertTrue(entry.contains("STATE_MIGRATION_POSTPONED"))
+        assertTrue(entry.contains("shouldContinuePostponedMigration("))
+        assertTrue(entry.contains("continueAfterPostponedMigration()"))
 
         val restore = source("app/src/main/java/com/samourai/sentinel/ui/settings/ImportBackUpActivity.kt")
         assertTrue(restore.contains("protectFreshImport("))
         assertTrue(restore.contains("protectLegacySentinelNow("))
+        assertTrue(restore.contains("legacy_sentinel_still_clear"))
+        assertTrue(restore.contains("legacy_sentinel_could_not_protect"))
+        assertTrue(restore.contains("Timber.w(\"Could not protect the old wallet file\")"))
 
         val settings = source("app/src/main/java/com/samourai/sentinel/ui/settings/MainSettingsFragment.kt")
         assertTrue(settings.contains("enablePinOnKeylessInstall("))

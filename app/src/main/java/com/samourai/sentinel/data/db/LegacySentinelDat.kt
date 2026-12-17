@@ -117,7 +117,7 @@ internal class LegacySentinelDat(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Timber.w(e, "Could not protect the old wallet file")
+            Timber.w("Could not protect the old wallet file (%s)", e.javaClass.simpleName)
             discardTemp()
             false
         }
@@ -141,7 +141,7 @@ internal class LegacySentinelDat(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Timber.w(e, "Could not store the old wallet file in the clear")
+            Timber.w("Could not store the old wallet file (%s)", e.javaClass.simpleName)
             discardTemp()
             false
         }
@@ -203,7 +203,7 @@ internal class LegacySentinelDat(
             throw e
         } catch (e: Exception) {
             discardTemp()
-            Timber.w(e, "Could not replace the old wallet file")
+            Timber.w("Could not replace the old wallet file (%s)", e.javaClass.simpleName)
             return false
         }
         if (tempFile.exists()) discardTemp()
@@ -231,7 +231,7 @@ internal class LegacySentinelDat(
             // Truncate, then make the empty size durable before the retry.
             FileOutputStream(target, false).use { it.fd.sync() }
         } catch (e: IOException) {
-            Timber.w(e, "Could not empty ${target.name}")
+            Timber.w("Could not empty the old wallet file (%s)", e.javaClass.simpleName)
         }
         if (io.delete(target)) {
             syncFolderBestEffort()
@@ -247,7 +247,7 @@ internal class LegacySentinelDat(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Timber.w(e, "Could not sync the old wallet folder")
+            Timber.w("Could not sync the old wallet folder (%s)", e.javaClass.simpleName)
         }
     }
 
@@ -282,28 +282,100 @@ internal fun legacySentinelBesideFiles(filesDir: File): File {
 /**
  * #817: the user left the migration screen. The file stays so they can
  * import it later. When [dataKey] is set, the plaintext is replaced with
- * the current payload armor. Returns true when no plaintext is left.
+ * the current payload armor. The result names what is actually left.
  */
-internal fun postponeLegacyMigration(dat: LegacySentinelDat, dataKey: ByteArray?): Boolean {
+internal enum class LegacyPostponeOutcome {
+    /** No confirmed plaintext remains. */
+    CLEAR_OF_PLAINTEXT,
+    /** The bytes on disk are still plaintext. */
+    STILL_PLAINTEXT,
+    /** Unreadable, or armored bytes that did not open. Not "in the clear". */
+    COULD_NOT_PROTECT,
+}
+
+internal fun postponeLegacyMigration(dat: LegacySentinelDat, dataKey: ByteArray?): LegacyPostponeOutcome {
     if (dataKey != null && dataKey.isNotEmpty()) {
-        return dat.protect(dataKey)
+        val protected = dat.protect(dataKey)
+        if (protected && dat.readForm() != LegacyDatForm.PLAINTEXT) {
+            return LegacyPostponeOutcome.CLEAR_OF_PLAINTEXT
+        }
+        return when (dat.readForm()) {
+            LegacyDatForm.PLAINTEXT -> LegacyPostponeOutcome.STILL_PLAINTEXT
+            else -> LegacyPostponeOutcome.COULD_NOT_PROTECT
+        }
     }
-    // No key: plaintext is expected to remain. Unreadable is not plaintext
-    // we can confirm, and it is not something we can encrypt.
-    return dat.readForm() != LegacyDatForm.PLAINTEXT
+    return when (dat.readForm()) {
+        LegacyDatForm.PLAINTEXT -> LegacyPostponeOutcome.STILL_PLAINTEXT
+        LegacyDatForm.UNREADABLE -> LegacyPostponeOutcome.COULD_NOT_PROTECT
+        else -> LegacyPostponeOutcome.CLEAR_OF_PLAINTEXT
+    }
+}
+
+/**
+ * What to tell the user after an attempt to protect the old file.
+ * "In the clear" only when the bytes are still plaintext.
+ */
+internal enum class LegacyFailureWord {
+    NONE,
+    STILL_IN_CLEAR,
+    COULD_NOT_PROTECT,
+}
+
+internal fun legacyFailureWord(
+    promisedProtection: Boolean,
+    outcome: LegacyPostponeOutcome,
+): LegacyFailureWord {
+    if (!promisedProtection) return LegacyFailureWord.NONE
+    return when (outcome) {
+        LegacyPostponeOutcome.CLEAR_OF_PLAINTEXT -> LegacyFailureWord.NONE
+        LegacyPostponeOutcome.STILL_PLAINTEXT -> LegacyFailureWord.STILL_IN_CLEAR
+        LegacyPostponeOutcome.COULD_NOT_PROTECT -> LegacyFailureWord.COULD_NOT_PROTECT
+    }
 }
 
 /**
  * #817: a restore that just installed a PIN has the data key in memory.
- * Encrypt the old file now. Returns false when confirmed plaintext remains.
+ * Encrypt the old file now.
  */
-internal fun protectLegacySentinelNow(dat: LegacySentinelDat): Boolean {
-    val key = AccessFactory.getInstance(null).dataKey
-    if (key == null || key.isEmpty()) {
-        return dat.readForm() != LegacyDatForm.PLAINTEXT
-    }
-    return dat.protect(key)
+internal fun protectLegacySentinelNow(dat: LegacySentinelDat): LegacyPostponeOutcome {
+    return postponeLegacyMigration(dat, AccessFactory.getInstance(null).dataKey)
 }
+
+/**
+ * #817: the entry screen was destroyed while the old file was being
+ * protected. The next create must run the same decision again.
+ */
+internal enum class PostponedMigrationStep {
+    GO_HOME,
+    GO_HOME_STILL_PLAINTEXT,
+    GO_HOME_COULD_NOT_PROTECT,
+    RETRY_ON_NEXT_CREATE,
+}
+
+internal fun postponedMigrationStep(
+    activityUsable: Boolean,
+    hadKey: Boolean,
+    outcome: LegacyPostponeOutcome,
+): PostponedMigrationStep {
+    if (!activityUsable) return PostponedMigrationStep.RETRY_ON_NEXT_CREATE
+    return when (legacyFailureWord(hadKey, outcome)) {
+        LegacyFailureWord.NONE -> PostponedMigrationStep.GO_HOME
+        LegacyFailureWord.STILL_IN_CLEAR -> PostponedMigrationStep.GO_HOME_STILL_PLAINTEXT
+        LegacyFailureWord.COULD_NOT_PROTECT -> PostponedMigrationStep.GO_HOME_COULD_NOT_PROTECT
+    }
+}
+
+/**
+ * Resume a leave that was already chosen. A fresh process with a PIN
+ * still has to unlock. A recreation in the same session, or an install
+ * with no PIN, continues straight through.
+ */
+internal fun shouldContinuePostponedMigration(
+    postponed: Boolean,
+    relock: Boolean,
+    sessionAdmitted: Boolean,
+    pinConfigured: Boolean,
+): Boolean = postponed && !relock && (sessionAdmitted || !pinConfigured)
 
 /** What Settings should say about an old `sentinel.dat` that is still present. */
 internal enum class LegacySentinelNotice {
@@ -345,8 +417,10 @@ internal enum class LegacyMigrationLeave {
     REMAINS_IN_CLEAR,
     /** A PIN is configured and the file is or will be in the current armor. */
     REMAINS_PROTECTED,
-    /** The file could not be read, or it is armored with no PIN configured. */
+    /** The file could not be read. Do not call it in the clear or protected. */
     REMAINS_UNKNOWN,
+    /** Armored bytes, and no PIN is configured to open them. */
+    REMAINS_ARMORED_NO_PIN,
 }
 
 internal fun legacyMigrationLeave(
@@ -366,7 +440,7 @@ internal fun legacyMigrationLeave(
         if (pinConfigured) {
             LegacyMigrationLeave.REMAINS_PROTECTED
         } else {
-            LegacyMigrationLeave.REMAINS_UNKNOWN
+            LegacyMigrationLeave.REMAINS_ARMORED_NO_PIN
         }
 }
 

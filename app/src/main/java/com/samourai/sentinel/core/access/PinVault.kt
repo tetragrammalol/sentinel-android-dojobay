@@ -403,7 +403,7 @@ class PinVault(
             upgradeExisting(records)
             if (legacySentinel != null && keep != null && keep.isNotEmpty()) {
                 if (!legacySentinel.protect(keep)) {
-                    Timber.w("Old wallet file is still stored in the clear")
+                    Timber.w("Could not protect the old wallet file")
                 }
             }
             false

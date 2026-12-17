@@ -1,5 +1,6 @@
 package com.samourai.sentinel.ui
 
+import android.os.Bundle
 import android.view.View
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
@@ -8,6 +9,7 @@ import com.samourai.sentinel.core.access.AccessFactory
 import com.samourai.sentinel.core.access.PinVault
 import com.samourai.sentinel.data.db.LegacyDatForm
 import com.samourai.sentinel.data.db.PayloadCipher
+import com.samourai.wallet.crypto.AesGcm
 import com.samourai.sentinel.data.db.openLegacySentinelDat
 import com.samourai.sentinel.test.LiveActivities
 import com.samourai.sentinel.ui.utils.PrefsUtil
@@ -126,6 +128,78 @@ class MigrationLeaveTest {
     }
 
     @Test
+    fun wrongKeyDoesNotCallTheFileInTheClear() {
+        PinVault(prefs).enable(PIN)
+        val original = access.dataKey!!.copyOf()
+        val file = writeLegacy(PayloadCipher.encrypt("""{"bip84":[]}""", original))
+        val other = ByteArray(AesGcm.KEY_LEN) { 9 }
+        access.dataKey = other
+        val activity = launch()
+        activity.onBackPressed()
+        val message = waitForLeaveMessage(activity)
+        assertTrue(message.contains("protected by your PIN"))
+        tapLeave(activity)
+        val notice = waitForSnack(activity)
+        assertTrue(notice.contains("could not read or protect"))
+        assertFalse(notice.contains("in the clear"))
+        assertFalse(activity.isFinishing)
+        assertTrue(PayloadCipher.isModern(file.readText()))
+    }
+
+    @Test
+    fun unreadableFileWithAPinDoesNotCallItInTheClear() {
+        PinVault(prefs).enable(PIN)
+        val file = writeLegacy("not-json")
+        assertTrue(file.setReadable(false))
+        val activity = launch()
+        activity.onBackPressed()
+        val message = waitForLeaveMessage(activity)
+        assertTrue(message.contains("could not read"))
+        assertFalse(message.contains("in the clear"))
+        tapLeave(activity)
+        val notice = waitForSnack(activity)
+        assertTrue(notice.contains("could not read or protect"))
+        assertFalse(notice.contains("in the clear"))
+        assertFalse(activity.isFinishing)
+    }
+
+    @Test
+    fun armoredFileWithNoPinSaysItIsProtectedForm() {
+        val key = ByteArray(AesGcm.KEY_LEN) { 3 }
+        writeLegacy(PayloadCipher.encrypt("""{"bip84":[]}""", key))
+        val activity = launch()
+        activity.onBackPressed()
+        val message = waitForLeaveMessage(activity)
+        assertTrue(message.contains("protected form"))
+        assertTrue(message.contains("No PIN is set"))
+        assertFalse(message.contains("could not read"))
+        assertFalse(message.contains("in the clear"))
+    }
+
+    @Test
+    fun backAfterStateSaveShowsTheSheetOnceResumed() {
+        writeLegacy("""{"bip84":[{"zpub6rSYNTHETIC":"Savings"}]}""")
+        val controller = activities.track(Robolectric.buildActivity(MigrationActivity::class.java))
+        controller.get().setTheme(R.style.AppThemeV3)
+        val activity = controller.setup().get()
+        ShadowLooper.idleMainLooper()
+        // Saved state blocks the fragment commit. Ask through the same
+        // method the back key uses, then show the sheet once resumed.
+        controller.saveInstanceState(Bundle())
+        val ask = MigrationActivity::class.java.getDeclaredMethod("confirmLeaveUnfinished")
+        ask.isAccessible = true
+        ask.invoke(activity)
+        ShadowLooper.idleMainLooper()
+        Thread.sleep(50)
+        ShadowLooper.idleMainLooper()
+        assertEquals(null, leaveSheet(activity))
+        assertFalse(activity.isFinishing)
+        controller.pause().stop().start().resume()
+        val message = waitForLeaveMessage(activity)
+        assertTrue(message.contains("unencrypted"))
+    }
+
+    @Test
     fun unreadableFileWithNoPinDoesNotClaimPinProtection() {
         val file = writeLegacy("not-json")
         assertTrue(file.setReadable(false))
@@ -176,6 +250,11 @@ class MigrationLeaveTest {
         val sheet = leaveSheet(activity)!!
         sheet.requireView().findViewById<View>(R.id.bottomSheetConfirmPositiveBtn).performClick()
         ShadowLooper.idleMainLooper()
+    }
+
+    private fun waitForSnack(activity: MigrationActivity): String {
+        waitUntil { snackText(activity) != null }
+        return snackText(activity)!!
     }
 
     private fun snackText(activity: MigrationActivity): String? {

@@ -91,7 +91,7 @@ internal fun enablePinOnKeylessInstall(
     val key = AccessFactory.getInstance(null).dataKey
     if (legacySentinel != null && key != null && key.isNotEmpty()) {
         if (!legacySentinel.protect(key)) {
-            Timber.w("Old wallet file is still stored in the clear")
+            Timber.w("Could not protect the old wallet file")
         }
     }
 }

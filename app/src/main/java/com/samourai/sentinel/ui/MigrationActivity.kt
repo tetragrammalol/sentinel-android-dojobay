@@ -5,6 +5,7 @@ import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.PubKeyCollection
@@ -23,7 +24,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.access.AccessFactory
+import com.samourai.sentinel.data.db.LegacyFailureWord
 import com.samourai.sentinel.data.db.LegacyMigrationLeave
+import com.samourai.sentinel.data.db.legacyFailureWord
 import com.samourai.sentinel.data.db.legacyMigrationLeave
 import com.samourai.sentinel.data.db.openLegacySentinelDat
 import com.samourai.sentinel.data.db.postponeLegacyMigration
@@ -41,6 +44,9 @@ class MigrationActivity : AppCompatActivity() {
     private var imported = false
     private var leavePromptBusy = false
     private var leaveBusy = false
+    /** Sheet or notice that could not be shown because state was already saved. */
+    private var pendingLeaveMessage: Int? = null
+    private var pendingNotice: Int? = null
     private var dojoPayload: String? = null
     private val collectionRepo: CollectionRepository by inject(CollectionRepository::class.java)
     private val dojoUtil: DojoUtility by inject(DojoUtility::class.java)
@@ -110,6 +116,18 @@ class MigrationActivity : AppCompatActivity() {
             }
         }
         readOldData()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        pendingLeaveMessage?.let { message ->
+            pendingLeaveMessage = null
+            showLeavePrompt(message)
+        }
+        pendingNotice?.let { notice ->
+            pendingNotice = null
+            showLeaveNotice(notice)
+        }
     }
 
     private fun startMigrating() {
@@ -200,11 +218,25 @@ class MigrationActivity : AppCompatActivity() {
                     showLeavePrompt(R.string.legacy_sentinel_leave_protected)
                 LegacyMigrationLeave.REMAINS_UNKNOWN ->
                     showLeavePrompt(R.string.legacy_sentinel_leave_unknown)
+                LegacyMigrationLeave.REMAINS_ARMORED_NO_PIN ->
+                    showLeavePrompt(R.string.legacy_sentinel_leave_armored_no_pin)
             }
         }
     }
 
+    /** True when a fragment transaction can commit without state loss. */
+    private fun canCommitFragment(): Boolean {
+        if (isFinishing || isDestroyed) return false
+        if (supportFragmentManager.isStateSaved) return false
+        return lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+    }
+
     private fun showLeavePrompt(messageRes: Int) {
+        if (!canCommitFragment()) {
+            pendingLeaveMessage = messageRes
+            return
+        }
+        pendingLeaveMessage = null
         ConfirmBottomSheet.newInstance(
             label = getString(R.string.legacy_sentinel_leave_title),
             message = getString(messageRes),
@@ -215,10 +247,20 @@ class MigrationActivity : AppCompatActivity() {
         ).show(supportFragmentManager, TAG_LEAVE)
     }
 
+    private fun showLeaveNotice(messageRes: Int) {
+        if (!canCommitFragment()) {
+            pendingNotice = messageRes
+            return
+        }
+        pendingNotice = null
+        showFloatingSnackBar(binding.startAsFresh, getString(messageRes))
+    }
+
     /**
      * Leave with the file still available for a later import.
-     * If we told the user the PIN would protect the file and the encrypt
-     * fails, stay on this screen and say it is still in the clear.
+     * "In the clear" is only said when the bytes are still plaintext.
+     * Unreadable or wrong-key armored bytes get a separate notice, and
+     * the screen stays open so the user can retry.
      */
     private fun finishLeave() {
         if (leaveBusy) return
@@ -226,7 +268,7 @@ class MigrationActivity : AppCompatActivity() {
         val key = AccessFactory.getInstance(null).dataKey
         val promisedProtection = key != null && key.isNotEmpty()
         lifecycleScope.launch {
-            val protected = try {
+            val outcome = try {
                 withContext(Dispatchers.IO) {
                     postponeLegacyMigration(legacyDat(), key)
                 }
@@ -236,15 +278,20 @@ class MigrationActivity : AppCompatActivity() {
             }
             leaveBusy = false
             if (isFinishing || isDestroyed) return@launch
-            if (promisedProtection && !protected) {
-                showFloatingSnackBar(
-                    binding.startAsFresh,
-                    getString(R.string.legacy_sentinel_still_clear),
-                )
-                return@launch
+            when (legacyFailureWord(promisedProtection, outcome)) {
+                LegacyFailureWord.STILL_IN_CLEAR -> {
+                    showLeaveNotice(R.string.legacy_sentinel_still_clear)
+                    return@launch
+                }
+                LegacyFailureWord.COULD_NOT_PROTECT -> {
+                    showLeaveNotice(R.string.legacy_sentinel_could_not_protect)
+                    return@launch
+                }
+                LegacyFailureWord.NONE -> {
+                    setResult(RESULT_CANCELED)
+                    finish()
+                }
             }
-            setResult(RESULT_CANCELED)
-            finish()
         }
     }
 

@@ -155,6 +155,30 @@ class IdleLockKeyTest {
     }
 
     @Test
+    fun `a key installed while a clear is waiting cancels that clear`() {
+        assertTrue(session.enter())
+        access.dataKey = byteArrayOf(1, 1, 1, 1)
+        val cleared = AtomicInteger(0)
+        val done = CountDownLatch(1)
+        Thread {
+            val ran = session.lockBlocking(2_000) { cleared.incrementAndGet() }
+            assertFalse(ran)
+            done.countDown()
+        }.start()
+        val deadline = System.currentTimeMillis() + 2_000
+        while (!session.isPaused && System.currentTimeMillis() < deadline) {
+            Thread.yield()
+        }
+        assertTrue(session.isPaused)
+        val fresh = byteArrayOf(9, 9, 9, 9)
+        access.dataKey = fresh
+        assertTrue(done.await(2, TimeUnit.SECONDS))
+        assertEquals(0, cleared.get())
+        assertTrue(access.dataKey.contentEquals(fresh))
+        session.exit()
+    }
+
+    @Test
     fun `a hung payload write cannot keep the key past the bound`() {
         assertTrue(session.enter())
         val key = byteArrayOf(3, 3, 3, 3)
@@ -363,6 +387,31 @@ class IdleLockKeyTest {
         arm(4) { IdleSecretWatch.onBackground() }
         arm(5) { IdleSecretWatch.onScreenOff() }
         arm(6) { IdleSecretWatch.onSplitScreenIdle() }
+    }
+
+    @Test
+    fun `overlapping idle arms keep a single timer`() {
+        val live = AtomicInteger(0)
+        IdleSecretWatch.pinConfigured = { true }
+        IdleSecretWatch.setScheduler { _, _ ->
+            live.incrementAndGet()
+            IdleSecretWatch.Cancel { live.decrementAndGet() }
+        }
+        access.admitSession()
+        access.setPinProtected(true)
+        access.updatePin()
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(8)
+        repeat(8) {
+            Thread {
+                start.await()
+                IdleSecretWatch.arm()
+                done.countDown()
+            }.start()
+        }
+        start.countDown()
+        assertTrue(done.await(2, TimeUnit.SECONDS))
+        assertEquals(1, live.get())
     }
 
     @Test

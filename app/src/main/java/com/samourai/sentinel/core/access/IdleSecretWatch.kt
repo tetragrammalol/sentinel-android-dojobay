@@ -29,6 +29,7 @@ internal object IdleSecretWatch {
 
     private var schedule: ((Long, () -> Unit) -> Cancel)? = null
     private var pending: Cancel? = null
+    private val timerLock = Any()
     private val locking = AtomicBoolean(false)
 
     fun setScheduler(scheduler: (Long, () -> Unit) -> Cancel) {
@@ -36,8 +37,10 @@ internal object IdleSecretWatch {
     }
 
     fun clearForTest() {
-        pending?.cancel()
-        pending = null
+        synchronized(timerLock) {
+            pending?.cancel()
+            pending = null
+        }
         schedule = null
         pinConfigured = { false }
         onLocked = {}
@@ -46,8 +49,10 @@ internal object IdleSecretWatch {
     }
 
     fun arm() {
-        pending?.cancel()
-        pending = null
+        synchronized(timerLock) {
+            pending?.cancel()
+            pending = null
+        }
         val access = AccessFactory.getInstance(null)
         if (!pinConfigured() || !access.isSessionAdmitted) return
         val remain = access.millisUntilTimeout()
@@ -56,11 +61,15 @@ internal object IdleSecretWatch {
             return
         }
         val scheduler = schedule ?: return
-        pending = scheduler(remain) {
+        val handle = scheduler(remain) {
             val again = AccessFactory.getInstance(null)
             if (pinConfigured() && again.isSessionAdmitted && again.isTimedOut) {
                 lockNow()
             }
+        }
+        synchronized(timerLock) {
+            pending?.cancel()
+            pending = handle
         }
     }
 
@@ -93,15 +102,19 @@ internal object IdleSecretWatch {
     }
 
     fun cancelPending() {
-        pending?.cancel()
-        pending = null
+        synchronized(timerLock) {
+            pending?.cancel()
+            pending = null
+        }
     }
 
     private fun lockNow() {
         if (!locking.compareAndSet(false, true)) return
         try {
-            pending?.cancel()
-            pending = null
+            synchronized(timerLock) {
+                pending?.cancel()
+                pending = null
+            }
             lockIdleSecrets(AccessFactory.getInstance(null))
             if (inForeground) {
                 onLocked()

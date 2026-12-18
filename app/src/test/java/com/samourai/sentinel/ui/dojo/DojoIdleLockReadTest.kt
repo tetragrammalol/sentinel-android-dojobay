@@ -9,7 +9,9 @@ import com.samourai.sentinel.ui.utils.PrefsUtil
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -96,6 +98,28 @@ class DojoIdleLockReadTest {
         DojoUtility.skipAsyncPayloadRead = false
         dojo.read()
 
+        assertNull(crashed.get())
+        assertNull(dojo.getApiKey())
+        assertNull(dojo.getPairing())
+        assertNull(DojoUnlockedSecrets.apiKey)
+        assertNull(DojoUnlockedSecrets.onion)
+    }
+
+    @Test
+    fun `a dojo store after idle lock does not crash and drops the pairing`() {
+        val dojo = DojoUtility()
+        assertTrue(access.payloadSession.lockBlocking(200) { })
+        dojo.setDojoPayload(PAIRING)
+        assertEquals("synthetic-node-key", dojo.getApiKey())
+        DojoUtility.dojoReadScope = CoroutineScope(
+            Dispatchers.Unconfined + SupervisorJob() + CoroutineExceptionHandler { _, t ->
+                crashed.set(t)
+            },
+        )
+        runBlocking {
+            dojo.store()
+            DojoUtility.dojoReadScope.coroutineContext[Job]!!.children.toList().forEach { it.join() }
+        }
         assertNull(crashed.get())
         assertNull(dojo.getApiKey())
         assertNull(dojo.getPairing())

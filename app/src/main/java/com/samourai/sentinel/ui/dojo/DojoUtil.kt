@@ -227,8 +227,17 @@ class DojoUtility {
     }
 
     fun store() {
-        CoroutineScope(Dispatchers.Default).launch {
-            dojoPayload?.let { writePayload(it) }
+        val payload = dojoPayload ?: return
+        dojoReadScope.launch {
+            try {
+                writePayload(payload)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: com.samourai.sentinel.core.access.PayloadLockedException) {
+                // A lock landed while the pairing was being written.
+                // Drop the in-memory copy. Do not retry with no key.
+                concealForIdleLock()
+            }
         }
     }
 

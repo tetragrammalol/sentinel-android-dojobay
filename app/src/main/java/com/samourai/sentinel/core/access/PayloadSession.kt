@@ -245,7 +245,9 @@ class PayloadSession {
                 if (left <= 0L) break
                 monitor.wait(left.coerceAtMost(250L))
             }
-            return isPaused
+            // A newer key (noteKeyInstalled) or a resume moves the
+            // generation. This pause must not clear that newer session.
+            return isPaused && generation == gen
         }
     }
 }

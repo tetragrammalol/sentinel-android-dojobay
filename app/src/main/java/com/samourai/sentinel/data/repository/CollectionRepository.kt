@@ -65,6 +65,14 @@ class CollectionRepository {
     private val writeMutex = Mutex()
 
     /**
+     * Keys and derivation purposes last stored for each collection id.
+     * A later [update] compares against this, not against the live
+     * object: callers mutate that object in place before they call
+     * update, so the list no longer holds the previous paths.
+     */
+    private val registrationPaths = HashMap<String, List<Pair<String, Int>>>()
+
+    /**
      * #787: a payload write was refused because the idle lock had paused
      * the session. The in-memory list is still the one to persist, after
      * a fresh unlock. Never written as an empty stand-in.
@@ -105,6 +113,7 @@ class CollectionRepository {
         synchronized(pubKeyCollections) {
             pubKeyCollection.id = UUID.randomUUID().toString()
             pubKeyCollections.add(pubKeyCollection)
+            rememberRegistrationPaths(pubKeyCollection)
         }
         dropFailedPathRegistrations()
         return this.sync()
@@ -147,6 +156,7 @@ class CollectionRepository {
                     sentinelCollectionStore.getCollectionStore().write(next)
                     pubKeyCollections.clear()
                     pubKeyCollections.addAll(next)
+                    rebuildRegistrationPaths()
                     pruneFoundAddresses(next)
                 }
             }
@@ -158,7 +168,8 @@ class CollectionRepository {
     fun delete(index: Int) {
         synchronized(pubKeyCollections) {
             if (index < 0 || index >= pubKeyCollections.size) return
-            pubKeyCollections.removeAt(index)
+            val removed = pubKeyCollections.removeAt(index)
+            registrationPaths.remove(removed.id)
         }
         dropFailedPathRegistrations()
         this.sync()
@@ -188,12 +199,21 @@ class CollectionRepository {
      * payload write, as for [addNew].
      */
     fun update(pubKeyCollection: PubKeyCollection, index: Int): Deferred<Boolean>? {
-        synchronized(pubKeyCollections) {
+        val pathsChanged = synchronized(pubKeyCollections) {
             if (index < 0 || index >= pubKeyCollections.size) return null
+            val existingId = pubKeyCollections[index].id
+            val changed = registrationPathsChanged(existingId, pubKeyCollection)
             pubKeyCollections[index] = pubKeyCollection
             pubKeyCollections[index].updateBalance()
+            if (existingId.isNotEmpty() && existingId != pubKeyCollections[index].id) {
+                registrationPaths.remove(existingId)
+            }
+            rememberRegistrationPaths(pubKeyCollections[index])
+            changed
         }
-        dropFailedPathRegistrations()
+        // Balance and lastRefreshed writes must not drop an in-flight
+        // registration. A real key or purpose change still does.
+        if (pathsChanged) dropFailedPathRegistrations()
         return this.sync()
     }
 
@@ -350,6 +370,7 @@ class CollectionRepository {
                 if (readValue != null) {
                     pubKeyCollections.addAll(readValue.distinctBy { it.id })
                 }
+                rebuildRegistrationPaths()
             }
             isPayloadUsable = true
             readFailure.postValue(null)
@@ -400,6 +421,7 @@ class CollectionRepository {
         synchronized(pubKeyCollections) {
             val item = pubKeyCollections.find { it.id == id }
             pubKeyCollections.remove(item)
+            if (item != null) registrationPaths.remove(item.id)
         }
         dropFailedPathRegistrations()
         sync()
@@ -412,6 +434,7 @@ class CollectionRepository {
     fun reset() {
         synchronized(pubKeyCollections) {
             this.pubKeyCollections.clear()
+            registrationPaths.clear()
         }
         dropFailedPathRegistrations()
         // An intentional reset must be allowed to persist even if a prior read failed.
@@ -419,9 +442,35 @@ class CollectionRepository {
         this.sync()
     }
 
-    /** A collection change means the failed-path set may name keys that are gone. */
+    /** A key or purpose change means the failed-path set may name keys that are gone. */
     private fun dropFailedPathRegistrations() {
         com.samourai.sentinel.ui.settings.KeyRegistrationBurst.discardFailedPaths()
+    }
+
+    /** Pub key plus BIP purpose. Balance, labels, and indexes are not part of it. */
+    private fun pathSignature(collection: PubKeyCollection): List<Pair<String, Int>> =
+        collection.pubs
+            .map { it.pubKey to it.getPurpose() }
+            .sortedWith(compareBy({ it.first }, { it.second }))
+
+    private fun rememberRegistrationPaths(collection: PubKeyCollection) {
+        if (collection.id.isEmpty()) return
+        registrationPaths[collection.id] = pathSignature(collection)
+    }
+
+    private fun rebuildRegistrationPaths() {
+        registrationPaths.clear()
+        pubKeyCollections.forEach { rememberRegistrationPaths(it) }
+    }
+
+    /**
+     * True when [incoming] does not have the keys and purposes we last
+     * stored for [existingId]. No stored baseline counts as a change, so
+     * a key edit cannot hide behind a missing snapshot.
+     */
+    private fun registrationPathsChanged(existingId: String, incoming: PubKeyCollection): Boolean {
+        val before = if (existingId.isEmpty()) null else registrationPaths[existingId]
+        return before != pathSignature(incoming)
     }
 
 }

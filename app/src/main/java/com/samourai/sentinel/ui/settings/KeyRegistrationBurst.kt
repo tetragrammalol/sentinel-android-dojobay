@@ -7,11 +7,19 @@ import java.util.concurrent.CopyOnWriteArrayList
  * #409: what the holder announces, and when. Progress fires per item
  * (attempts counted - the #158 option B vocabulary); Finished fires once
  * per completed round with its tally. The empty-wallet silent reset
- * (#98's silence leg) publishes nothing by design.
+ * (#98's silence leg) publishes nothing by design. A round that was
+ * already on screen and is then dropped publishes [BurstEvent.Cleared]
+ * so the row can leave the in-flight line.
  */
 sealed interface BurstEvent {
     /** A round is running; done counts attempts, failures included. */
     data class Progress(val done: Int, val total: Int) : BurstEvent
+
+    /**
+     * The in-flight line should come down. Reachability was not confirmed
+     * and no tally is reported.
+     */
+    object Cleared : BurstEvent
 
     /**
      * A round completed; every round reports its own delta (#158 leg 2).
@@ -119,6 +127,13 @@ object KeyRegistrationBurst {
     @Volatile
     private var invalidated: Boolean = false
 
+    /**
+     * True after this round has published progress. An empty-wallet
+     * finish must not treat a previous round's counters as its own.
+     */
+    @Volatile
+    private var progressShown: Boolean = false
+
     /** Button label. The completion toast uses the same words. */
     const val RETRY_FAILED_PATHS = "Retry failed paths"
 
@@ -165,6 +180,7 @@ object KeyRegistrationBurst {
         // A discard after this gate, and before begin(), must stay visible.
         // Clearing the flag here, not in begin(), is what makes that window fail closed.
         invalidated = false
+        progressShown = false
         return true
     }
 
@@ -189,6 +205,7 @@ object KeyRegistrationBurst {
         boundGeneration = pairingGeneration
         failedPaths.clear()
         failedPathCount = 0
+        progressShown = true
         publish(BurstEvent.Progress(0, totalCount))
         return true
     }
@@ -267,6 +284,7 @@ object KeyRegistrationBurst {
         attemptTotal = failedPaths.size
         done = 0
         val paths = failedPaths.keys.toList()
+        progressShown = true
         publish(BurstEvent.Progress(0, attemptTotal))
         return paths
     }
@@ -285,6 +303,8 @@ object KeyRegistrationBurst {
             registered = 0
             failed = 0
             total = 0
+            done = 0
+            attemptTotal = 0
             hasResidue = false
             retrying = false
         }
@@ -320,6 +340,8 @@ object KeyRegistrationBurst {
         hasResidue = failedCount > 0 || registeredCount < totalCount
         retrying = false
         inFlight = false
+        done = 0
+        attemptTotal = 0
         if (!hasResidue) {
             failedPaths.clear()
             failedPathCount = 0
@@ -356,6 +378,8 @@ object KeyRegistrationBurst {
         val note = if (failedPaths.isEmpty()) "" else retryFailureNote(failedPaths.values)
         retrying = false
         inFlight = false
+        done = 0
+        attemptTotal = 0
         retryRoundRegistered = 0
         if (!hasResidue) {
             failedPaths.clear()
@@ -381,23 +405,24 @@ object KeyRegistrationBurst {
     /** Drop residue and the failed set without confirming reachability. */
     @Synchronized
     private fun finishCleared() {
-        inFlight = false
-        retrying = false
-        invalidated = false
-        retryRoundRegistered = 0
-        done = 0
-        total = 0
-        attemptTotal = 0
-        registered = 0
-        failed = 0
-        hasResidue = false
-        failedPaths.clear()
-        failedPathCount = 0
+        val redraw = registrationLineVisible()
+        clearRound()
+        if (redraw) publish(BurstEvent.Cleared)
     }
 
     /** Empty-wallet launch: silent reset, no residue (the #98 silence leg). */
     @Synchronized
     fun markFinished() {
+        val redraw = registrationLineVisible()
+        clearRound()
+        if (redraw) publish(BurstEvent.Cleared)
+    }
+
+    /** True while this round has put the in-flight line on screen. */
+    private fun registrationLineVisible(): Boolean = inFlight && progressShown
+
+    @Synchronized
+    private fun clearRound() {
         inFlight = false
         retrying = false
         invalidated = false
@@ -408,6 +433,7 @@ object KeyRegistrationBurst {
         registered = 0
         failed = 0
         hasResidue = false
+        progressShown = false
         failedPaths.clear()
         failedPathCount = 0
     }

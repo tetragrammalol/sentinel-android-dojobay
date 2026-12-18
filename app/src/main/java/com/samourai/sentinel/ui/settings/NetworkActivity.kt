@@ -496,6 +496,11 @@ class NetworkActivity : SentinelActivity() {
                         bindRetryFailedPaths()
                     }
                 }
+                is BurstEvent.Cleared -> {
+                    // The round was dropped. Repaint from the cleared
+                    // holder so the in-flight line does not stay up.
+                    setDojoStatus()
+                }
                 is BurstEvent.Finished -> {
                     // #98/#158: restore the row from holder state, then the
                     // tally - partial rounds keep the retry note.

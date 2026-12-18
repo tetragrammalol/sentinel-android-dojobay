@@ -53,7 +53,7 @@ class LockScreenDialog() : DialogFragment() {
     private val requestKey: String
         get() = arguments?.getString(ARG_REQUEST_KEY) ?: ""
 
-    /** #220: set / remove / confirm / unlock / import. Not a secret. */
+    /** #220: set / remove / confirm / unlock / import / gate. Not a secret. */
     val purpose: String
         get() = arguments?.getString(ARG_PURPOSE) ?: ""
 
@@ -104,10 +104,17 @@ class LockScreenDialog() : DialogFragment() {
         binding.pinEntryView.setConfirmClickListener {
             val chars = userInput.copyChars()
             userInput.clear()
+            // The digits are taken. Clear the mask and the keypad length
+            // so a later try starts empty instead of hiding the check
+            // button behind a length that was already used.
+            binding.pinEntryMaskLayout.removeAllViews()
+            binding.pinEntryView.removeUserInput()
+            binding.pinEntryView.hideCheckButton()
             val key = requestKey
             if (purpose == PURPOSE_UNLOCK) {
-                // The unlock listener takes this array and wipes it.
-                // The result bundle does not carry the PIN.
+                // Unlock is the only pad that uses the handoff. The
+                // listener takes this array and wipes it. Gate, set,
+                // confirm, remove, and import put the PIN in the result.
                 PinHandoff.offer(chars)
                 chars.fill('\u0000')
                 if (key.isNotEmpty()) {
@@ -163,6 +170,8 @@ class LockScreenDialog() : DialogFragment() {
     }
 
     override fun onDestroyView() {
+        // Digits typed and not yet confirmed must not wait for GC.
+        userInput.clear()
         restoreHostWindowProtections()
         super.onDestroyView()
     }
@@ -229,9 +238,9 @@ class LockScreenDialog() : DialogFragment() {
     /**
      * #415: a rejected entry now answers visibly - the confirm slot flashes
      * a red cross, and on the pads whose purpose is checking a stored PIN
-     * (unlock, remove, import) the prompt slot swaps to a red "Incorrect
-     * PIN" advisory. The set/confirm flow keeps its own mismatch toast, so
-     * it gets the cross only. The old shake is gone with good reason: it
+     * (unlock, gate, remove, import) the prompt slot swaps to a red
+     * "Incorrect PIN" advisory. The set/confirm flow keeps its own mismatch
+     * toast, so it gets the cross only. The old shake is gone with good reason: it
      * animated the mask lane after removing its children, so it never
      * rendered a single pixel.
      */
@@ -241,7 +250,9 @@ class LockScreenDialog() : DialogFragment() {
         userInput.clear()
         binding.pinEntryView.hideCheckButton()
         binding.pinEntryView.flashErrorCross()
-        if (purpose == PURPOSE_UNLOCK || purpose == PURPOSE_REMOVE || purpose == PURPOSE_IMPORT) {
+        if (purpose == PURPOSE_UNLOCK || purpose == PURPOSE_GATE ||
+            purpose == PURPOSE_REMOVE || purpose == PURPOSE_IMPORT
+        ) {
             binding.lockScreenText.text = getString(R.string.pin_incorrect)
             binding.lockScreenText.setTextColor(ContextCompat.getColor(requireContext(), R.color.red))
             advisoryShowing = true
@@ -275,6 +286,9 @@ class LockScreenDialog() : DialogFragment() {
         const val PURPOSE_REMOVE = "remove"
         const val PURPOSE_CONFIRM = "confirm"
         const val PURPOSE_IMPORT = "import"
+
+        /** Settings actions that check the current PIN, then run. */
+        const val PURPOSE_GATE = "gate"
 
         fun newInstance(message: String, requestKey: String, purpose: String): LockScreenDialog =
             LockScreenDialog().apply {

@@ -765,6 +765,11 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
      *
      * With no PIN configured there is nothing to check and the action runs as
      * before; this gate is not a substitute for setting one.
+     *
+     * [LockScreenDialog.PURPOSE_GATE] posts the PIN in the fragment result.
+     * [LockScreenDialog.PURPOSE_UNLOCK] is only the app unlock pad: it keeps
+     * the PIN in the unlock handoff and posts an empty result, which this
+     * listener would read as a blank PIN.
      */
     private fun requirePin(action: GatedAction) {
         if (!prefsUtil.isPinConfigured()) {
@@ -775,7 +780,7 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         showPinDialog(
             message = "Enter current pin code",
             requestKey = REQUEST_KEY_PIN_GATE,
-            purpose = LockScreenDialog.PURPOSE_UNLOCK,
+            purpose = LockScreenDialog.PURPOSE_GATE,
             tag = TAG_PIN_GATE
         )
     }

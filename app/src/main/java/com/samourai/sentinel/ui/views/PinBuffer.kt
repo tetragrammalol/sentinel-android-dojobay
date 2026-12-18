@@ -3,8 +3,9 @@ package com.samourai.sentinel.ui.views
 import com.samourai.sentinel.core.access.AccessFactory
 
 /**
- * One-shot PIN for the unlock coroutine. The lock pad offers a
- * [CharArray] here instead of putting the PIN in the fragment result.
+ * One-shot PIN for the unlock pad ([LockScreenDialog.PURPOSE_UNLOCK]).
+ * That pad offers a [CharArray] here instead of putting the PIN in the
+ * fragment result. Idle lock clears it with the other in-memory secrets.
  */
 internal object PinHandoff {
     private val lock = Any()

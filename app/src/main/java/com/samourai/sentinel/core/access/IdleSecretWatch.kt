@@ -1,6 +1,7 @@
 package com.samourai.sentinel.core.access
 
 import com.samourai.sentinel.ui.dojo.concealDojoMemory
+import com.samourai.sentinel.ui.views.PinHandoff
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -134,6 +135,8 @@ internal fun lockIdleSecrets(access: AccessFactory) {
     val expected = access.secretGeneration()
     access.payloadSession.lock {
         if (access.clearSecretsIfGeneration(expected)) {
+            // A PIN offered for unlock and not yet taken is still in memory.
+            PinHandoff.clear()
             concealDojoMemory()
         }
     }

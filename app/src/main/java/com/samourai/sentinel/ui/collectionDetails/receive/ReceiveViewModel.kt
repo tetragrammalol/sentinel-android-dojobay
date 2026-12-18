@@ -69,7 +69,8 @@ class ReceiveViewModel : ViewModel() {
     private var offerJob: Job? = null
     private var requestGeneration = 0
     private var visible = false
-    private var lastInboundPhase: InboundCollectionRefreshCoordinator.Phase? = null
+    /** Last coordinator sequence this screen reacted to. Phase is not enough. */
+    private var lastInboundSequence: Long? = null
 
     @Volatile
     private var currentOfferAddress: String? = null
@@ -84,10 +85,12 @@ class ReceiveViewModel : ViewModel() {
         viewModelScope.launch {
             inbound.states.collect { states ->
                 val current = request ?: return@collect
-                val phase = states[current.collection.id]?.phase
-                if (phase == lastInboundPhase) return@collect
-                lastInboundPhase = phase
-                if (!visible || phase == null) return@collect
+                val state = states[current.collection.id]
+                val sequence = state?.sequence
+                if (sequence == lastInboundSequence) return@collect
+                lastInboundSequence = sequence
+                if (!visible || state == null) return@collect
+                val phase = state.phase
                 requestOffer(
                     target = current,
                     paymentChecking = phase == InboundCollectionRefreshCoordinator.Phase.QUEUED ||
@@ -101,7 +104,7 @@ class ReceiveViewModel : ViewModel() {
         pubKeyCollection = collection
         val next = Request(collection, pub)
         request = next
-        lastInboundPhase = inbound.states.value[collection.id]?.phase
+        lastInboundSequence = inbound.states.value[collection.id]?.sequence
         offerJob?.cancel()
         currentOfferAddress = null
         _offer.value = ReceiveOfferUpdate(

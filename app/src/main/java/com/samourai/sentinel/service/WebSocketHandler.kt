@@ -572,12 +572,22 @@ class WebSocketHandler : WebSocketListener() {
             // #730: the collections this payment touches, named before
             // the notification is posted, so the tap target below and
             // the refresh request read one and the same snapshot.
+            // xpub.m is the wallet key. Dojo also routes a
+            // standalone-address payment by prev_out.addr and out.addr
+            // when no xpub is present, and those collections are stored
+            // under that address. Dropping the address left them with
+            // no refresh and a Home tap.
             val keys = mutableSetOf<String>()
+            fun addKey(value: String?) {
+                if (!value.isNullOrBlank()) keys.add(value)
+            }
             tx.inputs.forEach { input ->
-                input.prev_out?.xpub?.m?.let(keys::add)
+                addKey(input.prev_out?.xpub?.m)
+                addKey(input.prev_out?.addr)
             }
             tx.out.forEach { output ->
-                output.xpub?.m?.let(keys::add)
+                addKey(output.xpub?.m)
+                addKey(output.addr)
             }
             val matchingCollectionIds = collectionRepo.collectionsSnapshot()
                 .mapNotNull { collection ->

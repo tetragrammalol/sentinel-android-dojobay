@@ -45,6 +45,12 @@ internal class InboundCollectionRefreshCoordinator(
         val phase: Phase,
         val failure: SyncFailureKind? = null,
         val retryScheduled: Boolean = false,
+        /**
+         * Per collection, advanced on every published update. Phase
+         * alone cannot tell two SYNCED completions apart when QUEUED
+         * and SYNCING were conflated away before a collector ran.
+         */
+        val sequence: Long = 0,
     )
 
     private class Entry {
@@ -205,6 +211,7 @@ internal class InboundCollectionRefreshCoordinator(
     }
 
     private fun publishLocked(id: String, state: State) {
-        mutableStates.value = mutableStates.value + (id to state)
+        val sequence = (mutableStates.value[id]?.sequence ?: 0L) + 1L
+        mutableStates.value = mutableStates.value + (id to state.copy(sequence = sequence))
     }
 }

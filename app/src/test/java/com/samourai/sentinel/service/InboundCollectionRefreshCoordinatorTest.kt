@@ -129,6 +129,7 @@ class InboundCollectionRefreshCoordinatorTest {
                 phase = InboundCollectionRefreshCoordinator.Phase.FAILED,
                 failure = SyncFailureKind.DOJO,
                 retryScheduled = true,
+                sequence = 3,
             ),
             coordinator.states.value.getValue("collection"),
         )
@@ -146,6 +147,7 @@ class InboundCollectionRefreshCoordinatorTest {
             InboundCollectionRefreshCoordinator.State(
                 phase = InboundCollectionRefreshCoordinator.Phase.FAILED,
                 failure = SyncFailureKind.DOJO,
+                sequence = 7,
             ),
             coordinator.states.value.getValue("collection"),
         )
@@ -169,6 +171,7 @@ class InboundCollectionRefreshCoordinatorTest {
             InboundCollectionRefreshCoordinator.State(
                 phase = InboundCollectionRefreshCoordinator.Phase.FAILED,
                 failure = SyncFailureKind.TRANSPORT,
+                sequence = 3,
             ),
             coordinator.states.value.getValue("collection"),
         )
@@ -203,6 +206,24 @@ class InboundCollectionRefreshCoordinatorTest {
         assertEquals(InboundCollectionRefreshCoordinator.Phase.SYNCED, state.phase)
         assertNull(state.failure)
         assertFalse(state.retryScheduled)
+    }
+
+    @Test
+    fun `consecutive synced completions advance the sequence`() = runTest {
+        val coordinator = coordinator(
+            refresh = { CollectionTxSyncResult.Fetched(1) },
+        )
+
+        coordinator.request(listOf("collection"))
+        testScheduler.runCurrent()
+        val first = coordinator.states.value.getValue("collection")
+        assertEquals(InboundCollectionRefreshCoordinator.Phase.SYNCED, first.phase)
+
+        coordinator.request(listOf("collection"))
+        testScheduler.runCurrent()
+        val second = coordinator.states.value.getValue("collection")
+        assertEquals(InboundCollectionRefreshCoordinator.Phase.SYNCED, second.phase)
+        assertTrue(second.sequence > first.sequence)
     }
 
     private fun kotlinx.coroutines.test.TestScope.coordinator(

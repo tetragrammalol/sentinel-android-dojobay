@@ -242,8 +242,12 @@ class SendViewModel : ViewModel() {
     private val _offerReview = MutableLiveData<OfferReviewState?>(null)
     internal val offerReview: LiveData<OfferReviewState?> = _offerReview
 
-    /** #730: the last phase the review reacted to, so equal consecutive phases fire once. */
-    private var lastOfferPhase: InboundCollectionRefreshCoordinator.Phase? = null
+    /**
+     * #730: the last coordinator sequence the review reacted to.
+     * Equal phases are not a skip: a second SYNCED completion still
+     * has to re-read the offer.
+     */
+    private var lastOfferSequence: Long? = null
 
     private val _minerFee = MutableLiveData("")
     val minerFee: LiveData<String> = _minerFee
@@ -1154,7 +1158,7 @@ class SendViewModel : ViewModel() {
         // coordinator is in right now - a refresh that already
         // finished while the form was filled says so at open, not
         // on the next websocket hint.
-        lastOfferPhase = null
+        lastOfferSequence = null
         onInboundStates(inbound.states.value)
         if (pendingLabel != null) PendingDestinationLabel.arm(this, pendingLabel)
         _psbt.value = Hex.toHexString(raw)
@@ -1882,9 +1886,10 @@ class SendViewModel : ViewModel() {
      * re-derivation that does not reproduce, an address another
      * screen took, an unreadable store, or a compose that will not
      * land publishes UNAVAILABLE and leaves the reviewed bytes
-     * byte-for-byte untouched - what the user reviewed stays
-     * exactly as it was, broadcastable. The tap is advisory
-     * machinery, never a gate.
+     * byte-for-byte untouched. A failure after the form destination
+     * was rewritten puts that destination back, so the fields still
+     * name the address the reviewed transaction pays. The tap is
+     * advisory machinery, never a gate.
      */
     fun recomposeStaleOffer() {
         val snapshot = reviewedPsbt ?: return
@@ -1930,10 +1935,19 @@ class SendViewModel : ViewModel() {
                 }
                 return@launch
             }
-            withContext(Dispatchers.Main) {
-                // The review may have closed while the walk ran -
-                // then nothing is published and nothing moves.
-                if (reviewedPsbt !== snapshot) return@withContext
+            val previousForm = withContext(Dispatchers.Main) {
+                // The review may have closed while the walk ran.
+                // Then nothing is published and nothing moves.
+                if (reviewedPsbt !== snapshot) return@withContext null
+                val previous = HeldFormDestination(
+                    destination = destination,
+                    address = address,
+                    walkedIndex = destinationWalkedIndex,
+                    fromSwap = lastConfirmedFromSwap,
+                    walk = ownWalkRecord,
+                    freshness = _destinationFreshness.value,
+                    reuse = _reusedAddress.value,
+                )
                 destination = Destination.Own(offer.collectionId, offer.pubKey, fresh.first, true)
                 address = fresh.first
                 destinationWalkedIndex = fresh.second
@@ -1941,21 +1955,28 @@ class SendViewModel : ViewModel() {
                 clearOwnFreshness()
                 warmOwnOutputScan(fresh.first)
                 if (!prepareSpend()) {
+                    restoreFormDestination(previous)
                     _offerReview.value = OfferReviewState.UNAVAILABLE
+                    return@withContext null
                 }
-            }
+                previous
+            } ?: return@launch
             job?.join()
             withContext(Dispatchers.Main) {
                 if (reviewedPsbt !== snapshot) return@withContext
                 val composed = _validSpend.value == true && makeTx()
                 if (!composed) {
+                    // makeTx refuses before replacing the snapshot, so
+                    // the reviewed bytes are still the ones the user
+                    // reviewed. The form has to name that same address.
+                    restoreFormDestination(previousForm)
                     _offerReview.value = OfferReviewState.UNAVAILABLE
                     return@withContext
                 }
                 buildTxDiagram()
                 // #730: the new offer is judged against the next
                 // coordinator emission, whatever phase it is in.
-                lastOfferPhase = null
+                lastOfferSequence = null
                 _offerReview.value = OfferReviewState.CURRENT
             }
         }
@@ -1964,6 +1985,35 @@ class SendViewModel : ViewModel() {
     private fun clearOwnFreshness() {
         ownWalkRecord = null
         _destinationFreshness.value = null
+    }
+
+    /**
+     * The form destination as it was before a recompose attempt
+     * rewrote it. Restored when that attempt does not land a new
+     * review, so the fields stay on the address the reviewed
+     * transaction pays.
+     */
+    private class HeldFormDestination(
+        val destination: Destination,
+        val address: String,
+        val walkedIndex: Int?,
+        val fromSwap: Boolean,
+        val walk: OwnWalkRecord?,
+        val freshness: FreshnessNote?,
+        val reuse: ReuseCard?,
+    )
+
+    private fun restoreFormDestination(held: HeldFormDestination) {
+        ownOutputWarmJob?.cancel()
+        ownOutputWarmJob = null
+        ownOutputWarmAddress = null
+        destination = held.destination
+        address = held.address
+        destinationWalkedIndex = held.walkedIndex
+        lastConfirmedFromSwap = held.fromSwap
+        ownWalkRecord = held.walk
+        _destinationFreshness.value = held.freshness
+        _reusedAddress.value = held.reuse
     }
 
     /**
@@ -2095,9 +2145,10 @@ class SendViewModel : ViewModel() {
         states: Map<String, InboundCollectionRefreshCoordinator.State>,
     ) {
         val offer = reviewedPsbt?.offer ?: return
-        val phase = states[offer.collectionId]?.phase ?: return
-        if (phase == lastOfferPhase) return
-        lastOfferPhase = phase
+        val state = states[offer.collectionId] ?: return
+        if (state.sequence == lastOfferSequence) return
+        lastOfferSequence = state.sequence
+        val phase = state.phase
         if (phase == InboundCollectionRefreshCoordinator.Phase.QUEUED ||
             phase == InboundCollectionRefreshCoordinator.Phase.SYNCING
         ) {

@@ -11,7 +11,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
-import androidx.core.os.bundleOf
 import androidx.preference.CheckBoxPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceGroup
@@ -33,9 +32,11 @@ import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.tasks.Priority
 import com.samourai.sentinel.ui.tasks.TaskItem
 import com.samourai.sentinel.ui.tasks.TaskStore
+import com.samourai.sentinel.test.confirmPinOnPad
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.views.ConfirmBottomSheet
 import com.samourai.sentinel.ui.views.LockScreenDialog
+import com.samourai.sentinel.ui.views.PinHandoff
 import com.samourai.sentinel.ui.webview.ExplorerRepository
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -163,6 +164,7 @@ class SettingsHideAsTasksTest {
         access.pin = null
         access.setPinProtected(false)
         access.setIsLoggedIn(false)
+        PinHandoff.clear()
         if (GlobalContext.getOrNull() != null) stopKoin()
     }
 
@@ -648,11 +650,15 @@ class SettingsHideAsTasksTest {
     }
 
     private fun enterGatePin(activity: SettingsActivity, pin: String) {
-        activity.supportFragmentManager.setFragmentResult(
-            MainSettingsFragment.REQUEST_KEY_PIN_GATE,
-            bundleOf(LockScreenDialog.RESULT_PIN to pin),
-        )
+        val pad = activity.supportFragmentManager
+            .findFragmentByTag(MainSettingsFragment.TAG_PIN_GATE) as? LockScreenDialog
+        assertNotNull("the gate pad must be on screen", pad)
+        assertEquals(LockScreenDialog.PURPOSE_GATE, pad!!.purpose)
+        PinHandoff.clear()
+        confirmPinOnPad(pad, pin)
         idle()
+        val left = PinHandoff.take()
+        assertEquals("the gate must not leave a PIN in the unlock handoff", 0, left.size)
     }
 
     private fun showingDialogs(): List<Dialog> = ShadowDialog.getShownDialogs().filter { it.isShowing }

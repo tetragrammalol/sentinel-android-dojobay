@@ -35,9 +35,11 @@ import com.samourai.sentinel.data.repository.Bip329Importer
 import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.data.repository.ExchangeRateRepository
 import com.samourai.sentinel.ui.dojo.DojoUtility
+import com.samourai.sentinel.test.confirmPinOnPad
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.views.ConfirmBottomSheet
 import com.samourai.sentinel.ui.views.LockScreenDialog
+import com.samourai.sentinel.ui.views.PinHandoff
 import com.samourai.sentinel.ui.webview.ExplorerRepository
 import com.samourai.sentinel.util.Hash
 import org.junit.After
@@ -133,6 +135,7 @@ class SettingsPinGateTest {
         access.pin = null
         access.setPinProtected(false)
         access.setIsLoggedIn(false)
+        PinHandoff.clear()
         if (GlobalContext.getOrNull() != null) stopKoin()
     }
 
@@ -172,7 +175,7 @@ class SettingsPinGateTest {
         assertFalse(gatePadVisible(settings))
 
         val shown = showingDialogCount()
-        enterGatePin(settings, RIGHT_PIN)
+        replayGateResult(settings, RIGHT_PIN)
         idle()
         assertEquals("replay must not run export again", shown, showingDialogCount())
         assertTrue(exportChooserVisible(settings))
@@ -194,7 +197,7 @@ class SettingsPinGateTest {
         assertFalse(gatePadVisible(settings))
 
         val shown = confirmSheetCount(settings)
-        enterGatePin(settings, RIGHT_PIN)
+        replayGateResult(settings, RIGHT_PIN)
         idle()
         assertEquals("replay must not run erase again", shown, confirmSheetCount(settings))
         assertTrue(eraseConfirmVisible(settings))
@@ -593,6 +596,32 @@ class SettingsPinGateTest {
     }
 
     @Test
+    fun `setting a PIN goes through the set and confirm pads`() {
+        val settings = openSettings()
+        val box = pinEnabledPref(settings)
+        assertFalse(box.isChecked)
+
+        clickPref(settings, "pinEnabled")
+        assertTrue(removePadVisible(settings))
+        val enter = removePad(settings)!!
+        assertEquals(LockScreenDialog.PURPOSE_SET, enter.purpose)
+        PinHandoff.clear()
+        confirmPinOnPad(enter, RIGHT_PIN)
+        idle()
+        assertHandoffEmpty()
+
+        val confirm = confirmPad(settings)
+        assertNotNull("confirm pad must follow the first PIN", confirm)
+        assertEquals(LockScreenDialog.PURPOSE_CONFIRM, confirm!!.purpose)
+        confirmPinOnPad(confirm, RIGHT_PIN)
+        idle()
+        waitUntil("PIN is saved") { prefs.pinEnabled == true && prefs.isPinConfigured() }
+        assertTrue(box.isChecked)
+        assertHandoffEmpty()
+        assertFalse(settings.isFinishing)
+    }
+
+    @Test
     fun `the right PIN still removes the PIN when the pad stays showing`() {
         storePinInVault()
         val settings = openSettings()
@@ -727,22 +756,45 @@ class SettingsPinGateTest {
     }
 
     private fun enterRemovePin(activity: SettingsActivity, pin: String) {
-        activity.supportFragmentManager.setFragmentResult(
-            MainSettingsFragment.REQUEST_KEY_PIN_ENTER,
-            bundleOf(LockScreenDialog.RESULT_PIN to pin),
-        )
+        val pad = removePad(activity)
+        assertNotNull("the remove pad must be on screen", pad)
+        assertEquals(LockScreenDialog.PURPOSE_REMOVE, pad!!.purpose)
+        PinHandoff.clear()
+        confirmPinOnPad(pad, pin)
         idle()
+        assertHandoffEmpty()
     }
 
     private fun removingPinOverlayVisible(): Boolean =
         showingDialogs().any { "Removing pin" in dialogText(it) }
 
     private fun enterGatePin(activity: SettingsActivity, pin: String) {
+        val pad = gatePad(activity)
+        assertNotNull("the gate pad must be on screen", pad)
+        assertEquals(LockScreenDialog.PURPOSE_GATE, pad!!.purpose)
+        PinHandoff.clear()
+        confirmPinOnPad(pad, pin)
+        idle()
+        assertHandoffEmpty()
+    }
+
+    /** A late result with no pad on screen. This does not press the keypad. */
+    private fun replayGateResult(activity: SettingsActivity, pin: String) {
         activity.supportFragmentManager.setFragmentResult(
             MainSettingsFragment.REQUEST_KEY_PIN_GATE,
             bundleOf(LockScreenDialog.RESULT_PIN to pin),
         )
         idle()
+    }
+
+    private fun assertHandoffEmpty() {
+        val left = PinHandoff.take()
+        assertEquals("the gate must not leave a PIN in the unlock handoff", 0, left.size)
+    }
+
+    private fun confirmPad(activity: SettingsActivity): LockScreenDialog? {
+        return activity.supportFragmentManager
+            .findFragmentByTag(MainSettingsFragment.TAG_PIN_CONFIRM) as? LockScreenDialog
     }
 
     private fun gatePrompt(activity: SettingsActivity): String? {

@@ -4,6 +4,7 @@ import com.samourai.sentinel.data.db.PayloadRecord
 import com.samourai.sentinel.data.db.TestPayloadRecordIo
 import com.samourai.sentinel.ui.shouldBounceUnadmittedSession
 import com.samourai.sentinel.ui.views.PinBuffer
+import com.samourai.sentinel.ui.views.PinHandoff
 import com.samourai.wallet.crypto.AESUtil
 import com.samourai.wallet.util.CharSequenceX
 import org.junit.After
@@ -34,10 +35,12 @@ class IdleLockKeyTest {
     fun setUp() {
         AccessFactory.setClockForTest { 1_000L }
         AccessFactory.resetProcessStateForTest()
+        PinHandoff.clear()
     }
 
     @After
     fun tearDown() {
+        PinHandoff.clear()
         AccessFactory.resetProcessStateForTest()
         AccessFactory.setClockForTest(null)
     }
@@ -341,17 +344,57 @@ class IdleLockKeyTest {
         val shown = buffer.snapshot()
         assertEquals("1234", shown)
         val handed = buffer.copyChars()
-        com.samourai.sentinel.ui.views.PinHandoff.offer(handed)
+        PinHandoff.offer(handed)
         handed.fill('x')
-        val taken = com.samourai.sentinel.ui.views.PinHandoff.take()
+        val taken = PinHandoff.take()
         assertEquals("1234", String(taken))
         taken.fill('\u0000')
-        assertEquals(0, com.samourai.sentinel.ui.views.PinHandoff.take().size)
-        com.samourai.sentinel.ui.views.PinHandoff.clear()
+        assertEquals(0, PinHandoff.take().size)
+        PinHandoff.clear()
         buffer.clear()
         assertEquals(0, buffer.length)
         assertTrue(buffer.retained().all { it == '\u0000' })
         assertFalse(buffer.retained().contains('1'))
+    }
+
+    @Test
+    fun `idle lock clears a pending unlock handoff`() {
+        access.admitSession()
+        access.setPinProtected(true)
+        val key = byteArrayOf(9, 9, 9, 9)
+        access.dataKey = key
+        access.pin = PIN
+        val handed = "24680".toCharArray()
+        PinHandoff.offer(handed)
+        handed.fill('x')
+        lockIdleSecrets(access)
+        assertEquals(0, PinHandoff.take().size)
+        assertNull(access.dataKey)
+        assertTrue(key.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun `an idle timeout clears a pending unlock handoff`() {
+        var now = 5_000L
+        AccessFactory.setClockForTest { now }
+        val scheduler = ManualIdleScheduler { now }
+        IdleSecretWatch.pinConfigured = { true }
+        IdleSecretWatch.onLocked = { }
+        IdleSecretWatch.setScheduler { delay, run -> scheduler.schedule(delay, run) }
+        access.admitSession()
+        access.setPinProtected(true)
+        access.dataKey = byteArrayOf(4, 4, 4, 4)
+        access.pin = PIN
+        access.updatePin()
+        IdleSecretWatch.onBackground()
+        val handed = "13579".toCharArray()
+        PinHandoff.offer(handed)
+        handed.fill('x')
+        now += AccessFactory.TIMEOUT_DELAY + 1
+        scheduler.fireIfDue()
+        assertEquals(0, PinHandoff.take().size)
+        assertNull(access.dataKey)
+        assertTrue(access.pin.isNullOrEmpty())
     }
 
     @Test

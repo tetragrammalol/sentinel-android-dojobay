@@ -215,6 +215,32 @@ class KeyRegistrationBurstTest {
     }
 
     @Test
+    fun an_empty_wallet_after_a_completed_or_discarded_round_publishes_nothing() {
+        KeyRegistrationBurst.markStarted()
+        KeyRegistrationBurst.begin(3)
+        KeyRegistrationBurst.onItemStarted(2)
+        KeyRegistrationBurst.complete(3, 0, 3)
+        assertNoClearedOnEmptyWalletFinish()
+
+        KeyRegistrationBurst.markStarted()
+        KeyRegistrationBurst.begin(3)
+        KeyRegistrationBurst.onItemStarted(1)
+        KeyRegistrationBurst.complete(2, 1, 3)
+        KeyRegistrationBurst.discardFailedPaths()
+        assertNoClearedOnEmptyWalletFinish()
+    }
+
+    private fun assertNoClearedOnEmptyWalletFinish() {
+        val seen = mutableListOf<BurstEvent>()
+        val listener: (BurstEvent) -> Unit = { seen.add(it) }
+        KeyRegistrationBurst.subscribe(listener)
+        assertTrue(KeyRegistrationBurst.markStarted())
+        KeyRegistrationBurst.markFinished()
+        KeyRegistrationBurst.unsubscribe(listener)
+        assertTrue(seen.none { it is BurstEvent.Cleared })
+    }
+
+    @Test
     fun the_empty_wallet_silent_reset_publishes_nothing() {
         // #98's silence leg must survive the seam: no event, no snackbar
         // for an empty wallet's skipped burst.

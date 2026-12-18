@@ -24,6 +24,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -114,6 +115,24 @@ class LockScreenDialogPadTest {
     }
 
     @Test
+    fun `destroying the pad wipes partial digits`() {
+        val host = launchHost()
+        host.show(LockScreenDialog.PURPOSE_GATE)
+        val pad = host.pad()
+        repeat(3) {
+            pad.requireView().findViewById<android.view.View>(R.id.ta).performClick()
+        }
+        val buffer = pinBuffer(pad)
+        assertEquals("111", buffer.snapshot())
+        assertTrue(buffer.retained().any { it == '1' })
+
+        host.supportFragmentManager.beginTransaction().remove(pad).commitNow()
+
+        assertEquals(0, buffer.length)
+        assertTrue(buffer.retained().all { it == '\u0000' })
+    }
+
+    @Test
     fun `a wrong PIN on the gate pad says Incorrect PIN`() {
         val host = launchHost()
         host.show(LockScreenDialog.PURPOSE_GATE)
@@ -138,6 +157,12 @@ class LockScreenDialogPadTest {
             assertEquals(before, prompt.text.toString())
             assertEquals(color, prompt.currentTextColor)
         }
+    }
+
+    private fun pinBuffer(pad: LockScreenDialog): PinBuffer {
+        val field = LockScreenDialog::class.java.getDeclaredField("userInput")
+        field.isAccessible = true
+        return field.get(pad) as PinBuffer
     }
 
     private fun launchHost(): PinPadHostActivity {

@@ -170,6 +170,8 @@ class LockScreenDialog() : DialogFragment() {
     }
 
     override fun onDestroyView() {
+        // Digits typed and not yet confirmed must not wait for GC.
+        userInput.clear()
         restoreHostWindowProtections()
         super.onDestroyView()
     }

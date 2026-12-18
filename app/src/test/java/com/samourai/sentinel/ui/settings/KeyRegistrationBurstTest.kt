@@ -177,6 +177,44 @@ class KeyRegistrationBurstTest {
     }
 
     @Test
+    fun a_cleared_in_flight_round_tells_listeners_to_redraw() {
+        KeyRegistrationBurst.markStarted()
+        val seen = mutableListOf<BurstEvent>()
+        val listener: (BurstEvent) -> Unit = { seen.add(it) }
+        KeyRegistrationBurst.subscribe(listener)
+        KeyRegistrationBurst.begin(4)
+        KeyRegistrationBurst.onItemStarted(1)
+        KeyRegistrationBurst.discardFailedPaths()
+        KeyRegistrationBurst.complete(1, 0, 4)
+        KeyRegistrationBurst.unsubscribe(listener)
+        assertTrue(seen.any { it is BurstEvent.Cleared })
+        assertTrue(seen.none { it is BurstEvent.Finished })
+        assertFalse(KeyRegistrationBurst.inFlight)
+        assertFalse(KeyRegistrationBurst.isInvalidated())
+        assertEquals("Enabled", KeyRegistrationBurst.statusText("Enabled"))
+    }
+
+    @Test
+    fun markFinished_redraws_a_visible_round_and_stays_silent_for_an_empty_wallet() {
+        KeyRegistrationBurst.markStarted()
+        val seen = mutableListOf<BurstEvent>()
+        val listener: (BurstEvent) -> Unit = { seen.add(it) }
+        KeyRegistrationBurst.subscribe(listener)
+        KeyRegistrationBurst.begin(2)
+        KeyRegistrationBurst.markFinished()
+        assertEquals(listOf(BurstEvent.Progress(0, 2), BurstEvent.Cleared), seen)
+        KeyRegistrationBurst.unsubscribe(listener)
+
+        KeyRegistrationBurst.markStarted()
+        val silent = mutableListOf<BurstEvent>()
+        val silentListener: (BurstEvent) -> Unit = { silent.add(it) }
+        KeyRegistrationBurst.subscribe(silentListener)
+        KeyRegistrationBurst.markFinished()
+        KeyRegistrationBurst.unsubscribe(silentListener)
+        assertTrue(silent.isEmpty())
+    }
+
+    @Test
     fun the_empty_wallet_silent_reset_publishes_nothing() {
         // #98's silence leg must survive the seam: no event, no snackbar
         // for an empty wallet's skipped burst.

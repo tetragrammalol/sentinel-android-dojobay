@@ -164,6 +164,24 @@ class NetworkActivityDojoRowWiringTest {
     }
 
     @Test
+    fun `a cleared round takes the Registering paths line off the Dojo row`() {
+        val activity = launch()
+        KeyRegistrationBurst.markStarted()
+        KeyRegistrationBurst.begin(4)
+        KeyRegistrationBurst.onItemStarted(1)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(KeyRegistrationBurst.progressText(1, 4), activity.status().text.toString())
+
+        KeyRegistrationBurst.discardFailedPaths()
+        KeyRegistrationBurst.complete(1, 0, 4)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse(activity.status().text.toString().contains("Registering paths"))
+        assertEquals(activity.getString(R.string.disabled), activity.status().text.toString())
+        assertFalse(KeyRegistrationBurst.inFlight)
+    }
+
+    @Test
     fun `a paired Dojo's residue label stays under the title, like its rest label`() {
         val activity = launch()
         setPairing(fromJSON<DojoPairing>("""{"pairing":{"type":"dojo.api","version":"1.27.0","apikey":"k","url":"http://dojo.example/v2"}}""")!!)

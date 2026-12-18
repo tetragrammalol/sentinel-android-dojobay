@@ -7,11 +7,19 @@ import java.util.concurrent.CopyOnWriteArrayList
  * #409: what the holder announces, and when. Progress fires per item
  * (attempts counted - the #158 option B vocabulary); Finished fires once
  * per completed round with its tally. The empty-wallet silent reset
- * (#98's silence leg) publishes nothing by design.
+ * (#98's silence leg) publishes nothing by design. A round that was
+ * already on screen and is then dropped publishes [BurstEvent.Cleared]
+ * so the row can leave the in-flight line.
  */
 sealed interface BurstEvent {
     /** A round is running; done counts attempts, failures included. */
     data class Progress(val done: Int, val total: Int) : BurstEvent
+
+    /**
+     * The in-flight line should come down. Reachability was not confirmed
+     * and no tally is reported.
+     */
+    object Cleared : BurstEvent
 
     /**
      * A round completed; every round reports its own delta (#158 leg 2).
@@ -381,23 +389,25 @@ object KeyRegistrationBurst {
     /** Drop residue and the failed set without confirming reachability. */
     @Synchronized
     private fun finishCleared() {
-        inFlight = false
-        retrying = false
-        invalidated = false
-        retryRoundRegistered = 0
-        done = 0
-        total = 0
-        attemptTotal = 0
-        registered = 0
-        failed = 0
-        hasResidue = false
-        failedPaths.clear()
-        failedPathCount = 0
+        val redraw = registrationLineVisible()
+        clearRound()
+        if (redraw) publish(BurstEvent.Cleared)
     }
 
     /** Empty-wallet launch: silent reset, no residue (the #98 silence leg). */
     @Synchronized
     fun markFinished() {
+        val redraw = registrationLineVisible()
+        clearRound()
+        if (redraw) publish(BurstEvent.Cleared)
+    }
+
+    /** True while the row can still be showing the in-flight line. */
+    private fun registrationLineVisible(): Boolean =
+        inFlight && (total > 0 || attemptTotal > 0 || done > 0 || retrying)
+
+    @Synchronized
+    private fun clearRound() {
         inFlight = false
         retrying = false
         invalidated = false

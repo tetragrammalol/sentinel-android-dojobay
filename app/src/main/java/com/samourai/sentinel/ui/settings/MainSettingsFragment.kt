@@ -231,6 +231,7 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         if (preferenceManager != null) setExplorerSettings()
         if (preferenceManager != null) refreshPinSealSummary()
         if (preferenceManager != null) refreshLegacySentinelNotice()
+        if (preferenceManager != null) refreshDisplaySecureRow()
     }
 
     /**
@@ -309,7 +310,10 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                 val enabling = newValue == true
                 // Hide as Tasks needs the PIN: the way in is a public gesture.
                 if (!enabling && prefsUtil.hideAsTasks == true) {
-                    showHideNeedsPin(R.string.pin_remove_blocked_hidden)
+                    showHideNeedsPin(
+                        R.string.pin_remove_blocked_hidden,
+                        title = R.string.pin_remove_blocked_hidden_title,
+                    )
                     return@setOnPreferenceChangeListener false
                 }
                 showPinDialog(
@@ -367,11 +371,18 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         // setting says (SentinelActivity owns that on resume; a gate
         // pad cannot be showing while this switch is on screen).
         findPreference<CheckBoxPreference>("displaySecure")?.let { pref ->
+            // The row is PrefsUtil-backed, like Hide as Tasks: it is not
+            // persistent, so showing it checked while Hide as Tasks is on
+            // never writes over the user's saved Disable Screenshots choice.
+            pref.isPersistent = false
             pref.setOnPreferenceChangeListener { _, newValue ->
+                if (prefsUtil.hideAsTasks == true) return@setOnPreferenceChangeListener false
+                prefsUtil.displaySecure = newValue == true
                 applyDisplaySecurePreference(newValue == true)
                 true
             }
         }
+        refreshDisplaySecureRow()
 
         // Whirlpool auto-labeling toggle (#6). PrefsUtil-backed, same
         // as haptic. Turning it on shows an advisory. The stored value
@@ -489,7 +500,28 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
     }
 
     /**
-     * #525: the switch's own window. The checkbox already persists the
+     * While Hide as Tasks is on, every Sentinel window is secure whatever
+     * Disable Screenshots says (screenshotsBlocked), so the row shows
+     * checked and disabled with a note saying why. The saved
+     * PrefsUtil.displaySecure value is left alone and comes back when Hide
+     * as Tasks is turned off. The row is not persistent, so the checked
+     * state shown here is never written to storage.
+     */
+    private fun refreshDisplaySecureRow() {
+        val pref = findPreference<CheckBoxPreference>("displaySecure") ?: return
+        if (prefsUtil.hideAsTasks == true) {
+            pref.isChecked = true
+            pref.isEnabled = false
+            pref.setSummary(R.string.display_secure_blocked_hidden_summary)
+        } else {
+            pref.isEnabled = true
+            pref.isChecked = prefsUtil.displaySecure == true
+            pref.setSummary(R.string.setting_summary_displaySecure)
+        }
+    }
+
+    /**
+     * #525: the switch's own window. The change listener saves the
      * value; this applies it to [activity]'s window right away so the
      * screen the user is on is not left capturable (on) or blocked
      * (off) until the next resume. [SentinelActivity.onResume] still
@@ -883,9 +915,12 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
     }
 
     /** Hide as Tasks and the User PIN go together; this says why nothing changed. */
-    private fun showHideNeedsPin(message: Int) {
+    private fun showHideNeedsPin(
+        message: Int,
+        title: Int = R.string.hide_as_tasks_pin_required_title,
+    ) {
         MaterialAlertDialogBuilder(requireContext())
-            .setTitle(R.string.hide_as_tasks_pin_required_title)
+            .setTitle(title)
             .setMessage(message)
             .setPositiveButton(android.R.string.ok, null)
             .show()
@@ -978,6 +1013,9 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                 return@launch
             }
             if (isAdded) findPreference<CheckBoxPreference>("hideAsTasks")?.isChecked = hidden
+            // Hide as Tasks changed, so the Disable Screenshots row follows it
+            // (locked while hidden, back to the saved choice when shown again).
+            if (isAdded) refreshDisplaySecureRow()
             // The system may already have finished the screens; closing again is harmless.
             taskCloser(host)
         }

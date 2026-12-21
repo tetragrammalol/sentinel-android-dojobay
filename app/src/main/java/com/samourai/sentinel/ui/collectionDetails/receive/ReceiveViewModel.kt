@@ -81,7 +81,7 @@ class ReceiveViewModel : ViewModel() {
     internal var dojoPaired: () -> Boolean = { SentinelState.isDojoEnabled() }
 
     /** #844: a coordinator round this screen started itself is in flight. */
-    private var selfRefresh = false
+    internal var selfRefresh = false
 
     @Volatile
     private var currentOfferAddress: String? = null
@@ -126,13 +126,20 @@ class ReceiveViewModel : ViewModel() {
         pubKeyCollection = collection
         val next = Request(collection, pub)
         request = next
+        // #844: a new selection is not this screen's own round; a
+        // flag left from the selection before must not relabel a
+        // later payment as a plain re-check.
+        selfRefresh = false
         lastInboundSequence = inbound.states.value[collection.id]?.sequence
         offerJob?.cancel()
         currentOfferAddress = null
         _offer.value = ReceiveOfferUpdate(
             next.selection,
             ++requestGeneration,
-            ReceiveOfferResolution.Waiting(FreshnessState.SYNCING),
+            ReceiveOfferResolution.Waiting(
+                FreshnessState.SYNCING,
+                lastGoodSyncOf(listOf(pub.pubKey)),
+            ),
         )
         // #844: opening the screen is a view trigger for this collection.
         requestRefreshIfStale(collection.id, pub.pubKey)
@@ -179,7 +186,10 @@ class ReceiveViewModel : ViewModel() {
         _offer.value = ReceiveOfferUpdate(
             target.selection,
             generation,
-            ReceiveOfferResolution.Waiting(FreshnessState.SYNCING),
+            ReceiveOfferResolution.Waiting(
+                FreshnessState.SYNCING,
+                lastGoodSyncOf(listOf(target.pub.pubKey)),
+            ),
             paymentChecking,
         )
         offerJob = viewModelScope.launch(Dispatchers.Default) {

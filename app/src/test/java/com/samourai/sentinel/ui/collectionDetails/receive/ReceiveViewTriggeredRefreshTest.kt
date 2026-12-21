@@ -20,10 +20,12 @@ import com.samourai.sentinel.service.InboundCollectionRefreshCoordinator
 import com.samourai.sentinel.ui.collectionDetails.send.FreshnessState
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -51,6 +53,11 @@ class ReceiveViewTriggeredRefreshTest {
 
     private lateinit var db: SentinelRoomDb
     private val refreshed = CopyOnWriteArrayList<String>()
+
+    /** Holds one coordinator round mid-refresh when a test asks. */
+    private val refreshGate = CompletableDeferred<Unit>()
+    @Volatile
+    private var holdRefresh = false
 
     /**
      * Every ViewModel here is cleared after its test, so its
@@ -97,6 +104,7 @@ class ReceiveViewTriggeredRefreshTest {
                             awaitReady = { true },
                             refresh = { id ->
                                 refreshed.add(id)
+                                if (holdRefresh) refreshGate.await()
                                 CollectionTxSyncResult.Fetched(1)
                             },
                         )
@@ -169,5 +177,34 @@ class ReceiveViewTriggeredRefreshTest {
         val resolution = vm.offer.value?.resolution
         assertTrue("the offer must be waiting on incomplete history", resolution is ReceiveOfferResolution.Waiting)
         assertEquals(5_000L, (resolution as ReceiveOfferResolution.Waiting).lastGoodSync)
+    }
+
+    @Test
+    fun `an initial waiting emission carries when the keys were last proven`() {
+        PubSyncHealth.markSynced("pub-key-a", 5_000L, incompleteHistory = true)
+        val vm = receiveViewModel()
+        vm.dojoPaired = { true }
+        vm.requestOffer(desktop(), receivePub())
+        val first = vm.offer.value?.resolution
+        assertTrue("the first emission must be waiting", first is ReceiveOfferResolution.Waiting)
+        assertEquals(5_000L, (first as ReceiveOfferResolution.Waiting).lastGoodSync)
+    }
+
+    @Test
+    fun `a returning selection drops a leftover self-round flag`() {
+        holdRefresh = true
+        val vm = receiveViewModel()
+        vm.dojoPaired = { true }
+        vm.setVisible(true)
+        vm.requestOffer(desktop(), receivePub())
+        assertTrue("the open itself must have started a self round", vm.selfRefresh)
+        PubSyncHealth.markSynced("pub-key-a", System.currentTimeMillis(), incompleteHistory = false)
+        vm.requestOffer(desktop(), receivePub())
+        assertFalse("a new selection is not this screen's own round", vm.selfRefresh)
+        // release the held round on the way out: the terminal
+        // SYNCED lands after both assertions, in this same stack,
+        // and tearDown clears the ViewModel
+        holdRefresh = false
+        refreshGate.complete(Unit)
     }
 }

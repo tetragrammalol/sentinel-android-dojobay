@@ -1,0 +1,173 @@
+package com.samourai.sentinel.ui.collectionDetails.receive
+
+import android.app.Application
+import android.os.Looper
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.samourai.sentinel.core.SentinelState
+import com.samourai.sentinel.data.AddressTypes
+import com.samourai.sentinel.data.PubKeyCollection
+import com.samourai.sentinel.data.PubKeyModel
+import com.samourai.sentinel.data.db.SentinelRoomDb
+import com.samourai.sentinel.data.repository.CollectionRepository
+import com.samourai.sentinel.data.repository.CollectionTxSyncResult
+import com.samourai.sentinel.data.repository.LabelRepository
+import com.samourai.sentinel.data.repository.PubSyncHealth
+import com.samourai.sentinel.service.InboundCollectionRefreshCoordinator
+import com.samourai.sentinel.ui.collectionDetails.send.FreshnessState
+import com.samourai.sentinel.ui.utils.PrefsUtil
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.koin.android.ext.koin.androidContext
+import org.koin.core.context.GlobalContext
+import org.koin.core.context.startKoin
+import org.koin.core.context.stopKoin
+import org.koin.dsl.module
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+/**
+ * #844 slice 2: opening the Receive screen is a view trigger.
+ *
+ * A key not proven synced within the window asks the coordinator for
+ * that collection alone; a key proven within the window, or no Dojo
+ * paired, asks for nothing. A waiting offer carries when the keys were
+ * last proven, so the screen can say so with the Send screen's copy.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class ReceiveViewTriggeredRefreshTest {
+
+    private lateinit var db: SentinelRoomDb
+    private val refreshed = CopyOnWriteArrayList<String>()
+
+    /**
+     * Every ViewModel here is cleared after its test, so its
+     * coordinator collector and address reservation die with it.
+     */
+    private var viewModels = ViewModelStore()
+    private var viewModelCount = 0
+
+    private fun receiveViewModel(): ReceiveViewModel =
+        ViewModelProvider(
+            viewModels,
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = ReceiveViewModel() as T
+            },
+        )["receive-${viewModelCount++}", ReceiveViewModel::class.java]
+
+    @Before
+    fun setUp() {
+        if (GlobalContext.getOrNull() != null) stopKoin()
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val prefs = PrefsUtil(app)
+        prefs.clearAll()
+        prefs.testnet = false
+        db = Room.inMemoryDatabaseBuilder(app, SentinelRoomDb::class.java)
+            .allowMainThreadQueries()
+            .build()
+        startKoin {
+            androidContext(app)
+            modules(
+                module {
+                    single { prefs }
+                    single { db }
+                    single { db.txDao() }
+                    single { db.utxoDao() }
+                    single { db.utxoLabelDao() }
+                    single { db.labelEntryDao() }
+                    single { db.txEntropyDao() }
+                    single { LabelRepository() }
+                    single { CollectionRepository() }
+                    single {
+                        InboundCollectionRefreshCoordinator(
+                            scope = CoroutineScope(Dispatchers.Unconfined),
+                            awaitReady = { true },
+                            refresh = { id ->
+                                refreshed.add(id)
+                                CollectionTxSyncResult.Fetched(1)
+                            },
+                        )
+                    }
+                },
+            )
+        }
+        PubSyncHealth.clearAll()
+        check(!SentinelState.isTestNet())
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @After
+    fun tearDown() {
+        viewModels.clear()
+        if (this::db.isInitialized) db.close()
+        if (GlobalContext.getOrNull() != null) stopKoin()
+    }
+
+    private fun desktop(): PubKeyCollection =
+        PubKeyCollection(collectionLabel = "Desktop", id = "desktop", pubs = arrayListOf(receivePub()))
+
+    private fun receivePub(): PubKeyModel =
+        PubKeyModel(pubKey = "pub-key-a", label = "Desktop key", type = AddressTypes.BIP84, account_index = 0)
+
+    private fun waitUntil(condition: () -> Boolean) {
+        for (attempt in 0 until 400) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (condition()) return
+            Thread.sleep(25)
+        }
+    }
+
+    @Test
+    fun `opening on never-proven keys asks the coordinator for that collection alone`() {
+        val vm = receiveViewModel()
+        vm.dojoPaired = { true }
+        vm.requestOffer(desktop(), receivePub())
+        assertEquals(listOf("desktop"), refreshed.toList())
+    }
+
+    @Test
+    fun `keys proven within the window ask for nothing`() {
+        PubSyncHealth.markSynced("pub-key-a", System.currentTimeMillis(), incompleteHistory = false)
+        val vm = receiveViewModel()
+        vm.dojoPaired = { true }
+        vm.requestOffer(desktop(), receivePub())
+        assertTrue(refreshed.isEmpty())
+    }
+
+    @Test
+    fun `no Dojo paired asks for nothing`() {
+        val vm = receiveViewModel()
+        vm.dojoPaired = { false }
+        vm.requestOffer(desktop(), receivePub())
+        assertTrue(refreshed.isEmpty())
+    }
+
+    @Test
+    fun `a waiting offer says when the keys were last proven`() {
+        PubSyncHealth.markSynced("pub-key-a", 5_000L, incompleteHistory = true)
+        val vm = receiveViewModel()
+        vm.dojoPaired = { true }
+        vm.setVisible(true)
+        vm.requestOffer(desktop(), receivePub())
+        waitUntil {
+            val resolution = vm.offer.value?.resolution
+            resolution is ReceiveOfferResolution.Waiting && resolution.state == FreshnessState.INCOMPLETE
+        }
+        val resolution = vm.offer.value?.resolution
+        assertTrue("the offer must be waiting on incomplete history", resolution is ReceiveOfferResolution.Waiting)
+        assertEquals(5_000L, (resolution as ReceiveOfferResolution.Waiting).lastGoodSync)
+    }
+}

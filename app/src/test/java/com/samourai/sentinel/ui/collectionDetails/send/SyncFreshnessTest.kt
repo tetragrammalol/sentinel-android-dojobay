@@ -173,4 +173,20 @@ class SyncFreshnessTest {
         assertTrue(PubSyncHealth.isHidden("key2"))
         assertTrue(PubSyncHealth.hasIncompleteHistory("key3"))
     }
+
+    @Test
+    fun `a view trigger trusts a proven sync inside the window and not past it`() {
+        PubSyncHealth.markSynced("k", 1_000L, incompleteHistory = false)
+        assertTrue(collectionFreshWithin(listOf("k"), nowMs = 1_000L))
+        assertTrue(collectionFreshWithin(listOf("k"), nowMs = 61_000L))
+        assertFalse("one past the boundary is not fresh", collectionFreshWithin(listOf("k"), nowMs = 61_001L))
+    }
+
+    @Test
+    fun `a view trigger never trusts a key without a proven sync`() {
+        PubSyncHealth.markSynced("a", 1_000L, incompleteHistory = false)
+        assertFalse(collectionFreshWithin(listOf("a", "b"), nowMs = 1_000L))
+        assertFalse(collectionFreshWithin(listOf("c"), nowMs = 1_000L))
+        assertFalse(collectionFreshWithin(emptyList(), nowMs = 1_000L))
+    }
 }

@@ -18,7 +18,12 @@ internal data class VerifiedReceiveOffer(
 
 internal sealed interface ReceiveOfferResolution {
     data class Ready(val offer: VerifiedReceiveOffer) : ReceiveOfferResolution
-    data class Waiting(val state: FreshnessState) : ReceiveOfferResolution
+    /**
+     * #844: [lastGoodSync] is when the keys last proved synced in this
+     * process (0 = never), so the screen can say when the evidence was
+     * checked.
+     */
+    data class Waiting(val state: FreshnessState, val lastGoodSync: Long = 0L) : ReceiveOfferResolution
     data object NoneFresh : ReceiveOfferResolution
     data object Unverified : ReceiveOfferResolution
 }

@@ -106,6 +106,24 @@ internal fun lastGoodSyncOf(pubKeys: Collection<String>): Long {
     return if (times.isNotEmpty() && times.all { it != null }) times.minOf { it!! } else 0L
 }
 
+/** #844: how long a view-triggered refresh trusts a proven sync. */
+internal const val VIEW_TRIGGERED_REFRESH_WINDOW_MS = 60_000L
+
+/**
+ * #844: whether every key of [pubKeys] was proven synced in this
+ * process within [VIEW_TRIGGERED_REFRESH_WINDOW_MS]. A key with no
+ * proven sync reads as not fresh, so a view trigger errs on the
+ * side of asking for a refresh, never on the side of trusting a key
+ * with no proof.
+ */
+internal fun collectionFreshWithin(
+    pubKeys: Collection<String>,
+    nowMs: Long = System.currentTimeMillis(),
+): Boolean {
+    val last = lastGoodSyncOf(pubKeys)
+    return last > 0L && nowMs - last <= VIEW_TRIGGERED_REFRESH_WINDOW_MS
+}
+
 /**
  * The more cautious of two states: [a] unless it is CONFIRMED, else [b].
  * It is a first-wins pick, not a ranking: callers pass the state read

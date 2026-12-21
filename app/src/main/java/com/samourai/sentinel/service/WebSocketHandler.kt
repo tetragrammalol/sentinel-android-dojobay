@@ -568,10 +568,6 @@ class WebSocketHandler : WebSocketListener() {
                 amount += it.value
             }
 
-            //Don't send notification when it's an outgoing tx
-            if (amount <= 0)
-                return
-
             // #730: the collections this payment touches, named before
             // the notification is posted, so the tap target below and
             // the refresh request read one and the same snapshot.
@@ -598,6 +594,29 @@ class WebSocketHandler : WebSocketListener() {
                         collection.pubs.any { pub -> pub.pubKey in keys }
                     }
                 }
+            // #844: the refresh is not conditional on the received-payment
+            // notification. It runs for every collection the transaction
+            // touches, input or output side: a self spend or an internal
+            // transfer nets negative on the fee, and the old early return
+            // left their used receive addresses offered until a manual
+            // refresh. The amount gate below now gates only the notification.
+            // One request per affected collection, even when several of its
+            // pubs appear in the transaction. The application-lived
+            // coordinator performs the authoritative fetch and coalesces any
+            // further hints that arrive while that fetch is running.
+            // #787: do not read or write payloads after the idle lock has
+            // cleared the key. Unlock runs the refresh that was waiting.
+            val session = AccessFactory.getInstance(null).payloadSession
+            if (payloadIoDecision(session.isPaused) == PayloadIoDecision.WAIT_FOR_UNLOCK) {
+                session.noteRefreshPending()
+            } else {
+                inboundRefreshes.request(matchingCollectionIds)
+            }
+
+            //Don't send notification when it's an outgoing tx
+            if (amount <= 0)
+                return
+
             // #730: the tap opens the affected collection when the
             // payment is received into exactly one; Home when it is
             // received into several or none could be named - never a
@@ -606,7 +625,7 @@ class WebSocketHandler : WebSocketListener() {
             val tapTarget = paymentNotificationTarget(matchingCollectionIds)
 
             // Not posted while Hide as Tasks is on: the system prints the
-            // app name above every notification. The refresh below still runs.
+            // app name above every notification. The refresh above has already run.
             PaymentNotifications.post(
                 context = context,
                 id = tx.locktime,
@@ -630,19 +649,6 @@ class WebSocketHandler : WebSocketListener() {
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
                 },
             )
-
-            // One request per affected collection, even when several of its
-            // pubs appear in the transaction. The application-lived
-            // coordinator performs the authoritative fetch and coalesces any
-            // further hints that arrive while that fetch is running.
-            // #787: do not read or write payloads after the idle lock has
-            // cleared the key. Unlock runs the refresh that was waiting.
-            val session = AccessFactory.getInstance(null).payloadSession
-            if (payloadIoDecision(session.isPaused) == PayloadIoDecision.WAIT_FOR_UNLOCK) {
-                session.noteRefreshPending()
-            } else {
-                inboundRefreshes.request(matchingCollectionIds)
-            }
         } catch (e: Exception) {
             Timber.e(e)
         }

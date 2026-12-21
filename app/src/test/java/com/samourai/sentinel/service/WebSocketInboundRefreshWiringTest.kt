@@ -175,6 +175,43 @@ class WebSocketInboundRefreshWiringTest {
         assertFalse(tap.hasExtra("collection"))
     }
 
+    @Test
+    fun `a self spend refreshes the receiving collection and posts no notification`() {
+        val xpub = "xpub-self-spend"
+        val id = collectionHolding(xpub)
+        show(
+            frame(
+                inputs = listOf(input(addr = "bc1qselfspentfrom", value = 50_300, xpub = xpub)),
+                outputs = listOf(
+                    output(addr = "bc1qselfback1", value = 25_000, xpub = xpub),
+                    output(addr = "bc1qselfback2", value = 25_000, xpub = xpub),
+                ),
+            ),
+        )
+        assertEquals(listOf(id), requested)
+        assertNoPaymentNotification()
+    }
+
+    @Test
+    fun `an outgoing payment refreshes the spending collection and posts no notification`() {
+        val xpub = "xpub-outgoing"
+        val id = collectionHolding(xpub)
+        show(
+            frame(
+                inputs = listOf(input(addr = "bc1qspentfrom", value = 100_000, xpub = xpub)),
+                outputs = listOf(output(addr = "bc1qmerchant", value = 99_700, xpub = null)),
+            ),
+        )
+        assertEquals(listOf(id), requested)
+        assertNoPaymentNotification()
+    }
+
+    private fun assertNoPaymentNotification() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val active = app.getSystemService(NotificationManager::class.java).activeNotifications
+        assertTrue(active.isEmpty())
+    }
+
     private fun collectionHolding(pubKey: String): String {
         val repo = org.koin.java.KoinJavaComponent.get(CollectionRepository::class.java)
         val collection = PubKeyCollection(
@@ -234,7 +271,7 @@ class WebSocketInboundRefreshWiringTest {
         return json
     }
 
-    private fun input(addr: String, value: Long): JSONObject =
+    private fun input(addr: String, value: Long, xpub: String? = null): JSONObject =
         JSONObject()
             .put("vin", 0)
             .put("sequence", 0xFFFFFFFFL)
@@ -244,6 +281,14 @@ class WebSocketInboundRefreshWiringTest {
                     .put("addr", addr)
                     .put("txid", "22".repeat(32))
                     .put("value", value)
-                    .put("vout", 0),
+                    .put("vout", 0)
+                    .also { prev ->
+                        if (xpub != null) {
+                            prev.put(
+                                "xpub",
+                                JSONObject().put("m", xpub).put("path", "m/84h/0h/0h"),
+                            )
+                        }
+                    },
             )
 }

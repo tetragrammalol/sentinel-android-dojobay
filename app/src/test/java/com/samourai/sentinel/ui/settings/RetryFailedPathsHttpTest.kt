@@ -273,6 +273,29 @@ class RetryFailedPathsHttpTest {
         }
     }
 
+    @Test
+    fun `importXpub omits the segwit field for bip44 and sends it for bip49`() {
+        runBlocking {
+            api.importXpub(XPUB_A, "bip44").close()
+            api.importXpub(XPUB_A, "44").close()
+            api.importXpub(XPUB_A, "bip49").close()
+        }
+        assertEquals(3, posts.size)
+        assertFalse(posts[0].contains("segwit"))
+        assertFalse(posts[1].contains("segwit"))
+        assertTrue(posts[2].contains("segwit=bip49"))
+    }
+
+    @Test
+    fun `rescanPubKey omits the segwit field for bip44 and sends it for bip49`() {
+        runBlocking {
+            api.rescanPubKey(XPUB_A, AddressTypes.BIP44).close()
+            api.rescanPubKey(XPUB_A, AddressTypes.BIP49).close()
+        }
+        assertFalse(posts[0].contains("segwit"))
+        assertTrue(posts[1].contains("segwit=bip49"))
+    }
+
     private fun addCollection(label: String, xpub: String) {
         repository.addNew(
             PubKeyCollection(

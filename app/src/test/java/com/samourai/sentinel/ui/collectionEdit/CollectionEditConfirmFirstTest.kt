@@ -452,10 +452,10 @@ class CollectionEditConfirmFirstTest {
     }
 
     @Test
-    fun `saving a bip44 key posts an xpub import with an empty segwit`() {
+    fun `saving a bip44 key posts an xpub import with no segwit field`() {
         val body = saveOneThroughTheScreen(PubKeyModel(pubKey = KEY_ADDED, label = "Old", type = AddressTypes.BIP44))
         assertTrue(body, body.contains("xpub=" + KEY_ADDED))
-        assertTrue(body, body.contains("segwit=&"))
+        assertFalse(body, body.contains("segwit"))
         assertTrue(body, body.contains("type=restore"))
     }
 
@@ -616,7 +616,7 @@ class CollectionEditConfirmFirstTest {
         val posts = xpubPosts()
         assertEquals(3, posts.size)
         assertTrue(posts[0].body, posts[0].body.contains("segwit=bip84"))
-        assertTrue(posts[1].body, posts[1].body.contains("segwit=&") || posts[1].body.contains("segwit=&type"))
+        assertFalse(posts[1].body, posts[1].body.contains("segwit"))
         assertFalse(posts[2].body, posts[2].body.contains("segwit"))
     }
 

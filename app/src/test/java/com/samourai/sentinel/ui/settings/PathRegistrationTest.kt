@@ -174,9 +174,11 @@ class PathRegistrationTest {
 
     @Test
     fun `a loose address is never a registration path`() {
+        // The rule keys off the model's own type flag, so whatever
+        // string a loose-address entry carries - even an xpub - stays out.
         assertNull(
             registrationPathFor(
-                key("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", AddressTypes.ADDRESS),
+                key(testnetXpub(), AddressTypes.ADDRESS),
                 appIsTestnet = false,
             )
         )

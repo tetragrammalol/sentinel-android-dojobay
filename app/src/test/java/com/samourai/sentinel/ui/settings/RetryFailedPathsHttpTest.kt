@@ -168,6 +168,14 @@ class RetryFailedPathsHttpTest {
         assertFalse(posts.last().contains(XPUB_A))
         assertTrue(DojoReachability.current is DojoContact.DojoError)
         assertEquals(generation, DojoReachability.generation)
+        // #843: the retry exhausted its attempts and registered nothing,
+        // so the row must land on its final residue. The in-flight
+        // "Registering paths" line the last tick painted must be gone,
+        // and Retry failed paths stays offered for another round.
+        val rowText = activity.statusText()
+        assertFalse(rowText, rowText.contains("Registering paths"))
+        assertEquals("1 of 2 registered", rowText)
+        assertEquals(View.VISIBLE, retryButton(activity).visibility)
     }
 
     @Test

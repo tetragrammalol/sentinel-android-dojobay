@@ -5,6 +5,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.DialogInterface
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -92,11 +93,44 @@ import org.koin.java.KoinJavaComponent
 import timber.log.Timber
 import java.math.BigInteger
 import java.text.DecimalFormat
+import java.util.UUID
 import kotlin.math.ceil
 
 
 private const val REQUEST_SCAN_PRIVKEY = "sweep_scan_privkey"
-private const val ARG_PRIVKEY = "sweep_privkey_arg_privkey"
+
+/**
+ * #810: the sweep private key (and its WIF form for the preview) stays in
+ * process memory only, keyed by a non-secret session id that rides in the
+ * fragments' arguments. Fragment arguments land in the activity's saved
+ * instance state, which the system can hold across backgrounding and
+ * process death; the key itself must never be part of that Bundle.
+ * Entries are cleared when the sweep completes, is cancelled, or its
+ * sheet is dismissed. Process death drops the holder naturally.
+ */
+internal object SweepKeyHolder {
+    private val keys = HashMap<String, String>()
+
+    @Synchronized
+    fun put(sessionId: String, key: String) {
+        if (sessionId.isNotEmpty() && key.isNotEmpty()) keys[sessionId] = key
+    }
+
+    @Synchronized
+    fun get(sessionId: String?): String? =
+        sessionId?.takeIf { it.isNotEmpty() }?.let { keys[it] }
+
+    @Synchronized
+    fun clear(sessionId: String?) {
+        sessionId?.takeIf { it.isNotEmpty() }?.let { keys.remove(it) }
+    }
+
+    @Synchronized
+    internal fun size(): Int = keys.size
+
+    @Synchronized
+    internal fun clearAll() = keys.clear()
+}
 
 /**
  * #353: the key-validation wait. Same card as backup import
@@ -120,19 +154,43 @@ class SweepPrivKeyFragment : GenericBottomSheet {
     private var utxoLookup: Job? = null
     private var _binding: FragmentBottomsheetViewPagerBinding? = null
     private val binding get() = _binding!!
+    /** Set when the sheet dismisses itself to hand the flow over to the preview. */
+    private var handedOffToPreview = false
 
-    /** #216: restore uses the no-arg constructor. The key rides in arguments. */
+    /** #216: restore uses the no-arg constructor. The session id rides in arguments. */
     constructor() : super() {
         keyEntryFragment = SweepKeyEntryFragment()
     }
 
     constructor(privKey: String, secure: Boolean = false) : super(secure) {
-        arguments = (arguments ?: Bundle()).apply { putString(ARG_PRIVKEY, privKey) }
-        keyEntryFragment = SweepKeyEntryFragment(privKey)
+        val session = UUID.randomUUID().toString()
+        arguments = (arguments ?: Bundle()).apply { putString(ARG_SESSION, session) }
+        SweepKeyHolder.put(session, privKey)
+        keyEntryFragment = SweepKeyEntryFragment()
     }
 
+    private val sessionId: String
+        get() = arguments?.getString(ARG_SESSION).orEmpty()
+
     private val privKey: String
-        get() = arguments?.getString(ARG_PRIVKEY).orEmpty()
+        get() = SweepKeyHolder.get(sessionId).orEmpty()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (sessionId.isEmpty()) {
+            val session = UUID.randomUUID().toString()
+            arguments = (arguments ?: Bundle()).apply { putString(ARG_SESSION, session) }
+        }
+    }
+
+    override fun onDismiss(dialog: DialogInterface) {
+        super.onDismiss(dialog)
+        // Handing over to the preview keeps the session; config changes
+        // keep it too. Anything else is a cancel/finish of the flow.
+        if (handedOffToPreview) return
+        if (activity?.isChangingConfigurations == true) return
+        SweepKeyHolder.clear(sessionId)
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -153,6 +211,7 @@ class SweepPrivKeyFragment : GenericBottomSheet {
         }
 
         previewBottomSheet.setOnChangePubkeyButton {
+            previewBottomSheet.handBackToSweep()
             previewBottomSheet.dismiss()
             binding.pager.setCurrentItem(2, true)
         }
@@ -163,6 +222,7 @@ class SweepPrivKeyFragment : GenericBottomSheet {
             if (!it.isImportFromWallet)
                 binding.pager.setCurrentItem(2, true)
             else {
+                handedOffToPreview = true
                 this.dismiss()
                 previewBottomSheet.setSelectedPubkey(it.pubs.get(0))
                 previewBottomSheet.show(requireActivity().supportFragmentManager, previewBottomSheet.tag)
@@ -170,6 +230,7 @@ class SweepPrivKeyFragment : GenericBottomSheet {
         }
 
         livePubkey().setOnSelectListener {
+            handedOffToPreview = true
             this.dismiss()
             previewBottomSheet.setSelectedPubkey(it!!)
             previewBottomSheet.show(requireActivity().supportFragmentManager, previewBottomSheet.tag)
@@ -191,6 +252,7 @@ class SweepPrivKeyFragment : GenericBottomSheet {
             PrivKeyReader(payload.trim(), SentinelState.getNetworkParam()).format != null -> {
                 val reader = PrivKeyReader(payload.trim(), SentinelState.getNetworkParam())
                 privKeyReader = reader
+                SweepKeyHolder.put(sessionId, payload.trim())
                 utxoLookup = apiScope.launch {
                     try {
                         findUTXOs(reader)
@@ -288,7 +350,7 @@ class SweepPrivKeyFragment : GenericBottomSheet {
             }
             previewBottomSheet.setUTXOList(result.second)
             previewBottomSheet.setBipFormat(result.first)
-            previewBottomSheet.setPrivKeyReader(reader)
+            previewBottomSheet.setPrivKeyReader(reader, sessionId)
             setSweepValidationLoading(view, false)
             binding.pager.setCurrentItem(1, true)
         }
@@ -353,16 +415,14 @@ class SweepPrivKeyFragment : GenericBottomSheet {
 
 
 /** #280: the sweep private-key page. Not the pubkey scanner, which keeps this name in ui.fragments. */
-class SweepKeyEntryFragment : Fragment {
+class SweepKeyEntryFragment : Fragment() {
 
-    constructor() : super()
-
-    constructor(privKey: String) : super() {
-        arguments = Bundle().apply { putString(ARG_PRIVKEY, privKey) }
-    }
+    private val sessionId: String?
+        get() = arguments?.getString(ARG_SESSION)
+            ?: parentFragment?.arguments?.getString(ARG_SESSION)
 
     private val privKey: String
-        get() = arguments?.getString(ARG_PRIVKEY).orEmpty()
+        get() = SweepKeyHolder.get(sessionId).orEmpty()
 
     private lateinit var pasteBtn: Button
     private lateinit var scanBtn: Button
@@ -720,7 +780,10 @@ class PreviewBottomSheet : GenericBottomSheet() {
             ?: throw IllegalStateException("bipFormat")
 
     private val privKeyReader: PrivKeyReader
-        get() = PrivKeyReader(arguments?.getString(ARG_WIF).orEmpty(), SentinelState.getNetworkParam())
+        get() = PrivKeyReader(
+            SweepKeyHolder.get(arguments?.getString(ARG_SESSION)).orEmpty(),
+            SentinelState.getNetworkParam()
+        )
     private var feeRange: Float? = null
 
     private var feeLow: Long = 0L
@@ -766,6 +829,7 @@ class PreviewBottomSheet : GenericBottomSheet() {
         binding.sweepPreviewCircularProgress.visibility = View.GONE
         binding.feeSelector.totalMinerFeeGroup.visibility = View.INVISIBLE
 
+        handedBackToSweep = false
         if (!hasPreviewState()) {
             dismiss()
             return view
@@ -916,6 +980,20 @@ class PreviewBottomSheet : GenericBottomSheet() {
         this.onChangePubkeyButton = callback
     }
 
+    /** Set when the sheet dismisses itself to return to the pubkey picker. */
+    private var handedBackToSweep = false
+
+    fun handBackToSweep() {
+        handedBackToSweep = true
+    }
+
+    override fun onDismiss(dialog: DialogInterface) {
+        super.onDismiss(dialog)
+        if (handedBackToSweep) return
+        if (activity?.isChangingConfigurations == true) return
+        SweepKeyHolder.clear(arguments?.getString(ARG_SESSION))
+    }
+
     fun broadcastTx(): String? {
         val feeRepository: FeeRepository by KoinJavaComponent.inject(FeeRepository::class.java)
         var hexTx: String? = null
@@ -1030,9 +1108,10 @@ class PreviewBottomSheet : GenericBottomSheet() {
         if (_binding != null && hasPreviewState()) preparePreview()
     }
 
-    fun setPrivKeyReader(privKeyReader: PrivKeyReader) {
+    fun setPrivKeyReader(privKeyReader: PrivKeyReader, sessionId: String) {
         val key = privKeyReader.key ?: return
-        editArgs { putString(ARG_WIF, key.getPrivateKeyAsWiF(privKeyReader.params)) }
+        editArgs { putString(ARG_SESSION, sessionId) }
+        SweepKeyHolder.put(sessionId, key.getPrivateKeyAsWiF(privKeyReader.params))
         refreshUncompressedKey()
     }
 
@@ -1387,10 +1466,11 @@ class PreviewBottomSheet : GenericBottomSheet() {
 
     private fun hasPreviewState(): Boolean {
         val utxos = arguments?.getString(ARG_UTXOS)
+        val key = SweepKeyHolder.get(arguments?.getString(ARG_SESSION))
         return selectedPubKey != null && selectedCollection != null
             && !utxos.isNullOrEmpty() && utxos != "[]"
             && bipFormatFromId(arguments?.getString(ARG_BIP)) != null
-            && !arguments?.getString(ARG_WIF).isNullOrEmpty()
+            && !key.isNullOrEmpty()
     }
 
     private fun editArgs(block: Bundle.() -> Unit) {
@@ -1412,9 +1492,11 @@ class PreviewBottomSheet : GenericBottomSheet() {
         private const val ARG_PUBKEY = "sweep_preview_arg_pubkey"
         private const val ARG_UTXOS = "sweep_preview_arg_utxos"
         private const val ARG_BIP = "sweep_preview_arg_bip"
-        private const val ARG_WIF = "sweep_preview_arg_wif"
     }
 }
+
+/** #810: non-secret session id shared by the sweep sheet and its preview. */
+internal const val ARG_SESSION = "sweep_session"
 
 
 class ScanPrivKeyFragment : BottomSheetDialogFragment() {

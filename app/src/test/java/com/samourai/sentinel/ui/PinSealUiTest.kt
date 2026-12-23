@@ -234,8 +234,10 @@ class PinSealUiTest {
 
     @Test
     fun `only a transient failure is left without an erase offer`() {
+        // #791: a throttled attempt is transient too, like TRY_AGAIN.
+        val transient = setOf(UnavailableReason.TRY_AGAIN, UnavailableReason.THROTTLED)
         for (reason in UnavailableReason.values()) {
-            assertEquals(reason != UnavailableReason.TRY_AGAIN, reason.offersErase())
+            assertEquals("$reason", reason !in transient, reason.offersErase())
         }
     }
 

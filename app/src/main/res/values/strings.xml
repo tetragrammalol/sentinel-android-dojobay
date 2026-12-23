@@ -59,6 +59,8 @@
     <string name="pin_error">Pin code error</string>
     <!-- #415: wrong-PIN advisory swapped into the prompt slot. -->
     <string name="pin_incorrect" translatable="false">Incorrect PIN</string>
+    <!-- #791: the pad is waiting after too many wrong PINs; %1$d is seconds left. -->
+    <string name="pin_throttled" translatable="false">Too many wrong attempts. Try again in %1$d s.</string>
     <string name="pin_unavailable" translatable="false">PIN unavailable</string>
     <!-- #790: the stored PIN data is not sealed by the device keystore. Sealing later does not cover copies made before it. -->
     <string name="pin_recovery_title" translatable="false">Saved PIN data cannot be used</string>

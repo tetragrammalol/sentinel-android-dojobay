@@ -44,11 +44,14 @@ private const val LEGACY_REFRESH_TOKEN_KEY = "refreshToken"
  * change them silently; they stay on the device.
  * Hide as Tasks is device-local: a backup never says whether the icon
  * was hidden, and importing one can never hide it.
+ * The wrong-PIN attempt counter is device-local too: a restored backup
+ * must not carry or clear a lockout.
  */
 val PREFS_OMITTED_FROM_BACKUP = setOf(
     "pinHash",
     "pinEnabled",
     "pinKeyMaterial",
+    "pinAttemptState",
     "authorization",
     "refreshToken",
     "autoOriginHandEditsMigrated",
@@ -90,6 +93,10 @@ class PrefsUtil(context: Context) : Preferences(context, "${context.packageName}
     var scramblePin by booleanPref(defaultValue = false)
     var fiatDisabled by booleanPref(defaultValue = false)
     var pinEnabled by booleanPref(defaultValue = false, commitWrite = true)
+    // #791: wrong-PIN attempts and lockout, "<attempts>:<lockedUntilMillis>".
+    // Written with commit() so a force-stop cannot drop the count. Omitted
+    // from backup: see PREFS_OMITTED_FROM_BACKUP. Wiped by clearAll().
+    var pinAttemptState by stringPref(defaultValue = "", commitWrite = true)
     // #757: the Dojo access and refresh tokens are not preferences. They
     // live in DojoTokenStore (Keystore-sealed file, never SharedPreferences);
     // both names stay in PREFS_OMITTED_FROM_BACKUP. Read as "" when absent.

@@ -42,15 +42,24 @@ import kotlin.coroutines.cancellation.CancellationException
  * Once a wrap has been sealed, [SealMarker] records that in the keystore,
  * and an unsealed wrap is refused from then on (a copy of an earlier
  * unsealed wrap written back). A PIN removal or a new first PIN clears it.
+ *
+ * #791: wrong PINs are counted by the optional [PinAttemptThrottle]. The
+ * `(prefs)` constructor wires the persisted one; the primary constructor
+ * leaves it null for tests that do not exercise the throttle. A locked
+ * attempt is refused before any key derivation runs.
  */
 class PinVault(
     private val store: PinMaterialStore,
     private val access: AccessFactory = AccessFactory.getInstance(null),
     private val sealer: AtRestSealer = AtRestSealers.deviceDefault(),
-    private val marker: SealMarker = KeystoreSealMarker()
+    private val marker: SealMarker = KeystoreSealMarker(),
+    private val throttle: PinAttemptThrottle? = null
 ) {
 
-    constructor(prefs: PrefsUtil) : this(PrefsPinMaterialStore(prefs))
+    constructor(prefs: PrefsUtil) : this(
+        PrefsPinMaterialStore(prefs),
+        throttle = PinAttemptThrottle(PrefsPinAttemptStore(prefs)),
+    )
 
     fun enable(pin: String) {
         val current = access.dataKey
@@ -68,6 +77,7 @@ class PinVault(
             access.pin = pin
             access.setPinProtected(true)
             access.setIsLoggedIn(true)
+            throttle?.reset()
             return
         }
         val existing = store.pinKeyMaterial
@@ -78,6 +88,7 @@ class PinVault(
             store.pinEnabled = true
             // The wrap opened. A leftover verifier is no longer the only way in.
             markPayloadsCurrent()
+            throttle?.reset()
             return
         }
         // #790: no PIN data, yet current-format payloads exist. A new data
@@ -111,6 +122,7 @@ class PinVault(
         access.pin = pin
         access.setPinProtected(true)
         access.setIsLoggedIn(true)
+        throttle?.reset()
     }
 
     /**
@@ -132,16 +144,25 @@ class PinVault(
      * Checks [pin] against the configured verifier without mutating [AccessFactory],
      * [PinMaterialStore], or any payload files. Used by in-session gates (Export / Erase)
      * that only need to verify the current PIN.
+     *
+     * #791: a wrong PIN counts toward the shared [PinAttemptThrottle], a correct
+     * one resets it, and a locked attempt returns [UnavailableReason.THROTTLED]
+     * without deriving a key. The attempt counter is the only thing written.
      */
     fun verify(pin: String): UnlockResult {
         if (!store.isPinConfigured()) {
             return if (store.hasEncryptedPayloads()) pinDataMissing() else UnlockResult.NotConfigured
+        }
+        val lockout = throttle?.remainingLockoutMs() ?: 0L
+        if (lockout > 0L) {
+            return throttled(lockout)
         }
         val material = store.pinKeyMaterial
         if (!material.isNullOrBlank()) {
             val dek = try {
                 openDek(pin, material)
             } catch (e: WrongPinException) {
+                throttle?.recordFailure()
                 return UnlockResult.WrongPin
             } catch (e: SealKeyLostException) {
                 return keyLost()
@@ -156,6 +177,7 @@ class PinVault(
                 return UnlockResult.Unavailable(UNAVAILABLE)
             }
             dek.fill(0)
+            throttle?.reset()
             return UnlockResult.Success
         }
         // #790: a legacy verifier with no PIN data and current-format
@@ -163,7 +185,13 @@ class PinVault(
         if (store.hasModernPayloads()) {
             return pinDataMissing()
         }
-        return if (legacyMatches(pin)) UnlockResult.Success else UnlockResult.WrongPin
+        return if (legacyMatches(pin)) {
+            throttle?.reset()
+            UnlockResult.Success
+        } else {
+            throttle?.recordFailure()
+            UnlockResult.WrongPin
+        }
     }
 
     fun unlock(pin: CharArray, records: List<PayloadRecord> = emptyList()): UnlockResult {
@@ -182,11 +210,16 @@ class PinVault(
                 UnlockResult.NotConfigured
             }
         }
+        val lockout = throttle?.remainingLockoutMs() ?: 0L
+        if (lockout > 0L) {
+            return throttled(lockout)
+        }
         val material = store.pinKeyMaterial
         if (!material.isNullOrBlank()) {
             val dek = try {
                 openDek(pin, material)
             } catch (e: WrongPinException) {
+                throttle?.recordFailure()
                 return UnlockResult.WrongPin
             } catch (e: SealKeyLostException) {
                 return keyLost()
@@ -201,6 +234,9 @@ class PinVault(
                 return UnlockResult.Unavailable(UNAVAILABLE)
             }
             install(pin, dek)
+            // #791: the wrap opened, so the PIN was right. A later payload
+            // rewrite must not keep the user throttled.
+            throttle?.reset()
             resealIfUnsealed(material)
             markIfSealed()
             // #788: the wrap opened. Drop a leftover verifier now. Payload
@@ -223,8 +259,12 @@ class PinVault(
             return pinDataMissing()
         }
         if (!legacyMatches(pin)) {
+            throttle?.recordFailure()
             return UnlockResult.WrongPin
         }
+        // #791: the legacy verifier accepted the PIN; clear the count before
+        // the wrap is minted.
+        throttle?.reset()
         access.pin = pin
         access.setPinProtected(true)
         access.setIsLoggedIn(true)
@@ -576,6 +616,15 @@ class PinVault(
      * gone from the preferences. Not "no PIN": unlock and the in-session
      * gates refuse, and this process will not write payloads in plaintext.
      */
+    /** #791: locked out; the message names the remaining wait in whole seconds. */
+    private fun throttled(remainingMs: Long): UnlockResult {
+        val seconds = ((remainingMs + 999L) / 1000L).coerceAtLeast(1L)
+        return UnlockResult.Unavailable(
+            pinThrottledMessage(seconds),
+            UnavailableReason.THROTTLED,
+        )
+    }
+
     private fun pinDataMissing(): UnlockResult {
         access.setPinProtected(true)
         Timber.w("PIN data missing while payloads are encrypted")
@@ -937,6 +986,8 @@ enum class UnavailableReason {
     SEAL_REMOVED,
     /** Encrypted payloads on disk, but no PIN data in the preferences. */
     PIN_DATA_MISSING,
+    /** #791: too many wrong PINs; the pad waits before the next try. */
+    THROTTLED,
 }
 
 private class WrongPinException : Exception()

@@ -97,6 +97,7 @@ class ImportBackUpActivity : SentinelActivity() {
 
     private var payloadObject: JSONObject? = null
     private var importType = ImportType.SENTINEL
+    private var passwordGuardMoving = false
     private val prefsUtil: PrefsUtil by inject(PrefsUtil::class.java)
     private var requireRestart = false
     private val viewModel: ImportBackUpViewModel by viewModels()
@@ -262,7 +263,16 @@ class ImportBackUpActivity : SentinelActivity() {
         binding.importPasswordInputLayout.enableRevealToggle(binding.importPasswordInput)
         binding.importPasswordInputLayout.enablePasteAction(binding.importPasswordInput)
         binding.importPasswordInput.addTextChangedListener(afterTextChanged = {
-            binding.importPasswordInputLayout.error = null
+            val typed = binding.importPasswordInput.text?.toString().orEmpty()
+            if (!passwordGuardMoving && looksLikeBackupEnvelope(typed)) {
+                passwordGuardMoving = true
+                binding.importPasswordInput.setText("")
+                passwordGuardMoving = false
+                binding.importPasswordInputLayout.error = null
+                deliverImportPayload(typed, fromPasswordField = true)
+            } else {
+                binding.importPasswordInputLayout.error = null
+            }
         })
 
         binding.importChoosePayloadBtn.setOnClickListener {
@@ -270,12 +280,28 @@ class ImportBackUpActivity : SentinelActivity() {
             intent.addCategory(Intent.CATEGORY_OPENABLE)
             intent.type = "*/*"
             startDocumentPickerForResult(intent, REQUEST_FILE_CODE)
-            binding.importPayloadTextView.text = ""
+            clearLoadedBackup()
         }
 
         binding.importPastePayloadBtn.setOnClickListener {
-            val clipped = AndroidUtil.getClipBoardString(applicationContext) ?: return@setOnClickListener
-            deliverImportPayload(clipped)
+            val clipped = AndroidUtil.getClipBoardString(applicationContext)
+            if (clipped.isNullOrBlank() || clipped == "null") {
+                showFloatingSnackBar(
+                    binding.importPastePayloadBtn,
+                    getString(R.string.import_clipboard_empty),
+                )
+            } else {
+                deliverImportPayload(clipped)
+            }
+        }
+
+        binding.importPayloadDetailsToggle.setOnClickListener {
+            val showing = binding.importPayloadDetails.visibility == View.VISIBLE
+            binding.importPayloadDetails.visibility = if (showing) View.GONE else View.VISIBLE
+            binding.importPayloadDetailsToggle.text = getString(
+                if (showing) R.string.import_backup_details_show
+                else R.string.import_backup_details_hide
+            )
         }
 
         // #432: the camera is asked here, when SCAN is tapped, not when
@@ -1114,7 +1140,7 @@ class ImportBackUpActivity : SentinelActivity() {
      * Validates backup payloads
      * Method uses coroutines to parse json
      */
-    private fun validatePayload(string: String) {
+    private fun validatePayload(string: String, fromPasswordField: Boolean = false) {
         viewModel.viewModelScope.launch(Dispatchers.Default + importExceptionHandler) {
             val json = try {
                 // #555: a pasted backup is untrusted; SafeJson caps depth
@@ -1199,9 +1225,7 @@ class ImportBackUpActivity : SentinelActivity() {
                     // verdict. File pick, paste, and an accepted scan clear
                     // the view before validating, so an invalid re-pick
                     // leaves the card blank, never stale.
-                    binding.importPayloadTextView.text =
-                        backupPreviewLine(json, backupPreviewDateFormat) +
-                            "\n\n" + backupEnvelopeDump(json)
+                    showLoadedBackup(json, fromPasswordField)
                 }
             }
         }.invokeOnCompletion {
@@ -1226,14 +1250,24 @@ class ImportBackUpActivity : SentinelActivity() {
      * The text view is cleared first, matching the old paste click, so a
      * rejected or in-flight candidate never sits in the card.
      */
-    private fun deliverImportPayload(text: String) {
-        binding.importPayloadTextView.text = ""
+    private fun deliverImportPayload(text: String, fromPasswordField: Boolean = false) {
+        clearLoadedBackup()
         when (val intake = intakeImportPayload(text)) {
             ImportPayloadIntake.Ignore -> Unit
             ImportPayloadIntake.TooLarge ->
                 showFloatingSnackBar(binding.importPastePayloadBtn, text = importTooLargeMessage())
-            is ImportPayloadIntake.Accept -> validatePayload(intake.text)
+            is ImportPayloadIntake.Accept ->
+                if (fromPasswordField) validatePayload(intake.text, fromPasswordField = true)
+                else validatePayload(intake.text)
         }
+    }
+
+    private fun clearLoadedBackup() {
+        binding.importPayloadTextView.text = ""
+        binding.importPayloadDetails.text = ""
+        binding.importPayloadDetails.visibility = View.GONE
+        binding.importPayloadDetailsToggle.visibility = View.GONE
+        binding.importPayloadDetailsToggle.text = getString(R.string.import_backup_details_show)
     }
 
     /**
@@ -1264,11 +1298,27 @@ class ImportBackUpActivity : SentinelActivity() {
         }
     }
 
+    private fun showLoadedBackup(json: JSONObject, fromPasswordField: Boolean) {
+        binding.importPayloadTextView.text =
+            getString(R.string.import_backup_loaded) + "\n" +
+                backupPreviewLine(json, backupPreviewDateFormat)
+        binding.importPayloadDetails.text = backupEnvelopeDump(json)
+        binding.importPayloadDetails.visibility = View.GONE
+        binding.importPayloadDetailsToggle.text = getString(R.string.import_backup_details_show)
+        binding.importPayloadDetailsToggle.visibility = View.VISIBLE
+        if (fromPasswordField) {
+            showFloatingSnackBar(
+                binding.importPastePayloadBtn,
+                getString(R.string.import_backup_moved_note),
+            )
+        }
+    }
+
     /** A failed scan must not leave the previous envelope armed or on screen. */
     private fun disarmImportPayload() {
         payloadObject = null
         importType = ImportType.SENTINEL
-        binding.importPayloadTextView.text = ""
+        clearLoadedBackup()
         binding.importPasswordInputLayout.error = null
         binding.importSentinelBackUpLayout.visibility = View.GONE
         showImportButton(true)

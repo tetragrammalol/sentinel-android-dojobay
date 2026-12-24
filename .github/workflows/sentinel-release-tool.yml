@@ -44,7 +44,7 @@ jobs:
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: zulu
-          java-version: "21.0.13"
+          java-version: "21.0.13+1.2"
 
       - name: Set up Android SDK
         # v4.0.4

@@ -779,11 +779,18 @@ class PreviewBottomSheet : GenericBottomSheet() {
         get() = bipFormatFromId(arguments?.getString(ARG_BIP))
             ?: throw IllegalStateException("bipFormat")
 
+    /**
+     * Resolved from the holder once and kept for this fragment's lifetime,
+     * so clearing the holder on dismiss cannot race an in-flight
+     * broadcastTx() reading it from a background thread.
+     */
+    private var cachedPrivKeyReader: PrivKeyReader? = null
+
     private val privKeyReader: PrivKeyReader
-        get() = PrivKeyReader(
+        get() = cachedPrivKeyReader ?: PrivKeyReader(
             SweepKeyHolder.get(arguments?.getString(ARG_SESSION)).orEmpty(),
             SentinelState.getNetworkParam()
-        )
+        ).also { cachedPrivKeyReader = it }
     private var feeRange: Float? = null
 
     private var feeLow: Long = 0L
@@ -989,8 +996,12 @@ class PreviewBottomSheet : GenericBottomSheet() {
 
     override fun onDismiss(dialog: DialogInterface) {
         super.onDismiss(dialog)
-        if (handedBackToSweep) return
         if (activity?.isChangingConfigurations == true) return
+        if (handedBackToSweep &&
+            activity?.supportFragmentManager?.fragments?.any { it is SweepPrivKeyFragment } == true
+        ) {
+            return
+        }
         SweepKeyHolder.clear(arguments?.getString(ARG_SESSION))
     }
 
@@ -1110,6 +1121,7 @@ class PreviewBottomSheet : GenericBottomSheet() {
 
     fun setPrivKeyReader(privKeyReader: PrivKeyReader, sessionId: String) {
         val key = privKeyReader.key ?: return
+        cachedPrivKeyReader = privKeyReader
         editArgs { putString(ARG_SESSION, sessionId) }
         SweepKeyHolder.put(sessionId, key.getPrivateKeyAsWiF(privKeyReader.params))
         refreshUncompressedKey()

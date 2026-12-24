@@ -23,6 +23,7 @@ import com.samourai.wallet.api.backend.beans.UnspentOutput
 import com.samourai.wallet.bipFormat.BIP_FORMAT
 import com.samourai.wallet.util.PrivKeyReader
 import org.bitcoinj.params.MainNetParams
+import org.bouncycastle.util.encoders.Hex
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -222,6 +223,51 @@ class SweepKeyMemoryTest {
     }
 
     @Test
+    fun `an in-flight broadcast still has the key after the preview is dismissed`() {
+        val activity = activities.track(
+            Robolectric.buildActivity(SweepLoadingHostActivity::class.java)
+        ).setup().get()
+        val session = "broadcast-race"
+        val reader = PrivKeyReader(TEST_KEY, MainNetParams.get())
+        SweepKeyHolder.put(session, reader.key!!.getPrivateKeyAsWiF(reader.params))
+
+        val preview = previewFor(session, reader)
+        preview.show(activity.supportFragmentManager, "preview")
+        idleMain()
+        assertTrue(preview.isAdded)
+        assertNotNull("fixture must build a tx while the holder has the key", preview.broadcastTx())
+
+        preview.dismiss()
+        idleMain()
+        assertNull(SweepKeyHolder.get(session))
+
+        // The fragment keeps the reader it already resolved, so a broadcast
+        // that was already running does not lose the key mid-signing.
+        assertNotNull(preview.broadcastTx())
+    }
+
+    @Test
+    fun `handing back to a live sweep sheet keeps the key, and cancelling it clears the key`() {
+        val (_, sheet) = showSweep(SweepPrivKeyFragment(TEST_KEY))
+        val session = sheet.arguments!!.getString(ARG_SESSION)!!
+        val reader = PrivKeyReader(TEST_KEY, MainNetParams.get())
+        val wif = reader.key!!.getPrivateKeyAsWiF(reader.params)
+        val preview = previewFor(session, reader)
+        preview.show(sheet.requireActivity().supportFragmentManager, "preview")
+        idleMain()
+        assertTrue(preview.isAdded)
+
+        preview.handBackToSweep()
+        preview.dismiss()
+        idleMain()
+        assertEquals(wif, SweepKeyHolder.get(session))
+
+        sheet.dismiss()
+        idleMain()
+        assertNull(SweepKeyHolder.get(session))
+    }
+
+    @Test
     fun `after process death the preview closes cleanly with non-secret arguments`() {
         val activity = activities.track(
             Robolectric.buildActivity(SweepLoadingHostActivity::class.java)
@@ -257,6 +303,12 @@ class SweepKeyMemoryTest {
 
     private fun previewFor(session: String, reader: PrivKeyReader): PreviewBottomSheet =
         PreviewBottomSheet().apply {
+            val params = MainNetParams.get()
+            val sweptAddress = BIP_FORMAT.SEGWIT_NATIVE.getToAddress(reader.key, params)
+            val sweptScript = Hex.toHexString(
+                SweepFee.destinationScript(sweptAddress, params)
+                    ?: error("no script for $sweptAddress")
+            )
             setSelectedCollection(
                 PubKeyCollection(
                     collectionLabel = "My Wallet",
@@ -272,8 +324,11 @@ class SweepKeyMemoryTest {
                     UnspentOutput().apply {
                         tx_hash = "ab".repeat(32)
                         tx_output_n = 0
+                        tx_version = -1
+                        tx_locktime = -1
                         value = 50_000L
-                        addr = RECEIVE_ADDRESS
+                        script = sweptScript
+                        addr = sweptAddress
                         confirmations = 3
                     }
                 )

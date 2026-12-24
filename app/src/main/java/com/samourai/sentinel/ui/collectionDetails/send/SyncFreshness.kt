@@ -121,7 +121,12 @@ internal fun collectionFreshWithin(
     nowMs: Long = System.currentTimeMillis(),
 ): Boolean {
     val last = lastGoodSyncOf(pubKeys)
-    return last > 0L && nowMs - last <= VIEW_TRIGGERED_REFRESH_WINDOW_MS
+    // A stamp later than now means the wall clock moved backward
+    // since that sync (a manual Date and Time change, or a large
+    // clock correction). Its age is unknown, so it is not fresh and
+    // the view trigger asks for a refresh.
+    val age = nowMs - last
+    return last > 0L && age >= 0L && age <= VIEW_TRIGGERED_REFRESH_WINDOW_MS
 }
 
 /**

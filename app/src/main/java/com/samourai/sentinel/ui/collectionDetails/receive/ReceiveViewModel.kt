@@ -140,10 +140,13 @@ class ReceiveViewModel : ViewModel() {
                 FreshnessState.SYNCING,
                 lastGoodSyncOf(listOf(pub.pubKey)),
             ),
+            // #844: a payment-driven round already running keeps its
+            // "Payment detected" label from the first emission.
+            paymentChecking = paymentRoundInFlight(collection.id),
         )
         // #844: opening the screen is a view trigger for this collection.
         requestRefreshIfStale(collection.id, pub.pubKey)
-        if (visible) requestOffer(next)
+        if (visible) requestOffer(next, paymentChecking = paymentRoundInFlight(collection.id))
     }
 
     internal fun setVisible(isVisible: Boolean) {
@@ -157,7 +160,7 @@ class ReceiveViewModel : ViewModel() {
         request?.let {
             // #844: returning to the screen re-triggers when stale.
             requestRefreshIfStale(it.collection.id, it.pub.pubKey)
-            requestOffer(it)
+            requestOffer(it, paymentChecking = paymentRoundInFlight(it.collection.id))
         }
     }
 
@@ -171,9 +174,29 @@ class ReceiveViewModel : ViewModel() {
     private fun requestRefreshIfStale(collectionId: String, pubKey: String) {
         if (!dojoPaired()) return
         if (collectionFreshWithin(listOf(pubKey))) return
-        selfRefresh = true
+        // #844: a round already queued or syncing for this collection
+        // was started by a payment (or another screen), not by this
+        // one. Asking again coalesces into it, but it must keep the
+        // "Payment detected" label, so it is not marked as our own.
+        if (!roundInFlight(collectionId)) {
+            selfRefresh = true
+        }
         inbound.request(listOf(collectionId))
     }
+
+    /** #844: whether the coordinator has a round queued or syncing for [collectionId]. */
+    private fun roundInFlight(collectionId: String): Boolean {
+        val phase = inbound.states.value[collectionId]?.phase
+        return phase == InboundCollectionRefreshCoordinator.Phase.QUEUED ||
+            phase == InboundCollectionRefreshCoordinator.Phase.SYNCING
+    }
+
+    /**
+     * #844: whether a round in flight for [collectionId] is a payment's
+     * rather than one this screen started itself.
+     */
+    private fun paymentRoundInFlight(collectionId: String): Boolean =
+        !selfRefresh && roundInFlight(collectionId)
 
     private fun requestOffer(
         target: Request,

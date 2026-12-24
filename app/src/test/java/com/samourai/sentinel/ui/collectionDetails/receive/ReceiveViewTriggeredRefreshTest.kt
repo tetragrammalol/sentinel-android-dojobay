@@ -190,6 +190,115 @@ class ReceiveViewTriggeredRefreshTest {
         assertEquals(5_000L, (first as ReceiveOfferResolution.Waiting).lastGoodSync)
     }
 
+    private fun coordinator(): InboundCollectionRefreshCoordinator =
+        org.koin.java.KoinJavaComponent.get(InboundCollectionRefreshCoordinator::class.java)
+
+    private fun releaseHeldRound() {
+        holdRefresh = false
+        refreshGate.complete(Unit)
+    }
+
+    @Test
+    fun `opening after the clock moved backward asks for a fresh re-check`() {
+        // Proven sync stamped 10 minutes ahead of the rolled-back clock.
+        PubSyncHealth.markSynced("pub-key-a", System.currentTimeMillis() + 10 * 60_000L, incompleteHistory = false)
+        val vm = receiveViewModel()
+        vm.dojoPaired = { true }
+        vm.requestOffer(desktop(), receivePub())
+        assertEquals(listOf("desktop"), refreshed.toList())
+    }
+
+    @Test
+    fun `returning after the clock moved backward asks for a fresh re-check`() {
+        PubSyncHealth.markSynced("pub-key-a", System.currentTimeMillis(), incompleteHistory = false)
+        val vm = receiveViewModel()
+        vm.dojoPaired = { true }
+        vm.setVisible(true)
+        vm.requestOffer(desktop(), receivePub())
+        assertTrue("a key proven just now asks for nothing", refreshed.isEmpty())
+        vm.setVisible(false)
+        PubSyncHealth.clearAll()
+        PubSyncHealth.markSynced("pub-key-a", System.currentTimeMillis() + 10 * 60_000L, incompleteHistory = false)
+        vm.setVisible(true)
+        assertEquals(listOf("desktop"), refreshed.toList())
+    }
+
+    @Test
+    fun `opening while a payment round is running keeps the payment label`() {
+        holdRefresh = true
+        // A payment-driven round starts first and is held mid-refresh.
+        coordinator().request(listOf("desktop"))
+        assertEquals(InboundCollectionRefreshCoordinator.Phase.SYNCING, coordinator().states.value["desktop"]?.phase)
+        val vm = receiveViewModel()
+        vm.dojoPaired = { true }
+        vm.setVisible(true)
+        vm.requestOffer(desktop(), receivePub())
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse("a round this screen did not start is not its own", vm.selfRefresh)
+        assertTrue("the offer keeps the payment label", vm.offer.value?.paymentChecking == true)
+        assertEquals(
+            ReceiveOfferDisplay.PaymentChecking,
+            receiveOfferDisplay(vm.offer.value, ReceiveOfferSelection("desktop", "pub-key-a")),
+        )
+        assertTrue("the address stays hidden while waiting", vm.offer.value?.resolution is ReceiveOfferResolution.Waiting)
+        releaseHeldRound()
+    }
+
+    @Test
+    fun `returning while a payment round is running keeps the payment label`() {
+        val vm = receiveViewModel()
+        vm.dojoPaired = { true }
+        vm.setVisible(true)
+        vm.requestOffer(desktop(), receivePub())
+        // Let the screen's own open round finish, so its flag clears.
+        waitUntil { coordinator().states.value["desktop"]?.phase == InboundCollectionRefreshCoordinator.Phase.SYNCED }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(vm.selfRefresh)
+        vm.setVisible(false)
+
+        holdRefresh = true
+        coordinator().request(listOf("desktop"))
+        vm.setVisible(true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse("a round this screen did not start is not its own", vm.selfRefresh)
+        assertTrue("the offer keeps the payment label", vm.offer.value?.paymentChecking == true)
+        assertTrue("the address stays hidden while waiting", vm.offer.value?.resolution is ReceiveOfferResolution.Waiting)
+        releaseHeldRound()
+    }
+
+    @Test
+    fun `returning while the screen's own round is running keeps the plain re-check label`() {
+        holdRefresh = true
+        val vm = receiveViewModel()
+        vm.dojoPaired = { true }
+        vm.setVisible(true)
+        vm.requestOffer(desktop(), receivePub())
+        assertTrue(vm.selfRefresh)
+        vm.setVisible(false)
+        vm.setVisible(true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("the screen's own round stays its own", vm.selfRefresh)
+        assertFalse("the screen's own round is a plain re-check", vm.offer.value?.paymentChecking == true)
+        releaseHeldRound()
+    }
+
+    @Test
+    fun `opening with no round running shows the plain re-check label`() {
+        holdRefresh = true
+        val vm = receiveViewModel()
+        vm.dojoPaired = { true }
+        vm.setVisible(true)
+        vm.requestOffer(desktop(), receivePub())
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(vm.selfRefresh)
+        assertFalse(vm.offer.value?.paymentChecking == true)
+        assertEquals(
+            ReceiveOfferDisplay.Checking,
+            receiveOfferDisplay(vm.offer.value, ReceiveOfferSelection("desktop", "pub-key-a")),
+        )
+        releaseHeldRound()
+    }
+
     @Test
     fun `a returning selection drops a leftover self-round flag`() {
         holdRefresh = true

@@ -22,6 +22,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import com.samourai.sentinel.R
 import com.samourai.sentinel.api.ApiService
+import com.samourai.sentinel.core.SentinelState
 import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
@@ -35,6 +36,7 @@ import com.samourai.sentinel.ui.dojo.PubKeyRescanner
 import com.samourai.sentinel.ui.fragments.AddNewPubKeyBottomSheet
 import com.samourai.sentinel.ui.fragments.QRBottomSheetDialog
 import com.samourai.sentinel.ui.home.HomeActivity
+import com.samourai.sentinel.ui.settings.registrationPathFor
 import com.samourai.sentinel.ui.utils.AndroidUtil
 import com.samourai.sentinel.ui.utils.PermissionResult
 import com.samourai.sentinel.ui.utils.permissionResultOf
@@ -260,6 +262,15 @@ class CollectionEditActivity : SentinelActivity() {
                 return@launch
             }
             try {
+                // #843: the same eligibility rule as the Network screen's
+                // burst and the backup import. An xpub from the other
+                // network cannot register on this network's Dojo, so it is
+                // not sent. A loose address keeps its own importAddress call.
+                if (newPubKey.type != AddressTypes.ADDRESS &&
+                    registrationPathFor(newPubKey, SentinelState.isTestNet()) == null
+                ) {
+                    return@launch
+                }
                 when (newPubKey.type) {
                     AddressTypes.ADDRESS -> apiService.importAddress(newPubKey.pubKey)
                     AddressTypes.BIP84, AddressTypes.BIP49 ->

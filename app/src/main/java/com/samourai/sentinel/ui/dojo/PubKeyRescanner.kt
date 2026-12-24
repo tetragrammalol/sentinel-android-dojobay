@@ -5,9 +5,11 @@ import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.samourai.sentinel.R
 import com.samourai.sentinel.api.ApiService
+import com.samourai.sentinel.core.SentinelState
 import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.data.repository.TransactionsRepository
+import com.samourai.sentinel.ui.settings.registrationPathFor
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.helpers.SafeJson
 import com.samourai.sentinel.util.apiScope
@@ -185,6 +187,14 @@ object PubKeyRescanner {
             // and a mix still surfaces real xpub failures. The add path
             // also posts /xpub (importAddress) and is left unchanged.
             if (key.type == AddressTypes.ADDRESS) {
+                succeeded++
+                return@forEachIndexed
+            }
+            // #843: same eligibility rule as the Network screen's burst.
+            // An xpub from the other network cannot register on this
+            // network's Dojo, so it is not sent. Like a loose address, it
+            // is counted as done rather than reported as a failure.
+            if (registrationPathFor(key, SentinelState.isTestNet()) == null) {
                 succeeded++
                 return@forEachIndexed
             }

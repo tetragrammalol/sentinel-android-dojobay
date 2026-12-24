@@ -17,7 +17,7 @@ class PinVaultThrottleTest {
     private val access = AccessFactory.getInstance(null)
     private var now = 1_000_000L
     private val attemptStore = MemoryPinAttemptStore()
-    private val throttle = PinAttemptThrottle(attemptStore) { now }
+    private val throttle = PinAttemptThrottle(attemptStore, now = { now })
 
     @Before
     fun reset() {
@@ -86,14 +86,14 @@ class PinVaultThrottleTest {
 
         now += 5_000L
         assertEquals(UnlockResult.Success, vault(store).unlock(PIN))
-        assertEquals("0:0", attemptStore.pinAttemptState)
+        assertEquals("0:0:0", attemptStore.pinAttemptState)
     }
 
     @Test
     fun `a new vault on the same store keeps the lockout`() {
         val store = enabledStore()
         repeat(4) { vault(store).unlock(WRONG) }
-        val reopenedThrottle = PinAttemptThrottle(attemptStore) { now }
+        val reopenedThrottle = PinAttemptThrottle(attemptStore, now = { now })
         val reopened = PinVault(store, access, NoAtRestSealer, MemorySealMarker(), reopenedThrottle)
         val locked = reopened.unlock(PIN)
         assertTrue(locked is UnlockResult.Unavailable)
@@ -114,7 +114,7 @@ class PinVaultThrottleTest {
         val store = enabledStore()
         repeat(2) { vault(store).verify(WRONG) }
         assertEquals(UnlockResult.Success, vault(store).verify(PIN))
-        assertEquals("0:0", attemptStore.pinAttemptState)
+        assertEquals("0:0:0", attemptStore.pinAttemptState)
     }
 
     @Test
@@ -123,7 +123,7 @@ class PinVaultThrottleTest {
         val store = enabledStore(sealer)
         val good = vault(store, sealer)
         repeat(2) { good.unlock(WRONG) }
-        assertEquals("2:0", attemptStore.pinAttemptState)
+        assertEquals("2:0:0", attemptStore.pinAttemptState)
 
         val broken = PinVault(
             store, access, ThrowingSealer(openError = AssertionError("synthetic")),
@@ -132,7 +132,7 @@ class PinVaultThrottleTest {
         val result = broken.unlock(PIN)
         assertTrue(result is UnlockResult.Unavailable)
         assertEquals(UnavailableReason.TRY_AGAIN, (result as UnlockResult.Unavailable).reason)
-        assertEquals("2:0", attemptStore.pinAttemptState)
+        assertEquals("2:0:0", attemptStore.pinAttemptState)
 
         // The third wrong attempt is still free, so the failed open did not count.
         assertEquals(UnlockResult.WrongPin, good.unlock(WRONG))
@@ -143,11 +143,11 @@ class PinVaultThrottleTest {
     fun `enable resets the count`() {
         val store = enabledStore()
         repeat(2) { vault(store).unlock(WRONG) }
-        assertEquals("2:0", attemptStore.pinAttemptState)
+        assertEquals("2:0:0", attemptStore.pinAttemptState)
 
         vault(store).enable(PIN)
 
-        assertEquals("0:0", attemptStore.pinAttemptState)
+        assertEquals("0:0:0", attemptStore.pinAttemptState)
     }
 
     @Test
@@ -155,7 +155,7 @@ class PinVaultThrottleTest {
         val store = enabledStore()
         repeat(2) { vault(store).unlock(WRONG) }
         assertTrue(vault(store).disable(PIN, emptyList()))
-        assertEquals("0:0", attemptStore.pinAttemptState)
+        assertEquals("0:0:0", attemptStore.pinAttemptState)
     }
 
     @Test

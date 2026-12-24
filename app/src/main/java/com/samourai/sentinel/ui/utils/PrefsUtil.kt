@@ -1,5 +1,6 @@
 package com.samourai.sentinel.ui.utils
 
+import com.samourai.sentinel.core.access.PinAttemptThrottle
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
@@ -71,6 +72,10 @@ const val RICOCHET_STAGGERED = "ricochetStaggeredDelivery"
 const val USE_LIKE_TYPED_CHANGE = "useLikeTypedChange"
 
 class PrefsUtil(context: Context) : Preferences(context, "${context.packageName}_preferences") {
+    init {
+        // #791: lets the PIN throttle read the device boot count.
+        PinAttemptThrottle.attachContext(context)
+    }
     var currentFiat by stringPref(defaultValue = "")
     var currentExchange by stringPref(defaultValue = "")
     var lastSynced by longPref(defaultValue = 0)

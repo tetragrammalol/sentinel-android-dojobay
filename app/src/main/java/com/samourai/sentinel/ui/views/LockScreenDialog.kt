@@ -312,6 +312,10 @@ class LockScreenDialog() : DialogFragment() {
      * second until the wait expires.
      */
     private fun refreshLockout() {
+        // #791: only the pads that check the device PIN share its wait.
+        // Import checks an imported backup's own PIN, and set/confirm
+        // choose a new PIN, so a device lockout must not block them.
+        if (!enforcesLockout()) return
         val remaining = throttle().remainingLockoutMs()
         if (remaining <= 0L) {
             if (lockoutActive) {
@@ -348,10 +352,13 @@ class LockScreenDialog() : DialogFragment() {
         lockoutTick = null
     }
 
+    private fun enforcesLockout(): Boolean =
+        purpose == PURPOSE_UNLOCK || purpose == PURPOSE_GATE || purpose == PURPOSE_REMOVE
+
     private fun throttle(): PinAttemptThrottle =
         PinAttemptThrottle(
             PrefsPinAttemptStore(prefsUtil),
-            lockoutNowForTest ?: { System.currentTimeMillis() }
+            lockoutNowForTest ?: { PinAttemptThrottle.monotonicNowMs() }
         )
 
     companion object {
@@ -369,7 +376,7 @@ class LockScreenDialog() : DialogFragment() {
         /** Settings actions that check the current PIN, then run. */
         const val PURPOSE_GATE = "gate"
 
-        /** #791: injectable clock for the wait countdown. Null uses wall time. */
+        /** #791: injectable clock for the wait countdown. Null uses the monotonic clock. */
         internal var lockoutNowForTest: (() -> Long)? = null
 
         private const val LOCKOUT_TICK_MS = 1_000L

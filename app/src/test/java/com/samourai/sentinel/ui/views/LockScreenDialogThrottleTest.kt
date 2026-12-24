@@ -7,6 +7,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.samourai.sentinel.R
 import com.samourai.sentinel.test.LiveActivities
 import com.samourai.sentinel.test.confirmPinOnPad
+import com.samourai.sentinel.core.access.PinAttemptThrottle
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -44,6 +45,7 @@ class LockScreenDialogThrottleTest {
         prefs.scramblePin = false
         prefs.haptics = false
         LockScreenDialog.lockoutNowForTest = { now }
+        PinAttemptThrottle.setBootCountForTest { 0 }
         startKoin {
             androidContext(app)
             modules(module { single { prefs } })
@@ -56,6 +58,7 @@ class LockScreenDialogThrottleTest {
             activities.closeAll()
         } finally {
             LockScreenDialog.lockoutNowForTest = null
+            PinAttemptThrottle.setBootCountForTest(null)
             prefs.pinAttemptState = ""
             if (GlobalContext.getOrNull() != null) stopKoin()
         }
@@ -63,7 +66,7 @@ class LockScreenDialogThrottleTest {
 
     @Test
     fun `a pad opened during a wait shows the seconds and refuses digits`() {
-        prefs.pinAttemptState = "4:${now + 5_000L}"
+        prefs.pinAttemptState = "4:0:${now + 5_000L}"
         val host = launchHost()
         host.show(LockScreenDialog.PURPOSE_GATE)
         val pad = host.pad()
@@ -79,7 +82,7 @@ class LockScreenDialogThrottleTest {
 
     @Test
     fun `the wait expires and the pad takes a pin again`() {
-        prefs.pinAttemptState = "4:${now + 5_000L}"
+        prefs.pinAttemptState = "4:0:${now + 5_000L}"
         val host = launchHost()
         host.show(LockScreenDialog.PURPOSE_GATE)
         val pad = host.pad()
@@ -96,7 +99,7 @@ class LockScreenDialogThrottleTest {
 
     @Test
     fun `showError under a wait keeps the wait message`() {
-        prefs.pinAttemptState = "4:${now + 5_000L}"
+        prefs.pinAttemptState = "4:0:${now + 5_000L}"
         val host = launchHost()
         host.show(LockScreenDialog.PURPOSE_GATE)
         val pad = host.pad()

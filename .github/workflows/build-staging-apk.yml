@@ -187,7 +187,9 @@ jobs:
         run: ./gradlew --stacktrace :app:assembleStagingDebug
 
       - name: Run staging unit tests
-        run: ./gradlew --stacktrace :hummingbird-android:testDebugUnitTest :app:testStagingDebugUnitTest
+        # Robolectric fetches its android-all jars at test time; Maven Central
+        # rate-limits shared runner IPs (HTTP 429), so use a Maven Central mirror.
+        run: ./gradlew --stacktrace -Psentinel.robolectricRepoUrl=https://maven-central.storage-download.googleapis.com/maven2 :hummingbird-android:testDebugUnitTest :app:testStagingDebugUnitTest
 
       - name: Guard - NewApi lint
         # Restricted to NewApi so pre-existing lint findings do not fail CI.

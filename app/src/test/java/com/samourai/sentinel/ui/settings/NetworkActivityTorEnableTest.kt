@@ -61,6 +61,13 @@ class NetworkActivityTorEnableTest {
         prefs.pinKeyMaterial = ""
         prefs.pinEnabled = false
         prefs.enableTor = false
+        // A runtime left by another test would make start() launch the
+        // daemon and publish OFF from a worker thread after this test
+        // expects STARTING.
+        SentinelTorManager::class.java.getDeclaredField("runtime").apply {
+            isAccessible = true
+            set(SentinelTorManager, null)
+        }
         setTor(EnumTorState.OFF, 0, proxy = false)
         startCount = 0
         SentinelTorManager.onManualStart = {

@@ -11,6 +11,7 @@ import com.samourai.sentinel.core.DojoContact
 import com.samourai.sentinel.core.DojoReachability
 import com.samourai.sentinel.core.DojoRecovery
 import com.samourai.sentinel.core.DojoRecoveryGate
+import com.samourai.sentinel.core.SentinelState
 import com.samourai.sentinel.core.access.AccessFactory
 import com.samourai.sentinel.data.db.SentinelCollectionStore
 import com.samourai.sentinel.data.repository.CollectionRepository
@@ -330,8 +331,12 @@ class NetworkActivityDojoRecoveryTest {
 
         SentinelTorManager.publish(EnumTorState.STARTING, 0)
         idle()
+        // Wait for this probe's own read, not an earlier one: the timeout
+        // is armed before the request reaches the server, so a fresh hit
+        // means the virtual-time advance below fires it.
+        val hitsBeforeProbe = feesHits.get()
         setTor(on = true)
-        awaitFees(1)
+        awaitFees(hitsBeforeProbe + 1)
         advance(DojoRecovery.PROBE_TIMEOUT_MS + 1_000L)
         idle()
         assertEquals("timeout", (DojoReachability.current as DojoContact.Unreachable).transport)
@@ -386,6 +391,21 @@ class NetworkActivityDojoRecoveryTest {
         val field = DojoUtility::class.java.getDeclaredField("dojoPayload")
         field.isAccessible = true
         field.set(dojo, pairing)
+        // SentinelState resolves DojoUtility lazily from whichever Koin
+        // instance existed first, so a restarted Koin leaves it on a
+        // stale, unpaired DojoUtility and isTorRequired() goes false.
+        // Patch the same payload onto that instance too.
+        stateDojo()?.let { stale ->
+            if (stale !== dojo) field.set(stale, pairing)
+        }
+    }
+
+    private fun stateDojo(): DojoUtility? {
+        val field = SentinelState::class.java.getDeclaredField("dojoUtility\$delegate")
+        field.isAccessible = true
+        val lazy = field.get(null) as kotlin.Lazy<*>
+        if (!lazy.isInitialized()) return null
+        return lazy.value as? DojoUtility
     }
 
     private fun setTor(on: Boolean) {

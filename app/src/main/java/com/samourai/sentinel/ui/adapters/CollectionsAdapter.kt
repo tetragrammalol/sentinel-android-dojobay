@@ -196,10 +196,23 @@ CollectionsAdapter : RecyclerView.Adapter<CollectionHolder>() {
             view.setBackgroundResource(value.resourceId)
         }
         view.setTag(R.id.collection_row_drag_background, null)
+        // A recycled row is already detached, so look up the host through
+        // the RecyclerView this adapter is attached to.
+        if (recycled) {
+            val host = parent ?: attachedRecyclerView
+            if (host != null && host.getTag(R.id.collection_row_drag_background) === view) {
+                host.setTag(R.id.collection_row_drag_background, null)
+            }
+        }
     }
+
+    // Host RecyclerView, kept so a recycled (detached) row can still clear
+    // the host's active-drag tag.
+    private var attachedRecyclerView: RecyclerView? = null
 
     override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
         super.onAttachedToRecyclerView(recyclerView)
+        attachedRecyclerView = recyclerView
         prefsUtil.addListener(testnetChangeListener)
         // #429 device leg 2: a change-flicker mitigation on hosts
         // that run a SimpleItemAnimator at attach (the
@@ -215,6 +228,9 @@ CollectionsAdapter : RecyclerView.Adapter<CollectionHolder>() {
 
     override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
         prefsUtil.removeListener(testnetChangeListener)
+        if (attachedRecyclerView === recyclerView) {
+            attachedRecyclerView = null
+        }
         super.onDetachedFromRecyclerView(recyclerView)
     }
 

@@ -201,6 +201,31 @@ class CollectionDragReorderPolishTest {
         layout(home.list)
     }
 
+    private fun adapter(home: Home): com.samourai.sentinel.ui.adapters.CollectionsAdapter =
+        home.list.adapter as com.samourai.sentinel.ui.adapters.CollectionsAdapter
+
+    private fun holderAt(home: Home, position: Int): com.samourai.sentinel.ui.adapters.CollectionsAdapter.CollectionHolder =
+        holder(home, position) as com.samourai.sentinel.ui.adapters.CollectionsAdapter.CollectionHolder
+
+    private fun assertAtRest(view: View, label: String) {
+        assertEquals(label + " scaleX", 1f, view.scaleX, 0f)
+        assertEquals(label + " scaleY", 1f, view.scaleY, 0f)
+        assertEquals(label + " translationZ", 0f, view.translationZ, 0f)
+        assertNull(label + " lift tag", view.getTag(R.id.collection_row_drag_background))
+        assertTrue(label + " background " + view.background, view.background is android.graphics.drawable.RippleDrawable)
+    }
+
+    private fun assertLifted(view: View, label: String) {
+        assertTrue(label + " scaleX " + view.scaleX, view.scaleX > 1f)
+        assertTrue(label + " translationZ " + view.translationZ, view.translationZ > 0f)
+        assertNotNull(label + " lift tag", view.getTag(R.id.collection_row_drag_background))
+        assertFalse(label + " background " + view.background, view.background is android.graphics.drawable.RippleDrawable)
+    }
+
+    private fun idleAnimations() {
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(200))
+    }
+
     @Test
     fun pickupLiftsTheRowAsACardAndDropRestoresIt() {
         val home = launchHome()
@@ -272,5 +297,148 @@ class CollectionDragReorderPolishTest {
         pickUp(home, 0)
         move(home, 0, 1)
         assertEquals(HapticFeedbackConstants.CLOCK_TICK, shadowOf(home.list).lastHapticFeedbackPerformed())
+    }
+
+    @Test
+    fun recyclingALiftedRowPutsItBackToRestAndClearsTheHostTag() {
+        val home = launchHome()
+        val h = pickUp(home, 0)
+        idleAnimations()
+        assertLifted(h.itemView, "picked up")
+        assertTrue(home.list.getTag(R.id.collection_row_drag_background) === h.itemView)
+
+        adapter(home).onViewRecycled(h as com.samourai.sentinel.ui.adapters.CollectionsAdapter.CollectionHolder)
+
+        assertAtRest(h.itemView, "recycled")
+        assertEquals(0f, h.itemView.elevation, 0f)
+        assertNull("host active-drag tag", home.list.getTag(R.id.collection_row_drag_background))
+    }
+
+    @Test
+    fun rebindingResetsAStaleLiftedRowButKeepsTheDraggedRowLifted() {
+        val home = launchHome()
+        val dragged = pickUp(home, 0)
+        idleAnimations()
+        val stale = holderAt(home, 1)
+        // A row left wearing the lift from an earlier drag that never reset.
+        stale.view.setTag(R.id.collection_row_drag_background, true)
+        stale.view.scaleX = 1.02f
+        stale.view.scaleY = 1.02f
+        stale.view.translationZ = 8f
+        stale.view.background = androidx.core.content.ContextCompat.getDrawable(
+            home.activity, R.drawable.collection_row_dragging_bg
+        )
+
+        adapter(home).onBindViewHolder(stale, 1)
+        assertAtRest(stale.view, "stale rebound")
+
+        // A repository emission rebinds the row still being dragged.
+        adapter(home).onBindViewHolder(
+            dragged as com.samourai.sentinel.ui.adapters.CollectionsAdapter.CollectionHolder,
+            dragged.bindingAdapterPosition
+        )
+        assertLifted(dragged.itemView, "active rebound")
+        assertTrue(home.list.getTag(R.id.collection_row_drag_background) === dragged.itemView)
+    }
+
+    @Test
+    fun supersededDropLeavesTheNewerDragBaselineAlone() {
+        val home = launchHome()
+        val before = order()
+        val first = pickUp(home, 0)
+        move(home, 0, 1)
+        home.callback.onSelectedChanged(null, ItemTouchHelper.ACTION_STATE_IDLE)
+        // Another row is grabbed while the first drop is still settling.
+        val second = pickUp(home, 2)
+        assertAtRest(first.itemView, "superseded row")
+
+        // The first drop's clearView arrives late.
+        home.callback.clearView(home.list, first)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull("hint before the newer drag settles", movedHint(home))
+
+        release(home, second)
+        assertFalse(before == order())
+        assertEquals(home.activity.getString(R.string.collection_moved_hint), hintText(home))
+    }
+
+    @Test
+    fun regrabbingTheSameRowDuringSettleStillConfirmsTheSavedMove() {
+        val home = launchHome()
+        val before = order()
+        val h = pickUp(home, 0)
+        move(home, 0, 1)
+        home.callback.onSelectedChanged(null, ItemTouchHelper.ACTION_STATE_IDLE)
+        // Same row grabbed again mid-recover: ItemTouchHelper never calls
+        // clearView for the first drag.
+        home.callback.onSelectedChanged(h, ItemTouchHelper.ACTION_STATE_DRAG)
+        release(home, h)
+        assertFalse(before == order())
+        assertEquals(home.activity.getString(R.string.collection_moved_hint), hintText(home))
+    }
+
+    @Test
+    fun regrabbingAnotherRowDuringSettleStillConfirmsTheSavedMove() {
+        val home = launchHome()
+        val before = order()
+        pickUp(home, 0)
+        move(home, 0, 1)
+        home.callback.onSelectedChanged(null, ItemTouchHelper.ACTION_STATE_IDLE)
+        val other = pickUp(home, 2)
+        release(home, other)
+        assertFalse(before == order())
+        assertEquals(home.activity.getString(R.string.collection_moved_hint), hintText(home))
+    }
+
+    @Test
+    fun regrabSequenceThatEndsBackAtTheStartShowsNoHint() {
+        val home = launchHome()
+        val before = order()
+        val h = pickUp(home, 0)
+        move(home, 0, 1)
+        home.callback.onSelectedChanged(null, ItemTouchHelper.ACTION_STATE_IDLE)
+        home.callback.onSelectedChanged(h, ItemTouchHelper.ACTION_STATE_DRAG)
+        move(home, 1, 0)
+        release(home, h)
+        assertEquals(before, order())
+        assertNull(movedHint(home))
+    }
+
+    @Test
+    fun collectionAddedMidDragWithoutAReorderShowsNoHint() {
+        val home = launchHome()
+        val before = order()
+        val h = pickUp(home, 0)
+        repository.addNew(PubKeyCollection(collectionLabel = "Collection added"))
+        release(home, h)
+        assertEquals(before + "Collection added", order())
+        assertNull(movedHint(home))
+    }
+
+    @Test
+    fun realReorderStillConfirmsWhenACollectionIsAddedMidDrag() {
+        val home = launchHome()
+        val h = pickUp(home, 0)
+        move(home, 0, 1)
+        repository.addNew(PubKeyCollection(collectionLabel = "Collection added"))
+        release(home, h)
+        assertEquals(home.activity.getString(R.string.collection_moved_hint), hintText(home))
+    }
+
+    @Test
+    fun outOfRangeCrossingMovesNothingAndDoesNotTick() {
+        val home = launchHome()
+        val before = order()
+        val dragged = pickUp(home, 0)
+        val target = holder(home, 1)
+        // The target's position went stale (as after a concurrent delete).
+        RecyclerView.ViewHolder::class.java.getDeclaredField("mPosition").apply {
+            isAccessible = true
+            setInt(target, 7)
+        }
+        assertEquals(7, target.bindingAdapterPosition)
+        assertFalse(home.callback.onMove(home.list, dragged, target))
+        assertEquals(before, order())
+        assertEquals(-1, shadowOf(home.list).lastHapticFeedbackPerformed())
     }
 }

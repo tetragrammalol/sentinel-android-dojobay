@@ -879,10 +879,12 @@ class HomeActivity : SentinelActivity() {
                 viewHolder: RecyclerView.ViewHolder
             ) {
                 super.clearView(recyclerView, viewHolder)
-                // A quick re-grab can start the next drag before this
-                // clearView runs; that newer drag owns dragStartOrder, so
-                // only the drag that is still active (or already settled)
-                // consumes it here.
+                // A quick re-grab of another row can start the next drag
+                // before this clearView runs. The unconfirmed baseline
+                // belongs to the whole re-grab sequence, so a clearView for
+                // a row that a newer drag has replaced leaves it alone;
+                // only the drag that is still the active one (or already
+                // settled, with no newer drag) consumes it here.
                 val active = activeDragView
                 val superseded = active != null && active !== viewHolder.itemView
                 resetCollectionRowLift(viewHolder.itemView)
@@ -891,7 +893,7 @@ class HomeActivity : SentinelActivity() {
                 }
                 val startOrder = dragStartOrder
                 dragStartOrder = null
-                if (startOrder != null && collectionOrder() != startOrder) {
+                if (startOrder != null && dragChangedOrder(startOrder, collectionOrder())) {
                     showCollectionMovedHint()
                 }
             }
@@ -919,10 +921,19 @@ class HomeActivity : SentinelActivity() {
                 if (dragStartOrder == null) {
                     dragStartOrder = collectionOrder()
                 }
-                // Bounds race guard: repository.move() re-checks under the
-                // monitor and no-ops out-of-range, so positions shrunk by a
-                // concurrent delete can never corrupt the list. A no-op move
-                // reports false so ItemTouchHelper snaps the row back.
+                // Bounds race guard: repository.move() and moveItem() both
+                // silently ignore out-of-range indices, so positions shrunk
+                // by a concurrent delete can never corrupt the list. Check
+                // both lists first and report false for an out-of-range
+                // crossing, so nothing moves, no tick plays, and
+                // ItemTouchHelper snaps the row back.
+                val count = minOf(
+                    model.repository.collectionsSnapshot().size,
+                    collectionsAdapter.itemCount
+                )
+                if (from >= count || to >= count) {
+                    return false
+                }
                 model.repository.move(from, to)
                 collectionsAdapter.moveItem(from, to)
                 // Light tick each time the row crosses into a new slot.
@@ -943,7 +954,8 @@ class HomeActivity : SentinelActivity() {
 
     // Lifted row while a collection is dragged. activeDragView is the row
     // currently wearing the lift; dragStartOrder is the collection id order
-    // at pickup, compared on drop to decide whether anything moved.
+    // at the first pickup of an unconfirmed drag sequence, compared on the
+    // final drop to decide whether anything moved.
     private var activeDragView: View? = null
     private var dragStartOrder: List<String>? = null
 
@@ -956,12 +968,35 @@ class HomeActivity : SentinelActivity() {
     private fun collectionOrder(): List<String> =
         model.repository.collectionsSnapshot().map { it.id }
 
+    // Did the drag sequence itself reorder the collections? A plain list
+    // comparison would also react to a repository change that landed
+    // mid-drag (a sync, add, or delete from another path). Compare only
+    // the collections present both at pickup and at drop, in their
+    // relative order: additions and removals alone keep that order, while
+    // a drag crossing moves one collection past another and changes it.
+    private fun dragChangedOrder(start: List<String>, end: List<String>): Boolean {
+        if (start == end) {
+            return false
+        }
+        val startIds = start.toHashSet()
+        val endIds = end.toHashSet()
+        return start.filter { it in endIds } != end.filter { it in startIds }
+    }
+
     private fun liftCollectionRow(view: View) {
         // A previous drag whose clearView has not run yet (quick re-grab)
         // is put back to rest first so no row keeps a stale lift.
         activeDragView?.let { if (it !== view) resetCollectionRowLift(it) }
         activeDragView = view
-        dragStartOrder = collectionOrder()
+        // Keep the earliest unconfirmed baseline. A quick re-grab during
+        // the previous drop's recover animation can skip that drop's
+        // clearView entirely (ItemTouchHelper drops an overridden recover
+        // animation), so a baseline still set here belongs to a drag whose
+        // result was never confirmed. The final settle then compares
+        // against the order from before the whole re-grab sequence.
+        if (dragStartOrder == null) {
+            dragStartOrder = collectionOrder()
+        }
         view.setTag(R.id.collection_row_drag_background, true)
         (view.parent as? RecyclerView)?.setTag(R.id.collection_row_drag_background, view)
         view.animate().cancel()

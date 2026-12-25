@@ -1,6 +1,9 @@
 package com.samourai.sentinel.ui.settings
 
 import com.samourai.sentinel.core.dojoErrorEnvelope
+import com.samourai.sentinel.data.AddressTypes
+import com.samourai.sentinel.data.PubKeyModel
+import com.samourai.wallet.util.XPUB
 import kotlinx.coroutines.CancellationException
 import java.io.IOException
 
@@ -103,4 +106,34 @@ internal fun retryFailureNote(failures: Collection<PathFailure>): String {
         parts += if (notSent == 1) "1 was not sent" else "$notSent were not sent"
     }
     return parts.joinToString(", ")
+}
+
+/**
+ * #843: the registration-eligibility rule, shared by the Network
+ * screen's burst, its retry's still-present set, and the backup
+ * import's registration loop.
+ *
+ * A loose address ([AddressTypes.ADDRESS]) is not a derivation path and
+ * can never register through POST /xpub - it is left out instead of
+ * being sent and reported as a permanent failure. An xpub that decodes
+ * to a different network than [appIsTestnet] cannot register on this
+ * network's Dojo, so it is left out the same way - out of the count
+ * rather than counted as a rejected path. A key that fails to decode
+ * stays in: it is sent and can surface as a real failure rather than
+ * disappearing silently.
+ */
+internal fun registrationPathFor(pub: PubKeyModel, appIsTestnet: Boolean): DerivationPathRef? {
+    if (pub.type == AddressTypes.ADDRESS) return null
+    val purpose = "bip${pub.getPurpose()}"
+    return try {
+        val decoded = XPUB(pub.pubKey)
+        decoded.decode()
+        if (decoded.isTestnet() == appIsTestnet) {
+            DerivationPathRef(pub.pubKey, purpose)
+        } else {
+            null
+        }
+    } catch (_: Exception) {
+        DerivationPathRef(pub.pubKey, purpose)
+    }
 }

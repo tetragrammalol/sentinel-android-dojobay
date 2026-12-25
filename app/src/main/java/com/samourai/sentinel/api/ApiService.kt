@@ -552,7 +552,10 @@ open class ApiService {
 
         val formBody = FormBody.Builder()
             .add("xpub", pubKey)
-            .add("segwit", segwitValue)
+            // #843: an empty segwit value means BIP44. Dojo's
+            // validateArgsPostXpub rejects a present-but-empty field
+            // with HTTP 400, so BIP44 omits the field entirely.
+            .apply { if (segwitValue.isNotEmpty()) add("segwit", segwitValue) }
             .add("type", "restore")
             .build()
         val request = Request.Builder()
@@ -596,7 +599,11 @@ open class ApiService {
                     // A loose address is tracked without a derivation scheme;
                     // sending one would have Dojo treat it as an HD account.
                     if (addressType != null && addressType != AddressTypes.ADDRESS) {
-                        add("segwit", dojoSegwitParam(pubKey, addressType))
+                        // #843: same rule as importXpub - an empty param
+                        // means BIP44 and must omit the field, not send it
+                        // empty (Dojo's validateArgsPostXpub rejects it).
+                        dojoSegwitParam(pubKey, addressType).takeIf { it.isNotEmpty() }
+                            ?.let { add("segwit", it) }
                     }
                 }
                 .build()
@@ -619,7 +626,8 @@ open class ApiService {
      * rescan into a re-derivation under a different scheme.
      *
      * Dojo lowercases the value and treats anything that is not "bip49" or
-     * "bip84" as BIP44, which is why BIP44 is sent as an empty string.
+     * "bip84" as BIP44. #843: BIP44 omits the field entirely -
+     * Dojo rejects a present-but-empty value with HTTP 400.
      */
     private fun dojoSegwitParam(pubKey: String, addressType: AddressTypes): String {
         val xpub = XPUB(pubKey)

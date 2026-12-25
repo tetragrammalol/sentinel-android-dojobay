@@ -326,7 +326,12 @@ class ImportBackUpActivity : SentinelActivity() {
         var imported = 0
         var failed = 0
         val toRegister = pubs ?: ArrayList(repository.collectionsSnapshot()).flatMap { it.pubs }
-        toRegister.forEach { pub ->
+        // #843: same eligibility rule as the Network screen's burst -
+        // loose addresses and cross-network xpubs are never sent, so
+        // they are not reported as failed registrations either.
+        toRegister
+            .filter { registrationPathFor(it, SentinelState.isTestNet()) != null }
+            .forEach { pub ->
             try {
                 apiService.importXpub(pub.pubKey, "bip${pub.getPurpose()}")
                 imported++

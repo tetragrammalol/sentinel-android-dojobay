@@ -1,7 +1,11 @@
 package com.samourai.sentinel.ui.settings
 
+import com.samourai.sentinel.data.AddressTypes
+import com.samourai.sentinel.data.PubKeyModel
+import com.samourai.wallet.util.XPUB
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -135,5 +139,55 @@ class PathRegistrationTest {
             )
         )
         assertEquals("Dojo rejected 2", note)
+    }
+
+    // #843: which pubs are registration-eligible at all. Keys are built
+    // at runtime so no xpub literal lands in the tree.
+
+    private fun mainnetXpub(): String = XPUB.makeXPUB(
+        XPUB.MAGIC_XPUB, 0.toByte(), 0, 0,
+        ByteArray(32) { it.toByte() },
+        ByteArray(33) { if (it == 0) 0x02 else 0x01 },
+    )
+
+    private fun testnetXpub(): String = XPUB.makeXPUB(
+        XPUB.MAGIC_TPUB, 0.toByte(), 0, 0,
+        ByteArray(32) { it.toByte() },
+        ByteArray(33) { if (it == 0) 0x02 else 0x01 },
+    )
+
+    private fun key(pubKey: String, type: AddressTypes? = AddressTypes.BIP44) =
+        PubKeyModel(pubKey, "label", type)
+
+    @Test
+    fun `a same-network xpub is an eligible path`() {
+        val ref = registrationPathFor(key(mainnetXpub()), appIsTestnet = false)
+        assertNotNull(ref)
+        assertEquals("bip44", ref?.purpose)
+    }
+
+    @Test
+    fun `a cross-network xpub is out of the burst and the count`() {
+        assertNull(registrationPathFor(key(testnetXpub()), appIsTestnet = false))
+        assertNull(registrationPathFor(key(mainnetXpub()), appIsTestnet = true))
+    }
+
+    @Test
+    fun `a loose address is never a registration path`() {
+        // The rule keys off the model's own type flag, so whatever
+        // string a loose-address entry carries - even an xpub - stays out.
+        assertNull(
+            registrationPathFor(
+                key(testnetXpub(), AddressTypes.ADDRESS),
+                appIsTestnet = false,
+            )
+        )
+    }
+
+    @Test
+    fun `an xpub that fails to decode stays in and can fail loudly`() {
+        val ref = registrationPathFor(key("corrupted-key-not-base58"), appIsTestnet = false)
+        assertNotNull(ref)
+        assertEquals("bip44", ref?.purpose)
     }
 }

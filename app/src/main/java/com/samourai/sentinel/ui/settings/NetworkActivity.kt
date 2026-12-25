@@ -349,8 +349,13 @@ class NetworkActivity : SentinelActivity() {
 
                 repository.collectionsSnapshot().forEach { collection ->
                     collection.pubs.forEach { pub ->
-                        val purpose = "bip${pub.getPurpose()}"
-                        toImport.add(DerivationPathRef(pub.pubKey, purpose))
+                        // #843: only paths that can register on this
+                        // network's Dojo enter the burst - loose addresses
+                        // are not derivation paths, and a cross-network
+                        // xpub cannot register here. They stay out of the
+                        // count instead of failing every round.
+                        registrationPathFor(pub, SentinelState.isTestNet())
+                            ?.let { toImport.add(it) }
                     }
                 }
 
@@ -443,7 +448,9 @@ class NetworkActivity : SentinelActivity() {
         val present = HashSet<DerivationPathRef>()
         repository.collectionsSnapshot().forEach { collection ->
             collection.pubs.forEach { pub ->
-                present.add(DerivationPathRef(pub.pubKey, "bip${pub.getPurpose()}"))
+                // #843: same eligibility rule as the initial burst.
+                registrationPathFor(pub, SentinelState.isTestNet())
+                    ?.let { present.add(it) }
             }
         }
         return present

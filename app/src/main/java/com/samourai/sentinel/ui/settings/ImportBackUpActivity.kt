@@ -262,24 +262,49 @@ class ImportBackUpActivity : SentinelActivity() {
         // soon as the user edits it. This field also takes Sentinel backup
         // passwords the user chose, so it is never reshaped as they type.
         binding.importPasswordInputLayout.enableRevealToggle(binding.importPasswordInput)
-        binding.importPasswordInputLayout.enablePasteAction(binding.importPasswordInput)
+        // The paste icon reads the clipboard itself. A backup on the
+        // clipboard goes straight to the backup box with its true length,
+        // before the icon's sensitive paste cap and before the field's
+        // length filter, so an oversized backup is reported too large.
+        binding.importPasswordInputLayout.enablePasteAction(binding.importPasswordInput) { clipped ->
+            if (looksLikeBackupEnvelope(clipped)) {
+                rerouteBackupFromPasswordField(clipped)
+                true
+            } else {
+                false
+            }
+        }
         // The field is single line, and Android caps a single line
         // EditText at 5000 characters unless a length is set. A current
         // backup is usually longer, so a backup pasted here was cut to
-        // 5000 characters and then reported damaged. Raise the cap to
-        // the backup intake cap, so any backup the Paste button accepts
-        // reaches the guard whole. This runs after the reveal toggle,
-        // which sets the input type.
-        binding.importPasswordInput.filters =
-            arrayOf<InputFilter>(InputFilter.LengthFilter(ImportLimits.BACKUP_MAX_BYTES))
+        // 5000 characters and then reported damaged. The field keeps that
+        // small cap, so large text can never sit in it. A filter placed
+        // before the length filter sees the full inserted text first:
+        // when a system paste, the keyboard clipboard or setText inserts
+        // a backup, it is kept out of the field and moved to the backup
+        // box whole. This runs after the reveal toggle, which sets the
+        // input type.
+        binding.importPasswordInput.filters = arrayOf<InputFilter>(
+            InputFilter { source, start, end, _, _, _ ->
+                val inserted = source.subSequence(start, end)
+                if (inserted.isNotEmpty() && looksLikeBackupEnvelope(inserted.toString())) {
+                    // Filters run inside the text change, so the move is
+                    // posted until that change has finished.
+                    val backup = inserted.toString()
+                    binding.importPasswordInput.post {
+                        if (!isDestroyed && !isFinishing) rerouteBackupFromPasswordField(backup)
+                    }
+                    ""
+                } else {
+                    null
+                }
+            },
+            InputFilter.LengthFilter(PASSWORD_FIELD_MAX_CHARS),
+        )
         binding.importPasswordInput.addTextChangedListener(afterTextChanged = {
             val typed = binding.importPasswordInput.text?.toString().orEmpty()
             if (!passwordGuardMoving && looksLikeBackupEnvelope(typed)) {
-                passwordGuardMoving = true
-                binding.importPasswordInput.setText("")
-                passwordGuardMoving = false
-                binding.importPasswordInputLayout.error = null
-                deliverImportPayload(stripBackupEnvelopeEdges(typed), fromPasswordField = true)
+                rerouteBackupFromPasswordField(typed)
             } else {
                 binding.importPasswordInputLayout.error = null
             }
@@ -1152,6 +1177,22 @@ class ImportBackUpActivity : SentinelActivity() {
     }
 
     /**
+     * Moves backup shaped text that reached the password field, or was
+     * about to, to the backup box. The field is cleared first, including
+     * any password already typed there. The text keeps its true length,
+     * so intake reports a backup over the intake cap as too large. A
+     * candidate that fails validation does not unload a loaded backup.
+     * Nothing here logs.
+     */
+    private fun rerouteBackupFromPasswordField(text: String) {
+        passwordGuardMoving = true
+        binding.importPasswordInput.setText("")
+        passwordGuardMoving = false
+        binding.importPasswordInputLayout.error = null
+        deliverImportPayload(stripBackupEnvelopeEdges(text), fromPasswordField = true)
+    }
+
+    /**
      * Validates backup payloads
      * Method uses coroutines to parse json
      */
@@ -1879,5 +1920,9 @@ class ImportBackUpActivity : SentinelActivity() {
         private const val STATE_OFFER_PIN = "restore_offer_pin"
         private const val STATE_PIN_NOTICE = "restore_pin_notice"
         private const val STATE_HOLD_IMPORT_CHROME = "restore_pin_hold_import_chrome"
+
+        // Android's own cap for a single line EditText. The password
+        // field keeps it, so large text never sits in the field.
+        private const val PASSWORD_FIELD_MAX_CHARS = 5000
     }
 }

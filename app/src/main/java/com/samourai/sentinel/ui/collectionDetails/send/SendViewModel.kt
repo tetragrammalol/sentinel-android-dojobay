@@ -249,6 +249,14 @@ class SendViewModel : ViewModel() {
      */
     private var lastOfferSequence: Long? = null
 
+    /**
+     * #844: the last coordinator sequence the open form reacted to,
+     * per collection. A terminal SYNCED with a new sequence is the
+     * evidence-changing moment for the picked own destination or the
+     * reuse card; equal phases are not a skip (see [lastOfferSequence]).
+     */
+    private val lastFormSequences = HashMap<String, Long>()
+
     private val _minerFee = MutableLiveData("")
     val minerFee: LiveData<String> = _minerFee
 
@@ -1764,11 +1772,19 @@ class SendViewModel : ViewModel() {
             prepareSpend()
             return
         }
+        // #844: a pick is a view trigger. When the keys are not proven
+        // synced within the freshness window, ask the coordinator for
+        // this collection alone - never a full round, never a block -
+        // so the walk below judges evidence the Dojo just proved. The
+        // terminal SYNCED lands in [wakeFormFreshness].
+        val pubKeys = (historyKeys.map { it.second } + pub.pubKey).distinct()
+        if (dojoPaired() && !collectionFreshWithin(pubKeys)) {
+            inbound.request(listOf(collectionId))
+        }
         ownDestinationJob = viewModelScope.launch(Dispatchers.Default) {
             // #729: what the walk can know is what the keys last synced.
             // Read before the walk starts and again once it is done, so a
             // round that begins mid-walk still counts.
-            val pubKeys = (historyKeys.map { it.second } + pub.pubKey).distinct()
             val stateBefore = walkFreshnessState(pubKeys)
             val (walk, verified) = walkOwnFresh(pub, start, historyKeys, exclude, activeIsTestnet)
             val state = worseFreshness(stateBefore, walkFreshnessState(pubKeys))
@@ -1800,11 +1816,15 @@ class SendViewModel : ViewModel() {
                         address = found.address
                         destinationWalkedIndex = found.index
                         lastConfirmedFromSwap = fromSwap
+                        // #844: every verified pick holds a walk record, so a
+                        // terminal SYNCED for this collection can re-check the
+                        // address in place ([wakeFormFreshness]); a pick that
+                        // was already CONFIRMED just starts with no note.
+                        ownWalkRecord = OwnWalkRecord(
+                            generation, collectionId, pub, found.address, start,
+                            historyKeys, exclude, pubKeys,
+                        )
                         if (state != FreshnessState.CONFIRMED) {
-                            ownWalkRecord = OwnWalkRecord(
-                                generation, collectionId, pub, found.address, start,
-                                historyKeys, exclude, pubKeys,
-                            )
                             _destinationFreshness.value = freshnessNoteFor(
                                 state, collection?.collectionLabel.orEmpty(),
                                 lastGoodSyncOf(pubKeys),
@@ -2064,7 +2084,10 @@ class SendViewModel : ViewModel() {
                 when {
                     after != FreshnessState.CONFIRMED ->
                         _destinationFreshness.value = freshnessNoteFor(after, label, lastSync)
-                    same -> clearOwnFreshness()
+                    // #844: the re-walk landed on the very address in To, so
+                    // the note clears - but the record stays armed for the
+                    // next terminal SYNCED ([wakeFormFreshness]).
+                    same -> _destinationFreshness.value = null
                     else -> _destinationFreshness.value =
                         freshnessNoteFor(FreshnessState.CHANGED, label, lastSync)
                 }
@@ -2133,6 +2156,34 @@ class SendViewModel : ViewModel() {
     }
 
     /**
+     * #844: an inbound refresh finished for a collection this open
+     * form has an opinion about - the picked own destination's walk
+     * record, or the reuse card's target. A terminal SYNCED with a
+     * new sequence re-reads that opinion in place through
+     * [refreshFreshnessNotes]. QUEUED, SYNCING and FAILED changed no
+     * evidence, so they are skipped. The refreshes this reacts to are
+     * push- and view-triggered coordinator rounds, which never post to
+     * [SyncStateBus] - without this wake the form's freshness notes
+     * would wait for the next full sync round.
+     */
+    private fun wakeFormFreshness(
+        states: Map<String, InboundCollectionRefreshCoordinator.State>,
+    ) {
+        val record = ownWalkRecord
+        val cardTarget = _reusedAddress.value?.verdict?.target?.collectionId
+        val relevant = listOfNotNull(record?.collectionId, cardTarget).distinct()
+        var refresh = false
+        for (id in relevant) {
+            val state = states[id] ?: continue
+            if (state.phase != InboundCollectionRefreshCoordinator.Phase.SYNCED) continue
+            if (lastFormSequences[id] == state.sequence) continue
+            lastFormSequences[id] = state.sequence
+            refresh = true
+        }
+        if (refresh) refreshFreshnessNotes()
+    }
+
+    /**
      * #730: an inbound refresh of the reviewed offer's collection
      * moved. QUEUED and SYNCING suspend the review on the checking
      * note (the tables may be half-rewritten); a terminal phase
@@ -2144,6 +2195,9 @@ class SendViewModel : ViewModel() {
     private fun onInboundStates(
         states: Map<String, InboundCollectionRefreshCoordinator.State>,
     ) {
+        // #844: the wake runs with or without a review; the review
+        // path below keeps its own sequence discipline.
+        wakeFormFreshness(states)
         val offer = reviewedPsbt?.offer ?: return
         val state = states[offer.collectionId] ?: return
         if (state.sequence == lastOfferSequence) return

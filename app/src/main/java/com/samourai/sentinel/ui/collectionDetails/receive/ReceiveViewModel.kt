@@ -16,7 +16,9 @@ import com.samourai.sentinel.ui.collectionDetails.send.FreshnessState
 import com.samourai.sentinel.ui.collectionDetails.send.OwnAddressReservations
 import com.samourai.sentinel.ui.collectionDetails.send.RecentlyPaidOwnAddresses
 import com.samourai.sentinel.ui.collectionDetails.send.addressOfScript
+import com.samourai.sentinel.ui.collectionDetails.send.collectionFreshWithin
 import com.samourai.sentinel.ui.collectionDetails.send.currentFreshnessState
+import com.samourai.sentinel.ui.collectionDetails.send.lastGoodSyncOf
 import com.samourai.sentinel.ui.collectionDetails.send.worseFreshness
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -72,6 +74,15 @@ class ReceiveViewModel : ViewModel() {
     /** Last coordinator sequence this screen reacted to. Phase is not enough. */
     private var lastInboundSequence: Long? = null
 
+    /**
+     * #844: whether a Dojo is paired - the Send screen's own seam, so
+     * a test can say so without a pairing payload.
+     */
+    internal var dojoPaired: () -> Boolean = { SentinelState.isDojoEnabled() }
+
+    /** #844: a coordinator round this screen started itself is in flight. */
+    internal var selfRefresh = false
+
     @Volatile
     private var currentOfferAddress: String? = null
     private val offerReservation = OwnAddressReservations.register {
@@ -89,12 +100,23 @@ class ReceiveViewModel : ViewModel() {
                 val sequence = state?.sequence
                 if (sequence == lastInboundSequence) return@collect
                 lastInboundSequence = sequence
+                // #844: our own view-triggered round ended; from here the
+                // collector speaks about payments again.
+                if (state != null &&
+                    state.phase != InboundCollectionRefreshCoordinator.Phase.QUEUED &&
+                    state.phase != InboundCollectionRefreshCoordinator.Phase.SYNCING
+                ) {
+                    selfRefresh = false
+                }
                 if (!visible || state == null) return@collect
                 val phase = state.phase
                 requestOffer(
                     target = current,
-                    paymentChecking = phase == InboundCollectionRefreshCoordinator.Phase.QUEUED ||
-                        phase == InboundCollectionRefreshCoordinator.Phase.SYNCING,
+                    // #844: a refresh this screen asked for is not a
+                    // payment; it shows as a plain re-check.
+                    paymentChecking = !selfRefresh &&
+                        (phase == InboundCollectionRefreshCoordinator.Phase.QUEUED ||
+                            phase == InboundCollectionRefreshCoordinator.Phase.SYNCING),
                 )
             }
         }
@@ -103,6 +125,15 @@ class ReceiveViewModel : ViewModel() {
     internal fun requestOffer(collection: PubKeyCollection, pub: PubKeyModel) {
         pubKeyCollection = collection
         val next = Request(collection, pub)
+        // #844: a new selection is not this screen's own round; a
+        // flag left from the selection before must not relabel a
+        // later payment as a plain re-check. Asking again for the
+        // same selection, as a recreated view does, is not a new
+        // selection, so the screen's own round keeps its plain
+        // re-check label.
+        if (request?.selection != next.selection) {
+            selfRefresh = false
+        }
         request = next
         lastInboundSequence = inbound.states.value[collection.id]?.sequence
         offerJob?.cancel()
@@ -110,9 +141,17 @@ class ReceiveViewModel : ViewModel() {
         _offer.value = ReceiveOfferUpdate(
             next.selection,
             ++requestGeneration,
-            ReceiveOfferResolution.Waiting(FreshnessState.SYNCING),
+            ReceiveOfferResolution.Waiting(
+                FreshnessState.SYNCING,
+                lastGoodSyncOf(listOf(pub.pubKey)),
+            ),
+            // #844: a payment-driven round already running keeps its
+            // "Payment detected" label from the first emission.
+            paymentChecking = paymentRoundInFlight(collection.id),
         )
-        if (visible) requestOffer(next)
+        // #844: opening the screen is a view trigger for this collection.
+        requestRefreshIfStale(collection.id, pub.pubKey)
+        if (visible) requestOffer(next, paymentChecking = paymentRoundInFlight(collection.id))
     }
 
     internal fun setVisible(isVisible: Boolean) {
@@ -123,8 +162,46 @@ class ReceiveViewModel : ViewModel() {
             requestGeneration++
             return
         }
-        request?.let { requestOffer(it) }
+        request?.let {
+            // #844: returning to the screen re-triggers when stale.
+            requestRefreshIfStale(it.collection.id, it.pub.pubKey)
+            requestOffer(it, paymentChecking = paymentRoundInFlight(it.collection.id))
+        }
     }
+
+    /**
+     * #844: opening this screen (or returning to it) is a view trigger:
+     * when the selected key was not proven synced within the freshness
+     * window, ask the coordinator for this collection alone - never a
+     * full sync round, never a block. The states collector already
+     * re-walks the offer on the terminal SYNCED.
+     */
+    private fun requestRefreshIfStale(collectionId: String, pubKey: String) {
+        if (!dojoPaired()) return
+        if (collectionFreshWithin(listOf(pubKey))) return
+        // #844: a round already queued or syncing for this collection
+        // was started by a payment (or another screen), not by this
+        // one. Asking again coalesces into it, but it must keep the
+        // "Payment detected" label, so it is not marked as our own.
+        if (!roundInFlight(collectionId)) {
+            selfRefresh = true
+        }
+        inbound.request(listOf(collectionId))
+    }
+
+    /** #844: whether the coordinator has a round queued or syncing for [collectionId]. */
+    private fun roundInFlight(collectionId: String): Boolean {
+        val phase = inbound.states.value[collectionId]?.phase
+        return phase == InboundCollectionRefreshCoordinator.Phase.QUEUED ||
+            phase == InboundCollectionRefreshCoordinator.Phase.SYNCING
+    }
+
+    /**
+     * #844: whether a round in flight for [collectionId] is a payment's
+     * rather than one this screen started itself.
+     */
+    private fun paymentRoundInFlight(collectionId: String): Boolean =
+        !selfRefresh && roundInFlight(collectionId)
 
     private fun requestOffer(
         target: Request,
@@ -137,7 +214,10 @@ class ReceiveViewModel : ViewModel() {
         _offer.value = ReceiveOfferUpdate(
             target.selection,
             generation,
-            ReceiveOfferResolution.Waiting(FreshnessState.SYNCING),
+            ReceiveOfferResolution.Waiting(
+                FreshnessState.SYNCING,
+                lastGoodSyncOf(listOf(target.pub.pubKey)),
+            ),
             paymentChecking,
         )
         offerJob = viewModelScope.launch(Dispatchers.Default) {
@@ -185,7 +265,7 @@ class ReceiveViewModel : ViewModel() {
         val allPubKeys = (historyKeys.map { it.second } + target.pub.pubKey).distinct()
         val stateBeforeHistory = currentFreshnessState(allPubKeys)
         if (stateBeforeHistory != FreshnessState.CONFIRMED) {
-            return ReceiveOfferResolution.Waiting(stateBeforeHistory)
+            return ReceiveOfferResolution.Waiting(stateBeforeHistory, lastGoodSyncOf(allPubKeys))
         }
 
         val historyAddresses = HashSet<String>()
@@ -210,7 +290,7 @@ class ReceiveViewModel : ViewModel() {
             currentFreshnessState(allPubKeys),
         )
         if (beforeWalk != FreshnessState.CONFIRMED) {
-            return ReceiveOfferResolution.Waiting(beforeWalk)
+            return ReceiveOfferResolution.Waiting(beforeWalk, lastGoodSyncOf(allPubKeys))
         }
 
         val addressType = target.pub.type
@@ -221,7 +301,7 @@ class ReceiveViewModel : ViewModel() {
                 address in reserved || recentlyPaid(address)
             if (used) return ReceiveOfferResolution.NoneFresh
             if (currentFreshnessState(allPubKeys) != FreshnessState.CONFIRMED) {
-                return ReceiveOfferResolution.Waiting(currentFreshnessState(allPubKeys))
+                return ReceiveOfferResolution.Waiting(currentFreshnessState(allPubKeys), lastGoodSyncOf(allPubKeys))
             }
             return ReceiveOfferResolution.Ready(
                 VerifiedReceiveOffer(
@@ -247,7 +327,15 @@ class ReceiveViewModel : ViewModel() {
             isRecentlyPaid = recentlyPaid,
             freshnessBefore = beforeWalk,
             freshnessAfter = { currentFreshnessState(allPubKeys) },
-        )
+        ).let {
+            // #844: the walk's Waiting verdicts carry when the keys were
+            // last proven, so the screen can say so.
+            if (it is ReceiveOfferResolution.Waiting) {
+                it.copy(lastGoodSync = lastGoodSyncOf(allPubKeys))
+            } else {
+                it
+            }
+        }
     }
 
     override fun onCleared() {

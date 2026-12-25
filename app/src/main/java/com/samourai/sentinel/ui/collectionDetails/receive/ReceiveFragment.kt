@@ -48,6 +48,8 @@ import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.databinding.AdvancedReceiveFragmentBinding
 import com.samourai.sentinel.ui.SentinelActivity
+import com.samourai.sentinel.ui.collectionDetails.send.FreshnessNote
+import com.samourai.sentinel.ui.collectionDetails.send.freshnessNoteText
 import com.samourai.sentinel.ui.collectionDetails.send.pubIsCrossNetwork
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.utils.ZebraStripedAddress
@@ -74,6 +76,7 @@ class ReceiveFragment : Fragment() {
     private lateinit var toolbar: Toolbar
     private lateinit var receiveQR: ImageView
     private lateinit var receiveAddressText: TextView
+    private lateinit var receiveFreshnessNote: TextView
     private lateinit var btcEditText: EditText
     private lateinit var satEditText: EditText
     private lateinit var advancedButton: LinearLayout
@@ -115,6 +118,7 @@ class ReceiveFragment : Fragment() {
         toolbar = root.findViewById(R.id.toolbarReceive)
         receiveQR = root.findViewById(R.id.receiveQR)
         receiveAddressText = root.findViewById(R.id.receiveAddressText)
+        receiveFreshnessNote = root.findViewById(R.id.receiveFreshnessNote)
         pubKeyDropDown = root.findViewById(R.id.pubKeySelector)
         generalDropdown = root.findViewById(R.id.dropdown_menu)
         addressTypesSpinner = root.findViewById(R.id.address_type_spinner)
@@ -184,6 +188,20 @@ class ReceiveFragment : Fragment() {
             when (val display = receiveOfferDisplay(update, expected)) {
                 is ReceiveOfferDisplay.Ready -> renderOffer(display)
                 else -> clearDisplayedOffer(display)
+            }
+            // #844: while the offer cannot be confirmed, say when the
+            // evidence was last checked - the Send screen's freshness
+            // copy, verbatim.
+            val waiting = update?.takeIf { it.selection == expected }?.resolution
+                as? ReceiveOfferResolution.Waiting
+            if (waiting == null) {
+                receiveFreshnessNote.visibility = View.GONE
+            } else {
+                receiveFreshnessNote.text = freshnessNoteText(
+                    requireContext(),
+                    FreshnessNote(waiting.state, collection.collectionLabel, waiting.lastGoodSync),
+                )
+                receiveFreshnessNote.visibility = View.VISIBLE
             }
         }
         // #730: the collection arrives before attach (checkIntent),
@@ -255,6 +273,7 @@ class ReceiveFragment : Fragment() {
         }
         displayedOffer = null
         receiveQR.setImageDrawable(null)
+        receiveFreshnessNote.visibility = View.GONE
         receiveAddressText.text = when (display) {
             ReceiveOfferDisplay.Checking -> RECEIVE_CHECKING
             ReceiveOfferDisplay.PaymentChecking -> RECEIVE_PAYMENT_CHECKING

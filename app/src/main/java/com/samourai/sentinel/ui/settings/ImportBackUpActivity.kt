@@ -1177,7 +1177,11 @@ class ImportBackUpActivity : SentinelActivity() {
                 else -> null
             }
             val envelopeValid = when (candidateType) {
-                ImportType.SAMOURAI -> true
+                // Pairing envelopes skip BackupCodec. When one is moved
+                // out of the password field, check that its payload has
+                // the shape of pairing ciphertext, so an envelope-shaped
+                // password is refused and a loaded backup stays loaded.
+                ImportType.SAMOURAI -> !fromPasswordField || looksLikePairingCiphertext(json)
                 ImportType.SENTINEL, ImportType.SENTINEL_LEGACY -> try {
                     BackupCodec.validateEnvelope(json)
                     true

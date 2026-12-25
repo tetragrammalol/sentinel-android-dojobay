@@ -269,7 +269,7 @@ class ImportBackUpActivity : SentinelActivity() {
                 binding.importPasswordInput.setText("")
                 passwordGuardMoving = false
                 binding.importPasswordInputLayout.error = null
-                deliverImportPayload(typed, fromPasswordField = true)
+                deliverImportPayload(stripBackupEnvelopeEdges(typed), fromPasswordField = true)
             } else {
                 binding.importPasswordInputLayout.error = null
             }
@@ -1159,7 +1159,7 @@ class ImportBackUpActivity : SentinelActivity() {
             if (json == null) {
                 val damaged = looksLikeTruncatedBackup(string)
                 withContext(Dispatchers.Main) {
-                    disarmImportPayload()
+                    rejectImportCandidate(fromPasswordField)
                     showFloatingSnackBar(
                         binding.importPastePayloadBtn,
                         text = getString(
@@ -1188,13 +1188,13 @@ class ImportBackUpActivity : SentinelActivity() {
             }
             withContext(Dispatchers.Main) {
                 if (candidateType == null) {
-                    disarmImportPayload()
+                    rejectImportCandidate(fromPasswordField)
                     showFloatingSnackBar(
                         binding.importPastePayloadBtn,
                         text = getString(R.string.invalid_payload),
                     )
                 } else if (!envelopeValid) {
-                    disarmImportPayload()
+                    rejectImportCandidate(fromPasswordField)
                     showFloatingSnackBar(
                         binding.importPastePayloadBtn,
                         text = getString(R.string.backup_damaged_or_incomplete),
@@ -1251,7 +1251,11 @@ class ImportBackUpActivity : SentinelActivity() {
      * rejected or in-flight candidate never sits in the card.
      */
     private fun deliverImportPayload(text: String, fromPasswordField: Boolean = false) {
-        clearLoadedBackup()
+        // Text moved out of the password field is only a candidate: if it
+        // fails validation, a backup that was already loaded stays loaded
+        // (see rejectImportCandidate). Keep its card on screen meanwhile.
+        val keepLoaded = fromPasswordField && payloadObject != null
+        if (!keepLoaded) clearLoadedBackup()
         when (val intake = intakeImportPayload(text)) {
             ImportPayloadIntake.Ignore -> Unit
             ImportPayloadIntake.TooLarge ->
@@ -1260,6 +1264,18 @@ class ImportBackUpActivity : SentinelActivity() {
                 if (fromPasswordField) validatePayload(intake.text, fromPasswordField = true)
                 else validatePayload(intake.text)
         }
+    }
+
+    /**
+     * A candidate that failed validation. Paste, file pick and scan drop a
+     * previously armed payload (#81). Text rerouted from the password field
+     * can be an envelope-shaped password, so when a backup is already armed
+     * that candidate is refused without disarming the loaded backup. With
+     * nothing armed, the card is cleared as usual. Main thread only.
+     */
+    private fun rejectImportCandidate(fromPasswordField: Boolean) {
+        if (fromPasswordField && payloadObject != null) return
+        disarmImportPayload()
     }
 
     private fun clearLoadedBackup() {

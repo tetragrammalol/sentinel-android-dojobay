@@ -300,20 +300,48 @@ class ReceiveViewTriggeredRefreshTest {
     }
 
     @Test
-    fun `a returning selection drops a leftover self-round flag`() {
+    fun `asking again for the same selection keeps the screen's own round label`() {
         holdRefresh = true
         val vm = receiveViewModel()
         vm.dojoPaired = { true }
         vm.setVisible(true)
         vm.requestOffer(desktop(), receivePub())
         assertTrue("the open itself must have started a self round", vm.selfRefresh)
-        PubSyncHealth.markSynced("pub-key-a", System.currentTimeMillis(), incompleteHistory = false)
+        // A recreated view (rotation, returning from another screen)
+        // asks for the same collection and key again.
         vm.requestOffer(desktop(), receivePub())
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("the same selection keeps the screen's own round", vm.selfRefresh)
+        assertFalse("the screen's own round is a plain re-check", vm.offer.value?.paymentChecking == true)
+        assertTrue("the address stays hidden while waiting", vm.offer.value?.resolution is ReceiveOfferResolution.Waiting)
+        assertEquals(
+            ReceiveOfferDisplay.Checking,
+            receiveOfferDisplay(vm.offer.value, ReceiveOfferSelection("desktop", "pub-key-a")),
+        )
+        releaseHeldRound()
+    }
+
+    @Test
+    fun `a different selection drops a leftover self-round flag and keeps the payment label`() {
+        holdRefresh = true
+        val vm = receiveViewModel()
+        vm.dojoPaired = { true }
+        vm.setVisible(true)
+        vm.requestOffer(desktop(), receivePub())
+        assertTrue("the open itself must have started a self round", vm.selfRefresh)
+        // A payment-driven round is held mid-refresh on another collection.
+        val mobilePub = PubKeyModel(pubKey = "pub-key-b", label = "Mobile key", type = AddressTypes.BIP84, account_index = 0)
+        val mobile = PubKeyCollection(collectionLabel = "Mobile", id = "mobile", pubs = arrayListOf(mobilePub))
+        coordinator().request(listOf("mobile"))
+        assertEquals(InboundCollectionRefreshCoordinator.Phase.SYNCING, coordinator().states.value["mobile"]?.phase)
+        vm.requestOffer(mobile, mobilePub)
+        shadowOf(Looper.getMainLooper()).idle()
         assertFalse("a new selection is not this screen's own round", vm.selfRefresh)
-        // release the held round on the way out: the terminal
-        // SYNCED lands after both assertions, in this same stack,
-        // and tearDown clears the ViewModel
-        holdRefresh = false
-        refreshGate.complete(Unit)
+        assertTrue("the other collection's payment round keeps its label", vm.offer.value?.paymentChecking == true)
+        assertEquals(
+            ReceiveOfferDisplay.PaymentChecking,
+            receiveOfferDisplay(vm.offer.value, ReceiveOfferSelection("mobile", "pub-key-b")),
+        )
+        releaseHeldRound()
     }
 }

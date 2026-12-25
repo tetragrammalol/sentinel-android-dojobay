@@ -125,11 +125,16 @@ class ReceiveViewModel : ViewModel() {
     internal fun requestOffer(collection: PubKeyCollection, pub: PubKeyModel) {
         pubKeyCollection = collection
         val next = Request(collection, pub)
-        request = next
         // #844: a new selection is not this screen's own round; a
         // flag left from the selection before must not relabel a
-        // later payment as a plain re-check.
-        selfRefresh = false
+        // later payment as a plain re-check. Asking again for the
+        // same selection, as a recreated view does, is not a new
+        // selection, so the screen's own round keeps its plain
+        // re-check label.
+        if (request?.selection != next.selection) {
+            selfRefresh = false
+        }
+        request = next
         lastInboundSequence = inbound.states.value[collection.id]?.sequence
         offerJob?.cancel()
         currentOfferAddress = null

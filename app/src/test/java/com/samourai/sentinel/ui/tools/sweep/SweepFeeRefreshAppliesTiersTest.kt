@@ -102,6 +102,7 @@ class SweepFeeRefreshAppliesTiersTest {
             )
         }
         prefs = org.koin.java.KoinJavaComponent.get(PrefsUtil::class.java)
+        SweepKeyHolder.clearAll()
         prefs.clearAll()
         prefs.testnet = false
         prefs.enableTor = false
@@ -112,6 +113,7 @@ class SweepFeeRefreshAppliesTiersTest {
     @After
     fun tearDown() {
         release.countDown()
+        SweepKeyHolder.clearAll()
         activity?.finish()
         activity = null
         setPairing(null)
@@ -312,6 +314,8 @@ class SweepFeeRefreshAppliesTiersTest {
             addr = RECEIVE_ADDRESS
             confirmations = 3
         }
+        val session = "fee-refresh-preview"
+        SweepKeyHolder.put(session, "11".repeat(32))
         val preview = PreviewBottomSheet().apply {
             arguments = Bundle().apply {
                 putString("sweep_preview_arg_label", "My Wallet")
@@ -322,7 +326,7 @@ class SweepFeeRefreshAppliesTiersTest {
                 )
                 putString("sweep_preview_arg_utxos", Gson().toJson(listOf(utxo)))
                 putString("sweep_preview_arg_bip", "SEGWIT_NATIVE")
-                putString("sweep_preview_arg_wif", "11".repeat(32))
+                putString(ARG_SESSION, session)
             }
         }
         preview.show(host.supportFragmentManager, "preview")

@@ -35,7 +35,8 @@ RUN set -eux; \
     apt-get install -y curl unzip; \
     rm -rf /var/lib/apt/lists/*
 
-# Temurin JDK 21.0.8+9, the version CI uses.
+# Temurin JDK 21.0.8+9, pinned by sha256 for release builds.
+# GitHub Actions CI uses Azul Zulu 21 (21.0.13+1.2).
 ARG JDK_URL=https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.8%2B9/OpenJDK21U-jdk_x64_linux_hotspot_21.0.8_9.tar.gz
 ARG JDK_SHA256=f2dc5418092c43003db8f9005c4a286e1c0104fea96ccdd49e8ebd037cac9219
 

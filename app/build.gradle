@@ -295,6 +295,12 @@ def logcatGates = files(
 )
 tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
     inputs.files(logcatGates)
+    // Robolectric fetches its android-all jars at test time. Maven Central
+    // rate-limits shared GitHub runner IPs (HTTP 429); CI can pass a mirror.
+    def robolectricRepoUrl = findProperty("sentinel.robolectricRepoUrl")
+    if (robolectricRepoUrl) {
+        systemProperty "robolectric.dependency.repo.url", robolectricRepoUrl
+    }
 }
 
 dependencies {

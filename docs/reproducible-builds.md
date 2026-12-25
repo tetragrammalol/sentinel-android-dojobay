@@ -20,7 +20,7 @@ is pinned:
 |---|---|
 | Base image | `debian:trixie-20261123-slim`, by digest |
 | Debian packages (git, CA certificates) | snapshot.debian.org, 2026-11-23 |
-| JDK | Temurin 21.0.8+9 (the CI version), by sha256 |
+| JDK | Temurin 21.0.8+9, by sha256 (GitHub Actions CI uses Azul Zulu 21, 21.0.13+1.2) |
 | Android SDK | platform 35 r02, build-tools 34.0.0 and 35.0.0, by sha256 |
 | Gradle | 8.14.3 and 8.14.8, by sha256 |
 | Maven dependencies | `gradle/verification-metadata.xml` in the tag |

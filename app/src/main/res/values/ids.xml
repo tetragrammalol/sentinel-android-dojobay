@@ -42,4 +42,5 @@
     <!-- Pending clear of the used-address card's temporary TalkBack announcement. -->
     <item name="reuse_announce_clear" type="id" />
     <item name="reuse_announce_detach_listener" type="id" />
+    <item name="collection_row_drag_background" type="id" />
 </resources>

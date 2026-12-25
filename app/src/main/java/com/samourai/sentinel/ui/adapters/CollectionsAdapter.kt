@@ -156,6 +156,48 @@ CollectionsAdapter : RecyclerView.Adapter<CollectionHolder>() {
     fun isDragEnabled(): Boolean = dragEnabled
 
     // #429: symmetric register/remove - see testnetChangeListener.
+    override fun onViewRecycled(holder: CollectionHolder) {
+        super.onViewRecycled(holder)
+        resetStaleDragLift(holder.view, recycled = true)
+    }
+
+    /**
+     * A row lifted for a drag must never come back scaled, raised, or
+     * wearing the lifted card background. While a row is lifted it carries
+     * the collection_row_drag_background tag, and its RecyclerView carries
+     * the same tag pointing at that row, so a bind of the row still being
+     * dragged (a repository emission rebinds mid-drag) leaves the lift
+     * alone. Any other tagged row, and any recycled row, goes back to rest.
+     */
+    private fun resetStaleDragLift(view: View, recycled: Boolean = false) {
+        val lifted = view.getTag(R.id.collection_row_drag_background) != null
+        if (!lifted) {
+            if (view.scaleX != 1f || view.scaleY != 1f || view.translationZ != 0f) {
+                view.animate().cancel()
+                view.scaleX = 1f
+                view.scaleY = 1f
+                view.translationZ = 0f
+            }
+            return
+        }
+        val parent = view.parent as? RecyclerView
+        val activeDrag = parent?.getTag(R.id.collection_row_drag_background) === view
+        if (activeDrag && !recycled) {
+            return
+        }
+        view.animate().cancel()
+        view.scaleX = 1f
+        view.scaleY = 1f
+        view.translationZ = 0f
+        view.elevation = 0f
+        val value = android.util.TypedValue()
+        view.context.theme.resolveAttribute(android.R.attr.selectableItemBackground, value, true)
+        if (value.resourceId != 0) {
+            view.setBackgroundResource(value.resourceId)
+        }
+        view.setTag(R.id.collection_row_drag_background, null)
+    }
+
     override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
         super.onAttachedToRecyclerView(recyclerView)
         prefsUtil.addListener(testnetChangeListener)
@@ -202,6 +244,7 @@ CollectionsAdapter : RecyclerView.Adapter<CollectionHolder>() {
 //    }
 
     override fun onBindViewHolder(holder: CollectionHolder, position: Int) {
+        resetStaleDragLift(holder.view)
         val df = DecimalFormat("#")
         df.minimumIntegerDigits = 1
         df.minimumFractionDigits = 8

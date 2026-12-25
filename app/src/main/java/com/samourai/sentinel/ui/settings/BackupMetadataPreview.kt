@@ -51,6 +51,10 @@ private fun buildMetadataLines(json: JSONObject, dateFormat: DateFormat): List<S
     val payload = json.opt("payload")
     val hasEnvelopePayload = payload is String && payload.isNotEmpty()
     val external = json.opt("external") as? Boolean
+    // An envelope always carries a payload key (and pairing envelopes an
+    // external key), even when the payload is not a string. Such an object
+    // is never treated as a decrypted or plain backup.
+    val envelopeShaped = json.has("payload") || json.has("external")
 
     if (hasEnvelopePayload) {
         val format = intValue(json, "format")
@@ -62,11 +66,13 @@ private fun buildMetadataLines(json: JSONObject, dateFormat: DateFormat): List<S
                 else -> "Older Sentinel backup"
             }
         )
-    } else if (json.opt("collections") is JSONArray || json.opt("prefs") is JSONObject) {
+    } else if (!envelopeShaped &&
+        (json.opt("collections") is JSONArray || json.opt("prefs") is JSONObject)
+    ) {
         lines.add("Type: Unencrypted backup")
     }
 
-    versionValue(json)?.let { lines.add("Version: " + versionLabel(it)) }
+    previewVersionOrNull(versionValue(json))?.let { lines.add("Version: " + versionLabel(it)) }
 
     when (normalizeDeclaredNetwork(json.opt("network") as? String)) {
         DerivedNetwork.MAINNET -> lines.add("Network: Mainnet")
@@ -78,8 +84,8 @@ private fun buildMetadataLines(json: JSONObject, dateFormat: DateFormat): List<S
         }
     }
 
-    val time = longValue(json, "time")
-    if (time != null && time > 0L) {
+    val time = previewTimeOrNull(longValue(json, "time"))
+    if (time != null) {
         lines.add("Created: " + dateFormat.format(Date(time)))
     }
 
@@ -87,17 +93,19 @@ private fun buildMetadataLines(json: JSONObject, dateFormat: DateFormat): List<S
         val format = intValue(json, "format")
         if (format == 3) {
             lines.add("Encryption: AES-GCM")
-        } else if (!json.has("format") && external != true && versionValue(json) != null) {
+        } else if (!json.has("format") && external != true &&
+            previewVersionOrNull(versionValue(json)) != null
+        ) {
             lines.add("Encryption: Legacy")
         }
         if ((json.opt("kdf") as? String)?.trim()?.lowercase() == "argon2id") {
             lines.add("Key derivation: Argon2id")
             val params = mutableListOf<String>()
-            intValue(json, "memoryKiB")?.takeIf { it > 0 }?.let { params.add(memoryLabel(it)) }
-            intValue(json, "iterations")?.takeIf { it > 0 }?.let {
+            previewMemoryKiBOrNull(intValue(json, "memoryKiB"))?.let { params.add(memoryLabel(it)) }
+            previewIterationsOrNull(intValue(json, "iterations"))?.let {
                 params.add(if (it == 1) "1 iteration" else "$it iterations")
             }
-            intValue(json, "parallelism")?.takeIf { it > 0 }?.let { params.add("parallelism $it") }
+            previewParallelismOrNull(intValue(json, "parallelism"))?.let { params.add("parallelism $it") }
             if (params.isNotEmpty()) {
                 lines.add("Parameters: " + params.joinToString(", "))
             }
@@ -105,7 +113,7 @@ private fun buildMetadataLines(json: JSONObject, dateFormat: DateFormat): List<S
         lines.add("Encrypted data: " + blobSizeNote((payload as String).length))
     }
 
-    appendContentCounts(json, lines)
+    if (!envelopeShaped) appendContentCounts(json, lines)
     return lines
 }
 

@@ -24,11 +24,11 @@ import java.util.TimeZone
  * disagree on the space after the colon, and a display helper's
  * tests must not hang on that.
  *
- * The dump's truncation marker is ASCII "..." for the same reason
- * the helper emits it: org.json escapes U+2026 in serialized string
- * values (the whole U+2000-U+20FF block), so the first local run
- * failed on exactly the three ellipsis composites while every key
- * and ASCII assertion in the same tests passed.
+ * The details dump no longer truncates the payload blob: it rebuilds
+ * an allowlisted object and shows the payload only as its size plus
+ * "hidden". Its assertions stay on quoted keys and full value
+ * strings, and on plain ASCII text, because org.json escapes
+ * U+2000-U+20FF in serialized string values.
  */
 class BackupPreviewLineTest {
 

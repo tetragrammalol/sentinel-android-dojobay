@@ -175,6 +175,94 @@ class BackupMetadataPreviewTest {
         assertEquals("Type: Older Sentinel backup\nEncrypted data: 3 B", onlyPayload)
     }
 
+    @Test
+    fun `crafted pairing envelope numbers outside the format bounds are not shown`() {
+        val crafted = JSONObject()
+            .put("external", true)
+            .put("payload", "R".repeat(72))
+            .put("format", -3)
+            .put("version", -5)
+            .put("time", -1L)
+            .put("kdf", "argon2id")
+            .put("memoryKiB", -65536)
+            .put("iterations", Int.MIN_VALUE)
+            .put("parallelism", Int.MAX_VALUE)
+        val card = backupMetadataPreview(crafted, dateFormat)
+        assertEquals("Type: Samourai or Ashigaru backup\nKey derivation: Argon2id\nEncrypted data: 54 B", card)
+        val dump = backupEnvelopeDump(crafted)
+        for (key in listOf("format", "version", "time", "memoryKiB", "iterations", "parallelism")) {
+            assertFalse(key + " in " + dump, dump.contains("\"" + key + "\""))
+        }
+        assertFalse(card.contains("-"))
+    }
+
+    @Test
+    fun `zero and above profile kdf parameters and implausible times are not shown`() {
+        val crafted = JSONObject()
+            .put("external", true)
+            .put("payload", "R".repeat(72))
+            .put("version", 0)
+            .put("time", Long.MAX_VALUE)
+            .put("kdf", "argon2id")
+            .put("memoryKiB", 4 * 1024)
+            .put("iterations", 4)
+            .put("parallelism", 2)
+        val card = backupMetadataPreview(crafted, dateFormat)
+        assertFalse(card.contains("Version:"))
+        assertFalse(card.contains("Created:"))
+        assertFalse(card.contains("Parameters:"))
+        val dump = backupEnvelopeDump(crafted)
+        for (key in listOf("version", "time", "memoryKiB", "iterations", "parallelism")) {
+            assertFalse(key + " in " + dump, dump.contains("\"" + key + "\""))
+        }
+        // In-range values still show on both views.
+        val sane = JSONObject()
+            .put("external", true)
+            .put("payload", "R".repeat(72))
+            .put("version", 55)
+            .put("time", time)
+            .put("kdf", "argon2id")
+            .put("memoryKiB", 8 * 1024)
+            .put("iterations", 1)
+            .put("parallelism", 1)
+        val saneCard = backupMetadataPreview(sane, dateFormat)
+        assertTrue(saneCard.contains("Version: 55"))
+        assertTrue(saneCard.contains("Created: May 12, 2026"))
+        assertTrue(saneCard.contains("Parameters: 8 MiB memory, 1 iteration, parallelism 1"))
+        val saneDump = backupEnvelopeDump(sane)
+        for (key in listOf("version", "time", "memoryKiB", "iterations", "parallelism")) {
+            assertTrue(key + " in " + saneDump, saneDump.contains("\"" + key + "\""))
+        }
+    }
+
+    @Test
+    fun `envelope shaped objects never read as an unencrypted backup`() {
+        val content = JSONArray().put(JSONObject().put("pubs", JSONArray().put(JSONObject())))
+        val objectPayload = JSONObject()
+            .put("external", JSONObject().put("name", "placeholder"))
+            .put("payload", JSONObject().put("collections", JSONArray()))
+            .put("collections", content)
+            .put("prefs", JSONObject())
+            .put("dojo", JSONObject())
+        val objectPayloadText = backupMetadataPreview(objectPayload, dateFormat)
+        assertFalse(objectPayloadText, objectPayloadText.contains("Unencrypted"))
+        assertFalse(objectPayloadText, objectPayloadText.contains("Collections:"))
+        assertFalse(objectPayloadText, objectPayloadText.contains("Public keys:"))
+        assertFalse(objectPayloadText, objectPayloadText.contains("Preferences:"))
+        assertFalse(objectPayloadText, objectPayloadText.contains("Dojo pairing:"))
+
+        val encryptedWithExtras = currentEnvelope().put("collections", content).put("prefs", JSONObject())
+        val extrasText = backupMetadataPreview(encryptedWithExtras, dateFormat)
+        assertTrue(extrasText.contains("Encryption: AES-GCM"))
+        assertFalse(extrasText, extrasText.contains("Collections:"))
+        assertFalse(extrasText, extrasText.contains("Preferences:"))
+
+        // A plain decrypted object without envelope keys still shows its counts.
+        val plain = backupMetadataPreview(JSONObject().put("collections", content), dateFormat)
+        assertTrue(plain.contains("Type: Unencrypted backup"))
+        assertTrue(plain.contains("Collections: 1"))
+    }
+
     private companion object {
         const val PLACEHOLDER_XPUB = "xpubPLACEHOLDERxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
         const val PLACEHOLDER_ZPUB = "zpubPLACEHOLDERzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"

@@ -300,6 +300,90 @@ class ImportPasswordGuardTest {
     }
 
     @Test
+    fun `a full size current backup pasted with the password paste icon moves to the backup box`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        assertTrue(backup.length > 5000)
+        val cm = app.getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("Sentinel BackUp", backup))
+        val layout = activity.findViewById<com.google.android.material.textfield.TextInputLayout>(
+            R.id.importPasswordInputLayout
+        )
+        layout.findViewById<View>(com.google.android.material.R.id.text_input_start_icon).performClick()
+        val seen = awaitSeen(activity) {
+            activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString()
+                .contains(activity.getString(R.string.import_backup_loaded))
+        }
+        assertEquals("", activity.findViewById<TextInputEditText>(R.id.importPasswordInput).text.toString())
+        assertTrue(seen.contains(activity.getString(R.string.import_backup_moved_note)))
+        assertFalse(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.importStartBtn).visibility)
+    }
+
+    @Test
+    fun `a full size current backup placed in the password field moves to the backup box`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        assertTrue(backup.length > 5000)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText(backup)
+        val seen = awaitSeen(activity) {
+            activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString()
+                .contains(activity.getString(R.string.import_backup_loaded))
+        }
+        assertEquals("", password.text.toString())
+        assertTrue(seen.contains(activity.getString(R.string.import_backup_moved_note)))
+        assertFalse(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+    }
+
+    @Test
+    fun `a full size current backup still moves after the password is revealed`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        activity.findViewById<View>(com.google.android.material.R.id.text_input_end_icon).performClick()
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText(backup)
+        val seen = awaitSeen(activity) {
+            activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString()
+                .contains(activity.getString(R.string.import_backup_loaded))
+        }
+        assertEquals("", password.text.toString())
+        assertFalse(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+    }
+
+    @Test
+    fun `a full size tail truncated backup in the password field moves and is reported damaged`() {
+        val activity = launch()
+        val truncated = largeCurrentBackup().dropLast(40)
+        assertTrue(truncated.length > 5000)
+        assertFalse(truncated.endsWith("}"))
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText(truncated)
+        val seen = awaitSeen(activity) {
+            snackbarTexts(activity).contains(activity.getString(R.string.backup_damaged_or_incomplete))
+        }
+        assertTrue(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+        assertFalse(seen.contains(activity.getString(R.string.import_backup_moved_note)))
+        assertEquals("", password.text.toString())
+        assertEquals("", activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString())
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.importStartBtn).visibility)
+    }
+
+    @Test
+    fun `the same full size current backup loads with the Paste button`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        val cm = app.getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("Sentinel BackUp", backup))
+        activity.findViewById<View>(R.id.importPastePayloadBtn).performClick()
+        awaitLoaded(activity)
+        assertTrue(
+            activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString()
+                .startsWith(activity.getString(R.string.import_backup_loaded))
+        )
+    }
+
+    @Test
     fun `a password with braces or quotes is not rerouted`() {
         val activity = launch()
         val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
@@ -382,6 +466,44 @@ class ImportPasswordGuardTest {
         assertFalse(guard.contains("Timber"))
         assertFalse(guard.contains("Log."))
         assertFalse(guard.contains("println"))
+    }
+
+    /** A current format backup well over the 5000 character single line cap. */
+    private fun largeCurrentBackup(): String {
+        val labels = org.json.JSONArray()
+        for (i in 0 until 200) {
+            labels.put(JSONObject().put("addr", "bc1qexample" + i).put("label", "payment " + i))
+        }
+        val inner = JSONObject()
+            .put("collections", org.json.JSONArray())
+            .put("prefs", JSONObject().put("selectedCurrency", "USD"))
+            .put("labels", labels)
+            .toString()
+        return BackupCodec.encrypt(inner, PASSWORD, 55, 1_700_000_000_000L)
+    }
+
+    /** Waits for [predicate] and returns every snackbar text seen meanwhile. */
+    private fun awaitSeen(
+        activity: ImportBackUpActivity,
+        timeoutMs: Long = 10_000L,
+        predicate: () -> Boolean,
+    ): Set<String> {
+        val seen = LinkedHashSet<String>()
+        var met = false
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+            seen.addAll(snackbarTexts(activity))
+            if (predicate()) {
+                met = true
+                break
+            }
+            Thread.sleep(20)
+        }
+        // A snackbar can dismiss itself while delayed tasks run, so a
+        // condition that was met during the wait stays met.
+        assertTrue("Timed out waiting for condition", met)
+        return seen
     }
 
     private fun awaitLoaded(activity: ImportBackUpActivity) {

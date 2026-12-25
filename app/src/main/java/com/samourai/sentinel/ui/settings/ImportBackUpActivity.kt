@@ -4,6 +4,7 @@ import android.Manifest
 import android.animation.StateListAnimator
 import android.content.Intent
 import android.os.Bundle
+import android.text.InputFilter
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -262,6 +263,15 @@ class ImportBackUpActivity : SentinelActivity() {
         // passwords the user chose, so it is never reshaped as they type.
         binding.importPasswordInputLayout.enableRevealToggle(binding.importPasswordInput)
         binding.importPasswordInputLayout.enablePasteAction(binding.importPasswordInput)
+        // The field is single line, and Android caps a single line
+        // EditText at 5000 characters unless a length is set. A current
+        // backup is usually longer, so a backup pasted here was cut to
+        // 5000 characters and then reported damaged. Raise the cap to
+        // the backup intake cap, so any backup the Paste button accepts
+        // reaches the guard whole. This runs after the reveal toggle,
+        // which sets the input type.
+        binding.importPasswordInput.filters =
+            arrayOf<InputFilter>(InputFilter.LengthFilter(ImportLimits.BACKUP_MAX_BYTES))
         binding.importPasswordInput.addTextChangedListener(afterTextChanged = {
             val typed = binding.importPasswordInput.text?.toString().orEmpty()
             if (!passwordGuardMoving && looksLikeBackupEnvelope(typed)) {

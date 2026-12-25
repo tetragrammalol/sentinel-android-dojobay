@@ -199,7 +199,6 @@ class SafeJsonBytecodeGateTest {
             "com/samourai/wallet/util/StrictJsonScreen" to 2,
             "com/samourai/sentinel/util/ExportImportUtil" to 2,
             "com/samourai/sentinel/ui/settings/MainSettingsFragment" to 1,
-            "com/samourai/sentinel/ui/settings/BackupPreviewLineKt" to 1,
         )
     }
 }

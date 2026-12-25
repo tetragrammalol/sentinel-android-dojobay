@@ -1220,13 +1220,15 @@ class ImportBackUpActivity : SentinelActivity() {
                     binding.importSentinelBackUpLayout.visibility =
                         if (candidateType == ImportType.SENTINEL) View.VISIBLE else View.GONE
                     showImportButton(false)
-                    // #404 (decision 7)'s calm preview line stays; the raw
-                    // envelope returns BENEATH it. The pre-#405 dump
-                    // carried real distinguishing value (format, kdf era,
-                    // app version, blob size) that a date-only line cannot;
-                    // an old backup's date-only line reads as "the data is
-                    // gone". The dump truncates the base64 blob to head +
-                    // size, and nothing decrypts - every value is
+                    // #404 (decision 7)'s calm preview line stays, and the
+                    // loaded card adds the metadata block BENEATH it, with
+                    // the allowlisted details behind the Show details
+                    // toggle. The pre-#405 dump carried real distinguishing
+                    // value (format, kdf era, app version, blob size) that
+                    // a date-only line cannot; an old backup's date-only
+                    // line reads as "the data is gone". The details show
+                    // the payload only as its size plus "hidden", never as
+                    // blob text, and nothing decrypts - every value is
                     // envelope-level, the ciphertext stays ciphertext.
                     // Rendered only for CLASSIFIED envelopes: a parseable-
                     // but-unrecognized object must not read as a valid
@@ -1325,8 +1327,7 @@ class ImportBackUpActivity : SentinelActivity() {
 
     private fun showLoadedBackup(json: JSONObject, fromPasswordField: Boolean) {
         binding.importPayloadTextView.text =
-            getString(R.string.import_backup_loaded) + "\n" +
-                backupPreviewLine(json, backupPreviewDateFormat)
+            loadedBackupCardText(this, json, backupPreviewDateFormat)
         binding.importPayloadDetails.text = backupEnvelopeDump(json)
         binding.importPayloadDetails.visibility = View.GONE
         binding.importPayloadDetailsToggle.text = getString(R.string.import_backup_details_show)

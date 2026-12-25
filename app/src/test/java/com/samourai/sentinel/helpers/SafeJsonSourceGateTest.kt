@@ -329,7 +329,6 @@ class SafeJsonSourceGateTest {
         /** JSON the app just built. A network body must not be added here. */
         val APP_GENERATED = mapOf(
             "MainSettingsFragment.kt" to 1,
-            "BackupPreviewLine.kt" to 1,
         )
 
         /**

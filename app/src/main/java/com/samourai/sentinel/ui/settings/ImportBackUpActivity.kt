@@ -1325,8 +1325,7 @@ class ImportBackUpActivity : SentinelActivity() {
 
     private fun showLoadedBackup(json: JSONObject, fromPasswordField: Boolean) {
         binding.importPayloadTextView.text =
-            getString(R.string.import_backup_loaded) + "\n" +
-                backupPreviewLine(json, backupPreviewDateFormat)
+            loadedBackupCardText(this, json, backupPreviewDateFormat)
         binding.importPayloadDetails.text = backupEnvelopeDump(json)
         binding.importPayloadDetails.visibility = View.GONE
         binding.importPayloadDetailsToggle.text = getString(R.string.import_backup_details_show)

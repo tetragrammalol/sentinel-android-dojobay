@@ -76,26 +76,66 @@ fun backupPreviewLine(json: JSONObject, dateFormat: DateFormat): String {
 }
 
 /**
- * The envelope as pretty-printed JSON, payload blob truncated: first
- * 16 chars, ASCII "...", then the blob's approximate size. Base64
- * carries 3 bytes per 4 chars, so the byte estimate is chars*3/4 -
- * no decode, no dependency, deterministic for tests. A blob of 32
- * chars or fewer stays verbatim (that short cannot scroll).
+ * The details view behind the Show details toggle: the envelope's
+ * known fields as pretty-printed JSON, rebuilt from an allowlist.
+ *
+ * Only format, version, time, network, external, kdf and the three
+ * Argon2 parameters are copied, and each only when it has the type
+ * and value the backup format defines. Unknown keys are dropped, so a
+ * crafted envelope cannot put arbitrary text (keys, URLs, tokens)
+ * into the details. The salt is left out. The payload is shown only
+ * as its approximate size, never as blob text, not even a prefix.
+ * Nothing decrypts.
  */
 fun backupEnvelopeDump(json: JSONObject): String {
-    val dump = JSONObject(json.toString())
-    val payload = dump.optString("payload", "")
-    if (payload.length > 32) {
-        dump.put(
-            "payload",
-            payload.take(16) + "... (" + blobSizeNote(payload.length) + ")"
-        )
+    val dump = JSONObject()
+    intFieldOrNull(json, "format")?.let { dump.put("format", it) }
+    versionFieldOrNull(json)?.let { dump.put("version", it) }
+    longFieldOrNull(json, "time")?.let { dump.put("time", it) }
+    val network = (json.opt("network") as? String)?.trim()?.lowercase()
+    if (network == "mainnet" || network == "testnet") {
+        dump.put("network", network)
+    }
+    (json.opt("external") as? Boolean)?.let { dump.put("external", it) }
+    if ((json.opt("kdf") as? String)?.trim()?.lowercase() == "argon2id") {
+        dump.put("kdf", "argon2id")
+    }
+    for (key in listOf("memoryKiB", "iterations", "parallelism")) {
+        intFieldOrNull(json, key)?.let { dump.put(key, it) }
+    }
+    val payload = json.opt("payload")
+    if (payload is String && payload.isNotEmpty()) {
+        dump.put("payload", "(" + blobSizeNote(payload.length) + ", hidden)")
     }
     return dump.toString(2)
 }
 
+private fun intFieldOrNull(json: JSONObject, key: String): Int? {
+    return when (val v = json.opt(key)) {
+        is Int -> v
+        is Long -> if (v in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) v.toInt() else null
+        else -> null
+    }
+}
+
+private fun longFieldOrNull(json: JSONObject, key: String): Long? {
+    return when (val v = json.opt(key)) {
+        is Int -> v.toLong()
+        is Long -> v
+        else -> null
+    }
+}
+
+/** Legacy envelopes may carry the version as a digit string. */
+private fun versionFieldOrNull(json: JSONObject): Int? {
+    intFieldOrNull(json, "version")?.let { return it }
+    val v = json.opt("version") as? String ?: return null
+    if (v.length > 10 || v.isEmpty() || !v.all { it in '0'..'9' }) return null
+    return v.toIntOrNull()
+}
+
 /** "N B" under 1 KiB, "N.N KB" above - Locale.US pins the decimal point. */
-private fun blobSizeNote(base64Chars: Int): String {
+internal fun blobSizeNote(base64Chars: Int): String {
     val bytes = base64Chars * 3 / 4
     return if (bytes >= 1024) {
         String.format(Locale.US, "%.1f KB", bytes / 1024.0)

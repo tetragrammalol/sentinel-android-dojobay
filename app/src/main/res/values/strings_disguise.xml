@@ -9,7 +9,10 @@
     <string name="hide_as_tasks_pin_set">Your User PIN will still be required.</string>
     <string name="hide_as_tasks_pin_required_title">Set a User PIN first</string>
     <string name="hide_as_tasks_pin_required_message">Hide as Tasks needs a User PIN. Anyone who taps the Tasks title five times would otherwise open the wallet. Set a User PIN, then turn on Hide as Tasks.</string>
+    <string name="pin_remove_blocked_hidden_title">Turn off Hide as Tasks first</string>
     <string name="pin_remove_blocked_hidden">Turn off Hide as Tasks before you remove the User PIN. Anyone who taps the Tasks title five times would otherwise open the wallet.</string>
+    <string name="display_secure_blocked_hidden_summary">Screenshots are blocked while Hide as Tasks is on.</string>
+
     <string name="hide_as_tasks_continue">Continue</string>
     <string name="hide_as_tasks_continue_countdown">Continue (%1$d)</string>
 

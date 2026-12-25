@@ -300,6 +300,235 @@ class ImportPasswordGuardTest {
     }
 
     @Test
+    fun `a full size current backup pasted with the password paste icon moves to the backup box`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        assertTrue(backup.length > 5000)
+        val cm = app.getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("Sentinel BackUp", backup))
+        val layout = activity.findViewById<com.google.android.material.textfield.TextInputLayout>(
+            R.id.importPasswordInputLayout
+        )
+        layout.findViewById<View>(com.google.android.material.R.id.text_input_start_icon).performClick()
+        val seen = awaitSeen(activity) {
+            activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString()
+                .contains(activity.getString(R.string.import_backup_loaded))
+        }
+        assertEquals("", activity.findViewById<TextInputEditText>(R.id.importPasswordInput).text.toString())
+        assertTrue(seen.contains(activity.getString(R.string.import_backup_moved_note)))
+        assertFalse(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.importStartBtn).visibility)
+    }
+
+    @Test
+    fun `a full size current backup placed in the password field moves to the backup box`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        assertTrue(backup.length > 5000)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText(backup)
+        val seen = awaitSeen(activity) {
+            activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString()
+                .contains(activity.getString(R.string.import_backup_loaded))
+        }
+        assertEquals("", password.text.toString())
+        assertTrue(seen.contains(activity.getString(R.string.import_backup_moved_note)))
+        assertFalse(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+    }
+
+    @Test
+    fun `a full size current backup still moves after the password is revealed`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        activity.findViewById<View>(com.google.android.material.R.id.text_input_end_icon).performClick()
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText(backup)
+        val seen = awaitSeen(activity) {
+            activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString()
+                .contains(activity.getString(R.string.import_backup_loaded))
+        }
+        assertEquals("", password.text.toString())
+        assertFalse(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+    }
+
+    @Test
+    fun `a full size tail truncated backup in the password field moves and is reported damaged`() {
+        val activity = launch()
+        val truncated = largeCurrentBackup().dropLast(40)
+        assertTrue(truncated.length > 5000)
+        assertFalse(truncated.endsWith("}"))
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText(truncated)
+        val seen = awaitSeen(activity) {
+            snackbarTexts(activity).contains(activity.getString(R.string.backup_damaged_or_incomplete))
+        }
+        assertTrue(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+        assertFalse(seen.contains(activity.getString(R.string.import_backup_moved_note)))
+        assertEquals("", password.text.toString())
+        assertEquals("", activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString())
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.importStartBtn).visibility)
+    }
+
+    @Test
+    fun `the same full size current backup loads with the Paste button`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        val cm = app.getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("Sentinel BackUp", backup))
+        activity.findViewById<View>(R.id.importPastePayloadBtn).performClick()
+        awaitLoaded(activity)
+        assertTrue(
+            activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString()
+                .startsWith(activity.getString(R.string.import_backup_loaded))
+        )
+    }
+
+    @Test
+    fun `a full size current backup pasted with the system paste moves to the backup box`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        assertTrue(backup.length > 5000)
+        setClipboard(backup)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText("typed password")
+        assertTrue(password.onTextContextMenuItem(android.R.id.paste))
+        val seen = awaitSeen(activity) {
+            activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString()
+                .contains(activity.getString(R.string.import_backup_loaded))
+        }
+        assertEquals("", password.text.toString())
+        assertTrue(seen.contains(activity.getString(R.string.import_backup_moved_note)))
+        assertFalse(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+    }
+
+    @Test
+    fun `a full size current backup pasted as plain text moves to the backup box`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        setClipboard(backup)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.onTextContextMenuItem(android.R.id.pasteAsPlainText)
+        val seen = awaitSeen(activity) {
+            activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString()
+                .contains(activity.getString(R.string.import_backup_loaded))
+        }
+        assertEquals("", password.text.toString())
+        assertFalse(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+    }
+
+    @Test
+    fun `an oversized backup pasted with the password paste icon is reported too large`() {
+        val activity = launch()
+        val backup = oversizedBackup()
+        assertTrue(backup.length > com.samourai.sentinel.util.ImportLimits.BACKUP_MAX_BYTES)
+        setClipboard(backup)
+        clickPasswordPasteIcon(activity)
+        val tooLarge = importTooLargeMessage()
+        val seen = awaitSeen(activity) { snackbarTexts(activity).contains(tooLarge) }
+        assertTrue(seen.contains(tooLarge))
+        assertFalse(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+        assertEquals("", activity.findViewById<TextInputEditText>(R.id.importPasswordInput).text.toString())
+        assertEquals("", activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString())
+    }
+
+    @Test
+    fun `an oversized backup pasted with the system paste is reported too large`() {
+        val activity = launch()
+        setClipboard(oversizedBackup())
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.onTextContextMenuItem(android.R.id.paste)
+        val tooLarge = importTooLargeMessage()
+        val seen = awaitSeen(activity) { snackbarTexts(activity).contains(tooLarge) }
+        assertTrue(seen.contains(tooLarge))
+        assertFalse(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+        assertEquals("", password.text.toString())
+    }
+
+    @Test
+    fun `an oversized backup placed in the password field is reported too large`() {
+        val activity = launch()
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText(oversizedBackup())
+        val tooLarge = importTooLargeMessage()
+        val seen = awaitSeen(activity) { snackbarTexts(activity).contains(tooLarge) }
+        assertTrue(seen.contains(tooLarge))
+        assertFalse(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+        assertEquals("", password.text.toString())
+    }
+
+    @Test
+    fun `a backup over the sensitive paste cap pasted with the password paste icon still moves`() {
+        val activity = launch()
+        val backup = backupOfAtLeast(1_200_000)
+        assertTrue(backup.length > com.samourai.sentinel.util.ImportLimits.SENSITIVE_PASTE_MAX_CHARS)
+        assertTrue(backup.length < com.samourai.sentinel.util.ImportLimits.BACKUP_MAX_BYTES)
+        setClipboard(backup)
+        clickPasswordPasteIcon(activity)
+        val seen = awaitSeen(activity) {
+            activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString()
+                .contains(activity.getString(R.string.import_backup_loaded))
+        }
+        assertEquals("", activity.findViewById<TextInputEditText>(R.id.importPasswordInput).text.toString())
+        assertFalse(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+    }
+
+    @Test
+    fun `large non backup text never sits in the password field or its saved state`() {
+        val activity = launch()
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        assertFalse(password.isSaveEnabled)
+        val large = "x".repeat(2_000_000)
+        password.setText(large)
+        ShadowLooper.idleMainLooper()
+        assertTrue(password.text!!.length <= 5000)
+        setClipboard(large)
+        password.onTextContextMenuItem(android.R.id.paste)
+        ShadowLooper.idleMainLooper()
+        assertTrue(password.text!!.length <= 5000)
+        assertEquals("", activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString())
+
+        val state = android.os.Bundle()
+        controller!!.saveInstanceState(state)
+        val parcel = android.os.Parcel.obtain()
+        state.writeToParcel(parcel, 0)
+        val size = parcel.dataSize()
+        parcel.recycle()
+        assertTrue("saved state was $size bytes", size < 200_000)
+
+        controller!!.recreate()
+        val restored = controller!!.get()
+        val restoredPassword = restored.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        assertTrue(restoredPassword.text!!.length <= 5000)
+        assertFalse(restoredPassword.text.toString().contains("xxxxxxxxxx"))
+    }
+
+    @Test
+    fun `large non backup text pasted with the password paste icon is still refused`() {
+        val activity = launch()
+        setClipboard("x".repeat(1_200_000))
+        clickPasswordPasteIcon(activity)
+        ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+        assertEquals("", activity.findViewById<TextInputEditText>(R.id.importPasswordInput).text.toString())
+    }
+
+    @Test
+    fun `the password length cap survives revealing and hiding the password`() {
+        val activity = launch()
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val eye = activity.findViewById<View>(com.google.android.material.R.id.text_input_end_icon)
+        eye.performClick()
+        password.setText("y".repeat(20_000))
+        assertTrue(password.text!!.length <= 5000)
+        eye.performClick()
+        password.setText("y".repeat(20_000))
+        assertTrue(password.text!!.length <= 5000)
+        setClipboard(largeCurrentBackup())
+        password.onTextContextMenuItem(android.R.id.paste)
+        awaitLoaded(activity)
+        assertEquals("", password.text.toString())
+    }
+
+    @Test
     fun `a password with braces or quotes is not rerouted`() {
         val activity = launch()
         val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
@@ -382,6 +611,193 @@ class ImportPasswordGuardTest {
         assertFalse(guard.contains("Timber"))
         assertFalse(guard.contains("Log."))
         assertFalse(guard.contains("println"))
+    }
+
+    @Test
+    fun `the password field filter judges only the inserted slice of the source`() {
+        val activity = launch()
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val preFilter = password.filters.first()
+        val backup = largeCurrentBackup()
+        assertTrue(backup.length > 5000)
+        val loaded = activity.getString(R.string.import_backup_loaded)
+
+        // A backup slice inside a larger source buffer: only start until
+        // end is inserted, so the slice is moved to the backup box.
+        val prefix = "xx "
+        val wrapper = prefix + backup + " yy"
+        val kept = preFilter.filter(
+            wrapper,
+            prefix.length,
+            prefix.length + backup.length,
+            password.text,
+            0,
+            0,
+        )
+        assertEquals("", kept?.toString())
+        awaitLoaded(activity)
+        assertTrue(
+            activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString().contains(loaded)
+        )
+        assertEquals("", password.text.toString())
+
+        // A plain slice inside a source buffer that holds a backup: the
+        // slice is not a backup, so the filter leaves it alone.
+        val plain = "correct horse"
+        val untouched = preFilter.filter(plain + backup, 0, plain.length, password.text, 0, 0)
+        assertEquals(null, untouched)
+        val middle = preFilter.filter(backup, 20, 23, password.text, 0, 0)
+        assertEquals(null, middle)
+        ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+        assertEquals("", password.text.toString())
+    }
+
+    @Test
+    fun `a very large envelope shaped paste is reported too large without a full scan`() {
+        val activity = launch()
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val huge = "  " + oversizedEnvelopeOf(10_000_000) + "\n"
+        assertTrue(huge.length > 10_000_000)
+        val tooLarge = importTooLargeMessage()
+
+        // Shape check alone, on the inserted slice.
+        var t = System.nanoTime()
+        val shaped = looksLikeBackupEnvelope(huge.subSequence(0, huge.length))
+        val shapeMs = (System.nanoTime() - t) / 1_000_000
+        assertTrue(shaped)
+        assertTrue("shape check took $shapeMs ms", shapeMs < 500)
+
+        // System paste path through the field's filters.
+        setClipboard(huge)
+        t = System.nanoTime()
+        password.onTextContextMenuItem(android.R.id.paste)
+        val pasteMs = (System.nanoTime() - t) / 1_000_000
+        var seen = awaitSeen(activity) { snackbarTexts(activity).contains(tooLarge) }
+        assertTrue(seen.contains(tooLarge))
+        assertFalse(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+        assertEquals("", password.text.toString())
+        assertTrue("system paste took $pasteMs ms", pasteMs < 500)
+
+        // Paste icon path.
+        setClipboard(huge)
+        t = System.nanoTime()
+        clickPasswordPasteIcon(activity)
+        val iconMs = (System.nanoTime() - t) / 1_000_000
+        seen = awaitSeen(activity) { snackbarTexts(activity).contains(tooLarge) }
+        assertTrue(seen.contains(tooLarge))
+        assertEquals("", password.text.toString())
+        assertTrue("paste icon took $iconMs ms", iconMs < 500)
+    }
+
+    @Test
+    fun `oversized envelopes keep their shape in either key order and padded backups under the cap still load`() {
+        val cap = com.samourai.sentinel.util.ImportLimits.BACKUP_MAX_BYTES
+        // Markers first, payload last (current backup), tail truncated.
+        assertTrue(looksLikeBackupEnvelope(oversizedEnvelopeOf(cap + 1000)))
+        // Payload first, markers after it (pairing envelope).
+        val payloadFirst = "{\"payload\":\"" + "QUJD".repeat(cap / 4 + 1000) +
+            "\",\"version\":2,\"external\":true}"
+        assertTrue(payloadFirst.length > cap)
+        assertTrue(looksLikeBackupEnvelope(payloadFirst))
+        // Large text that is not an envelope stays out.
+        assertFalse(looksLikeBackupEnvelope("{" + "a".repeat(cap + 1000) + "}"))
+        assertFalse(looksLikeBackupEnvelope("x" + oversizedEnvelopeOf(cap + 1000)))
+
+        // Over the cap only because of surrounding whitespace: still loads.
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        val pad = " ".repeat(cap - backup.length + 10)
+        val padded = pad + backup + pad
+        assertTrue(padded.length > cap)
+        assertTrue(backup.length < cap)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText(padded)
+        awaitLoaded(activity)
+        assertEquals("", password.text.toString())
+    }
+
+    /** An envelope shaped string of about [chars] characters with no closing brace. */
+    private fun oversizedEnvelopeOf(chars: Int): String {
+        val sb = StringBuilder("{\"format\":3,\"version\":55,\"time\":1,\"payload\":\"")
+        while (sb.length < chars) sb.append("QUJDRA")
+        return sb.toString()
+    }
+
+    private fun setClipboard(text: String) {
+        val cm = app.getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("Sentinel BackUp", text))
+    }
+
+    private fun clickPasswordPasteIcon(activity: ImportBackUpActivity) {
+        val layout = activity.findViewById<com.google.android.material.textfield.TextInputLayout>(
+            R.id.importPasswordInputLayout
+        )
+        layout.findViewById<View>(com.google.android.material.R.id.text_input_start_icon).performClick()
+    }
+
+    /** An envelope shaped backup longer than the backup intake cap. */
+    private fun oversizedBackup(): String =
+        backupOfAtLeast(com.samourai.sentinel.util.ImportLimits.BACKUP_MAX_BYTES + 12_974)
+
+    /** A current format backup whose envelope is at least [minChars] characters. */
+    private fun backupOfAtLeast(minChars: Int): String {
+        var count = 200
+        while (true) {
+            val backup = currentBackupWithLabels(count)
+            if (backup.length >= minChars) return backup
+            count *= 2
+        }
+    }
+
+    private fun currentBackupWithLabels(count: Int): String {
+        val labels = org.json.JSONArray()
+        for (i in 0 until count) {
+            labels.put(JSONObject().put("addr", "bc1qexample" + i).put("label", "payment " + i))
+        }
+        val inner = JSONObject()
+            .put("collections", org.json.JSONArray())
+            .put("prefs", JSONObject().put("selectedCurrency", "USD"))
+            .put("labels", labels)
+            .toString()
+        return BackupCodec.encrypt(inner, PASSWORD, 55, 1_700_000_000_000L)
+    }
+
+    /** A current format backup well over the 5000 character single line cap. */
+    private fun largeCurrentBackup(): String {
+        val labels = org.json.JSONArray()
+        for (i in 0 until 200) {
+            labels.put(JSONObject().put("addr", "bc1qexample" + i).put("label", "payment " + i))
+        }
+        val inner = JSONObject()
+            .put("collections", org.json.JSONArray())
+            .put("prefs", JSONObject().put("selectedCurrency", "USD"))
+            .put("labels", labels)
+            .toString()
+        return BackupCodec.encrypt(inner, PASSWORD, 55, 1_700_000_000_000L)
+    }
+
+    /** Waits for [predicate] and returns every snackbar text seen meanwhile. */
+    private fun awaitSeen(
+        activity: ImportBackUpActivity,
+        timeoutMs: Long = 10_000L,
+        predicate: () -> Boolean,
+    ): Set<String> {
+        val seen = LinkedHashSet<String>()
+        var met = false
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+            seen.addAll(snackbarTexts(activity))
+            if (predicate()) {
+                met = true
+                break
+            }
+            Thread.sleep(20)
+        }
+        // A snackbar can dismiss itself while delayed tasks run, so a
+        // condition that was met during the wait stays met.
+        assertTrue("Timed out waiting for condition", met)
+        return seen
     }
 
     private fun awaitLoaded(activity: ImportBackUpActivity) {

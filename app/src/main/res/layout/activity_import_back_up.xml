@@ -220,6 +220,7 @@
         <!-- #282: revealable, no suggestions/autocorrect, not saved to autofill. -->
         <com.google.android.material.textfield.TextInputEditText
             android:id="@+id/importPasswordInput"
+            android:saveEnabled="false"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:fontFamily="monospace"

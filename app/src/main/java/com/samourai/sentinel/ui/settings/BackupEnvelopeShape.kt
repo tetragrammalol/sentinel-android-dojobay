@@ -1,5 +1,6 @@
 package com.samourai.sentinel.ui.settings
 
+import com.samourai.sentinel.util.ImportLimits
 import org.json.JSONObject
 
 /**
@@ -20,10 +21,25 @@ import org.json.JSONObject
  * (`{"payload":"x"}`, or braces and quotes in ordinary text) stays a
  * password. Nothing here logs.
  */
-internal fun looksLikeBackupEnvelope(text: String): Boolean {
-    val trimmed = stripBackupEnvelopeEdges(text)
-    if (trimmed.length < 2) return false
-    if (!trimmed.startsWith("{")) return false
+internal fun looksLikeBackupEnvelope(text: String): Boolean =
+    looksLikeBackupEnvelope(text as CharSequence)
+
+/**
+ * Same check on a slice of inserted text, without copying it first.
+ * Text over the backup intake cap is judged from bounded windows at
+ * its trimmed start and end (see [oversizedEnvelopeShape]), so a very
+ * large paste is not scanned in full on Main.
+ */
+internal fun looksLikeBackupEnvelope(text: CharSequence): Boolean {
+    val start = envelopeEdgeStart(text)
+    val end = envelopeEdgeEnd(text, start)
+    val length = end - start
+    if (length < 2) return false
+    if (text[start] != '{') return false
+    if (length > ImportLimits.BACKUP_MAX_BYTES) {
+        return oversizedEnvelopeShape(text, start, end)
+    }
+    val trimmed = text.subSequence(start, end).toString()
     if (!trimmed.contains("\"payload\"")) return false
     val hasMarker = trimmed.contains("\"format\"") ||
         trimmed.contains("\"time\"") ||
@@ -33,6 +49,84 @@ internal fun looksLikeBackupEnvelope(text: String): Boolean {
     // Complete envelope, or a tail-truncated one whose top-level object
     // never closes, even when a nested object inside it already closed.
     return trimmed.endsWith("}") || topLevelObjectLeftOpen(trimmed)
+}
+
+/**
+ * Window read at each trimmed end of text over the intake cap. Every
+ * envelope Sentinel or a pairing writes keeps its keys within a few
+ * hundred characters of one end: a current backup writes format,
+ * version, time and the other small fields first and payload last, and
+ * a pairing envelope writes payload first and version and external
+ * after it.
+ */
+private const val OVERSIZED_ENVELOPE_WINDOW_CHARS = 16_384
+
+/**
+ * Shape check for text whose trimmed length is over the backup intake
+ * cap. Such text is never imported: once moved, intake reports it too
+ * large. So it only needs to be recognised, and that is decided from
+ * the first and last [OVERSIZED_ENVELOPE_WINDOW_CHARS] characters of
+ * the trimmed text: it counts when "payload" and one envelope marker
+ * appear there. The closing brace is not checked, because telling a
+ * tail-truncated envelope from a closed object followed by other text
+ * needs a scan of the whole text. Either way the text is over the cap,
+ * so moving it only changes the notice from damaged to too large.
+ */
+private fun oversizedEnvelopeShape(text: CharSequence, start: Int, end: Int): Boolean {
+    val window = OVERSIZED_ENVELOPE_WINDOW_CHARS
+    val headEnd = minOf(end, start + window)
+    val tailStart = maxOf(start, end - window)
+    fun inWindows(needle: String): Boolean =
+        containsInRange(text, start, headEnd, needle) ||
+            containsInRange(text, tailStart, end, needle)
+    if (!inWindows("\"payload\"")) return false
+    val hasMarker = inWindows("\"format\"") ||
+        inWindows("\"time\"") ||
+        inWindows("\"version\"") ||
+        inWindows("\"external\"")
+    if (!hasMarker) return false
+    return true
+}
+
+/** True when [needle] occurs in text within [from, to). */
+private fun containsInRange(text: CharSequence, from: Int, to: Int, needle: String): Boolean {
+    val last = to - needle.length
+    for (i in from..last) {
+        var k = 0
+        while (k < needle.length && text[i + k] == needle[k]) k++
+        if (k == needle.length) return true
+    }
+    return false
+}
+
+private fun isEnvelopeEdge(c: Char): Boolean =
+    c.isWhitespace() || Character.getType(c) == Character.FORMAT.toInt()
+
+/** Index of the first character that [stripBackupEnvelopeEdges] keeps. */
+private fun envelopeEdgeStart(text: CharSequence): Int {
+    var start = 0
+    while (start < text.length && isEnvelopeEdge(text[start])) start++
+    return start
+}
+
+/** Index after the last character that [stripBackupEnvelopeEdges] keeps. */
+private fun envelopeEdgeEnd(text: CharSequence, start: Int): Int {
+    var end = text.length
+    while (end > start && isEnvelopeEdge(text[end - 1])) end--
+    return end
+}
+
+/**
+ * True when the trimmed text is longer than the backup intake cap,
+ * found from the edges without copying the text. Intake counts the
+ * length after the same edge stripping, so text that is over the cap
+ * only because of surrounding whitespace is not over it.
+ */
+internal fun backupEnvelopeOverIntakeCap(text: CharSequence): Boolean {
+    if (text.length <= ImportLimits.BACKUP_MAX_BYTES) return false
+    val start = envelopeEdgeStart(text)
+    val end = envelopeEdgeEnd(text, start)
+    return end - start > ImportLimits.BACKUP_MAX_BYTES
 }
 
 /**

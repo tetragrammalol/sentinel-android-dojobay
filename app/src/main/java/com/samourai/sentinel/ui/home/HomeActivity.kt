@@ -8,9 +8,11 @@ import android.os.Build
 import android.os.Bundle
 import android.transition.TransitionManager
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.Toast
@@ -847,14 +849,53 @@ class HomeActivity : SentinelActivity() {
                 )
             }
 
+            // Pickup and release. On pickup the row lifts into an opaque
+            // rounded card and grows a touch, so the whole row travels as
+            // one piece over the static dividers. On release (holder null,
+            // state idle) the card settles back to rest while ItemTouchHelper
+            // glides the row into its slot; clearView below runs once that
+            // glide ends and pins the final resting values.
+            // Scale and translationZ only: alpha belongs to the animator (#429).
+            override fun onSelectedChanged(
+                viewHolder: RecyclerView.ViewHolder?,
+                actionState: Int
+            ) {
+                super.onSelectedChanged(viewHolder, actionState)
+                if (actionState == ItemTouchHelper.ACTION_STATE_DRAG && viewHolder != null) {
+                    liftCollectionRow(viewHolder.itemView)
+                } else if (actionState == ItemTouchHelper.ACTION_STATE_IDLE) {
+                    settleCollectionRow()
+                }
+            }
+
             // Drop feedback: ItemTouchHelper has already animated the row
             // home (translation only - #429: alpha belongs to the animator).
+            // The hint shows only when the final order differs from the
+            // order captured at pickup, so a nudge that never crossed a
+            // slot, or a drag that came back to where it started, stays
+            // silent.
             override fun clearView(
                 recyclerView: RecyclerView,
                 viewHolder: RecyclerView.ViewHolder
             ) {
                 super.clearView(recyclerView, viewHolder)
-                showCollectionMovedHint()
+                // A quick re-grab of another row can start the next drag
+                // before this clearView runs. The unconfirmed baseline
+                // belongs to the whole re-grab sequence, so a clearView for
+                // a row that a newer drag has replaced leaves it alone;
+                // only the drag that is still the active one (or already
+                // settled, with no newer drag) consumes it here.
+                val active = activeDragView
+                val superseded = active != null && active !== viewHolder.itemView
+                resetCollectionRowLift(viewHolder.itemView)
+                if (superseded) {
+                    return
+                }
+                val startOrder = dragStartOrder
+                dragStartOrder = null
+                if (startOrder != null && dragChangedOrder(startOrder, collectionOrder())) {
+                    showCollectionMovedHint()
+                }
             }
 
             // Persist per crossing, not per drag end: move() holds the
@@ -872,12 +913,31 @@ class HomeActivity : SentinelActivity() {
                 if (from == RecyclerView.NO_POSITION || to == RecyclerView.NO_POSITION) {
                     return false
                 }
-                // Bounds race guard: repository.move() re-checks under the
-                // monitor and no-ops out-of-range, so positions shrunk by a
-                // concurrent delete can never corrupt the list. A no-op move
-                // reports false so ItemTouchHelper snaps the row back.
+                if (from == to) {
+                    return false
+                }
+                // Fallback capture for a move that arrives before pickup was
+                // observed: read the order before this crossing changes it.
+                if (dragStartOrder == null) {
+                    dragStartOrder = collectionOrder()
+                }
+                // Bounds race guard: repository.move() and moveItem() both
+                // silently ignore out-of-range indices, so positions shrunk
+                // by a concurrent delete can never corrupt the list. Check
+                // both lists first and report false for an out-of-range
+                // crossing, so nothing moves, no tick plays, and
+                // ItemTouchHelper snaps the row back.
+                val count = minOf(
+                    model.repository.collectionsSnapshot().size,
+                    collectionsAdapter.itemCount
+                )
+                if (from >= count || to >= count) {
+                    return false
+                }
                 model.repository.move(from, to)
                 collectionsAdapter.moveItem(from, to)
+                // Light tick each time the row crosses into a new slot.
+                recyclerView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 return true
             }
 
@@ -890,6 +950,99 @@ class HomeActivity : SentinelActivity() {
             itemTouchHelper.startDrag(holder)
         }
         itemTouchHelper.attachToRecyclerView(binding.collectionRecyclerView)
+    }
+
+    // Lifted row while a collection is dragged. activeDragView is the row
+    // currently wearing the lift; dragStartOrder is the collection id order
+    // at the first pickup of an unconfirmed drag sequence, compared on the
+    // final drop to decide whether anything moved.
+    private var activeDragView: View? = null
+    private var dragStartOrder: List<String>? = null
+
+    private fun resolveSelectableItemBackground(view: View): Int {
+        val value = android.util.TypedValue()
+        view.context.theme.resolveAttribute(android.R.attr.selectableItemBackground, value, true)
+        return value.resourceId
+    }
+
+    private fun collectionOrder(): List<String> =
+        model.repository.collectionsSnapshot().map { it.id }
+
+    // Did the drag sequence itself reorder the collections? A plain list
+    // comparison would also react to a repository change that landed
+    // mid-drag (a sync, add, or delete from another path). Compare only
+    // the collections present both at pickup and at drop, in their
+    // relative order: additions and removals alone keep that order, while
+    // a drag crossing moves one collection past another and changes it.
+    private fun dragChangedOrder(start: List<String>, end: List<String>): Boolean {
+        if (start == end) {
+            return false
+        }
+        val startIds = start.toHashSet()
+        val endIds = end.toHashSet()
+        return start.filter { it in endIds } != end.filter { it in startIds }
+    }
+
+    private fun liftCollectionRow(view: View) {
+        // A previous drag whose clearView has not run yet (quick re-grab)
+        // is put back to rest first so no row keeps a stale lift.
+        activeDragView?.let { if (it !== view) resetCollectionRowLift(it) }
+        activeDragView = view
+        // Keep the earliest unconfirmed baseline. A quick re-grab during
+        // the previous drop's recover animation can skip that drop's
+        // clearView entirely (ItemTouchHelper drops an overridden recover
+        // animation), so a baseline still set here belongs to a drag whose
+        // result was never confirmed. The final settle then compares
+        // against the order from before the whole re-grab sequence.
+        if (dragStartOrder == null) {
+            dragStartOrder = collectionOrder()
+        }
+        view.setTag(R.id.collection_row_drag_background, true)
+        (view.parent as? RecyclerView)?.setTag(R.id.collection_row_drag_background, view)
+        view.animate().cancel()
+        view.background = ContextCompat.getDrawable(this, R.drawable.collection_row_dragging_bg)
+        val lift = COLLECTION_DRAG_LIFT_DP * resources.displayMetrics.density
+        view.animate()
+            .scaleX(COLLECTION_DRAG_SCALE)
+            .scaleY(COLLECTION_DRAG_SCALE)
+            .translationZ(lift)
+            .setDuration(COLLECTION_DRAG_LIFT_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+        // Pickup haptic: ItemTouchHelper already plays LONG_PRESS on the
+        // row when a drag starts, so no second pulse is added here.
+    }
+
+    private fun settleCollectionRow() {
+        val view = activeDragView ?: return
+        view.animate().cancel()
+        view.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .translationZ(0f)
+            .setDuration(COLLECTION_DRAG_SETTLE_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+    }
+
+    private fun resetCollectionRowLift(view: View) {
+        view.animate().cancel()
+        view.scaleX = 1f
+        view.scaleY = 1f
+        view.translationZ = 0f
+        view.elevation = 0f
+        if (view.getTag(R.id.collection_row_drag_background) != null) {
+            view.setBackgroundResource(resolveSelectableItemBackground(view))
+            view.setTag(R.id.collection_row_drag_background, null)
+        }
+        (view.parent as? RecyclerView)?.let { parent ->
+            if (parent.getTag(R.id.collection_row_drag_background) === view) {
+                parent.setTag(R.id.collection_row_drag_background, null)
+            }
+        }
+        if (activeDragView === view) {
+            activeDragView = null
+        }
     }
 
     // #444: drop feedback. A plain confirmation the order is saved - no undo
@@ -1048,6 +1201,13 @@ class HomeActivity : SentinelActivity() {
         const val TAG_FIRST_RUN_RESTORE_SHEET = "first_run_restore_choice_sheet"
         const val REQUEST_KEY_FIRST_RUN_RESTORE = "first_run_restore_choice_result"
         const val TAG_DOJO_SETUP = "home_dojo_setup_sheet"
+
+        // Drag lift: 2% grow and 8dp rise over 120 ms, settle over 150 ms.
+        private const val COLLECTION_DRAG_SCALE = 1.02f
+        private const val COLLECTION_DRAG_LIFT_DP = 8f
+        private const val COLLECTION_DRAG_LIFT_MS = 120L
+        private const val COLLECTION_DRAG_SETTLE_MS = 150L
+
         const val REQUEST_KEY_DOJO_SETUP = "home_dojo_setup_result"
     }
 }

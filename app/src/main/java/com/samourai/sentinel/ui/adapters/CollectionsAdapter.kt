@@ -156,8 +156,63 @@ CollectionsAdapter : RecyclerView.Adapter<CollectionHolder>() {
     fun isDragEnabled(): Boolean = dragEnabled
 
     // #429: symmetric register/remove - see testnetChangeListener.
+    override fun onViewRecycled(holder: CollectionHolder) {
+        super.onViewRecycled(holder)
+        resetStaleDragLift(holder.view, recycled = true)
+    }
+
+    /**
+     * A row lifted for a drag must never come back scaled, raised, or
+     * wearing the lifted card background. While a row is lifted it carries
+     * the collection_row_drag_background tag, and its RecyclerView carries
+     * the same tag pointing at that row, so a bind of the row still being
+     * dragged (a repository emission rebinds mid-drag) leaves the lift
+     * alone. Any other tagged row, and any recycled row, goes back to rest.
+     */
+    private fun resetStaleDragLift(view: View, recycled: Boolean = false) {
+        val lifted = view.getTag(R.id.collection_row_drag_background) != null
+        if (!lifted) {
+            if (view.scaleX != 1f || view.scaleY != 1f || view.translationZ != 0f) {
+                view.animate().cancel()
+                view.scaleX = 1f
+                view.scaleY = 1f
+                view.translationZ = 0f
+            }
+            return
+        }
+        val parent = view.parent as? RecyclerView
+        val activeDrag = parent?.getTag(R.id.collection_row_drag_background) === view
+        if (activeDrag && !recycled) {
+            return
+        }
+        view.animate().cancel()
+        view.scaleX = 1f
+        view.scaleY = 1f
+        view.translationZ = 0f
+        view.elevation = 0f
+        val value = android.util.TypedValue()
+        view.context.theme.resolveAttribute(android.R.attr.selectableItemBackground, value, true)
+        if (value.resourceId != 0) {
+            view.setBackgroundResource(value.resourceId)
+        }
+        view.setTag(R.id.collection_row_drag_background, null)
+        // A recycled row is already detached, so look up the host through
+        // the RecyclerView this adapter is attached to.
+        if (recycled) {
+            val host = parent ?: attachedRecyclerView
+            if (host != null && host.getTag(R.id.collection_row_drag_background) === view) {
+                host.setTag(R.id.collection_row_drag_background, null)
+            }
+        }
+    }
+
+    // Host RecyclerView, kept so a recycled (detached) row can still clear
+    // the host's active-drag tag.
+    private var attachedRecyclerView: RecyclerView? = null
+
     override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
         super.onAttachedToRecyclerView(recyclerView)
+        attachedRecyclerView = recyclerView
         prefsUtil.addListener(testnetChangeListener)
         // #429 device leg 2: a change-flicker mitigation on hosts
         // that run a SimpleItemAnimator at attach (the
@@ -173,6 +228,9 @@ CollectionsAdapter : RecyclerView.Adapter<CollectionHolder>() {
 
     override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
         prefsUtil.removeListener(testnetChangeListener)
+        if (attachedRecyclerView === recyclerView) {
+            attachedRecyclerView = null
+        }
         super.onDetachedFromRecyclerView(recyclerView)
     }
 
@@ -202,6 +260,7 @@ CollectionsAdapter : RecyclerView.Adapter<CollectionHolder>() {
 //    }
 
     override fun onBindViewHolder(holder: CollectionHolder, position: Int) {
+        resetStaleDragLift(holder.view)
         val df = DecimalFormat("#")
         df.minimumIntegerDigits = 1
         df.minimumFractionDigits = 8

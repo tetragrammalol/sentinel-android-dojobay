@@ -1,0 +1,474 @@
+package com.samourai.sentinel.ui.settings
+
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.view.View
+import android.view.ViewGroup
+import android.widget.TextView
+import androidx.test.core.app.ApplicationProvider
+import com.google.android.material.textfield.TextInputEditText
+import com.samourai.sentinel.R
+import com.samourai.sentinel.core.access.AccessFactory
+import com.samourai.sentinel.data.db.SentinelCollectionStore
+import com.samourai.sentinel.data.repository.CollectionRepository
+import com.samourai.sentinel.ui.utils.PrefsUtil
+import com.samourai.wallet.crypto.AESUtil
+import com.samourai.wallet.crypto.BackupCodec
+import com.samourai.wallet.util.CharSequenceX
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.koin.android.ext.koin.androidContext
+import org.koin.core.context.GlobalContext
+import org.koin.core.context.startKoin
+import org.koin.core.context.stopKoin
+import org.koin.dsl.module
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
+import timber.log.Timber
+import java.io.File
+
+/**
+ * #825: a backup envelope pasted or typed into the password field is
+ * moved to the backup box; an ordinary password with braces or quotes
+ * stays put; an empty clipboard paste says so; the guard logs nothing.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class ImportPasswordGuardTest {
+
+    private lateinit var app: Application
+    private lateinit var prefs: PrefsUtil
+    private var savedPinHash: String? = null
+    private var savedPinKey: String? = null
+    private var savedPinEnabled: Boolean? = null
+    private var savedAdmitted = false
+    private var savedLastPin = 0L
+    private var controller: ActivityController<ImportBackUpActivity>? = null
+
+    @Before
+    fun setUp() {
+        if (GlobalContext.getOrNull() != null) stopKoin()
+        app = ApplicationProvider.getApplicationContext()
+        prefs = PrefsUtil(app)
+        savedPinHash = prefs.pinHash
+        savedPinKey = prefs.pinKeyMaterial
+        savedPinEnabled = prefs.pinEnabled
+        prefs.pinHash = ""
+        prefs.pinKeyMaterial = ""
+        prefs.pinEnabled = false
+        savedAdmitted = staticBoolean("sessionAdmitted")
+        savedLastPin = staticLong("lastPin")
+        val access = AccessFactory.getInstance(app)
+        access.admitSession()
+        access.updatePin()
+        startKoin {
+            androidContext(app)
+            modules(module {
+                single { prefs }
+                single { access }
+                single { SentinelCollectionStore() }
+                single { CollectionRepository() }
+            })
+        }
+    }
+
+    @After
+    fun tearDown() {
+        controller?.pause()?.stop()?.destroy()
+        controller = null
+        if (GlobalContext.getOrNull() != null) stopKoin()
+        prefs.pinHash = savedPinHash
+        prefs.pinKeyMaterial = savedPinKey
+        prefs.pinEnabled = savedPinEnabled
+        staticBoolean("sessionAdmitted", savedAdmitted)
+        staticLong("lastPin", savedLastPin)
+    }
+
+    @Test
+    fun `only backup shaped text counts as an envelope`() {
+        assertTrue(looksLikeBackupEnvelope("""{"format":3,"version":55,"time":1,"payload":"abc"}"""))
+        assertTrue(looksLikeBackupEnvelope("""{"version":2,"time":1,"payload":"abc"}"""))
+        assertTrue(looksLikeBackupEnvelope("""{"external":true,"payload":"abc"}"""))
+        assertTrue(looksLikeBackupEnvelope("  {\"time\":1,\"payload\":\"x\"}  "))
+        assertFalse(looksLikeBackupEnvelope("""{"payload":"x"}"""))
+        assertFalse(looksLikeBackupEnvelope("""p@ss{"word"}"""))
+        assertFalse(looksLikeBackupEnvelope("""{"quoted":"password"}"""))
+        assertFalse(looksLikeBackupEnvelope(""))
+        assertFalse(looksLikeBackupEnvelope("correct horse battery staple"))
+    }
+
+    @Test
+    fun `a leading byte order mark or zero width space still counts as an envelope`() {
+        val envelope = """{"format":3,"version":55,"time":1,"payload":"abc"}"""
+        assertTrue(looksLikeBackupEnvelope("\uFEFF" + envelope))
+        assertTrue(looksLikeBackupEnvelope("  \uFEFF" + envelope))
+        assertTrue(looksLikeBackupEnvelope("\uFEFF  " + envelope))
+        assertTrue(looksLikeBackupEnvelope("\u200B" + envelope))
+        assertTrue(looksLikeBackupEnvelope("\u200B\uFEFF " + envelope))
+        assertTrue(looksLikeBackupEnvelope(envelope + "\uFEFF"))
+        assertTrue(looksLikeBackupEnvelope("\u00A0" + envelope))
+        // Invisible prefixes do not turn an ordinary password into an envelope.
+        assertFalse(looksLikeBackupEnvelope("\uFEFF" + """{"payload":"x"}"""))
+        assertFalse(looksLikeBackupEnvelope("\u200B" + """p@ss{"word"}"""))
+        assertFalse(looksLikeBackupEnvelope("\uFEFF correct horse battery staple"))
+    }
+
+    @Test
+    fun `a tail truncated envelope still counts as an envelope`() {
+        val envelope = """{"format":3,"version":55,"time":1,"payload":"abc"}"""
+        assertTrue(looksLikeBackupEnvelope(envelope.dropLast(1)))
+        assertTrue(looksLikeBackupEnvelope(envelope.dropLast(6)))
+        assertTrue(looksLikeBackupEnvelope("\uFEFF" + envelope.dropLast(5)))
+        // Without the envelope keys, or with a closing brace followed by
+        // other text, the field keeps its text.
+        assertFalse(looksLikeBackupEnvelope("""{"payload":"x"""))
+        assertFalse(looksLikeBackupEnvelope("""{"quoted":"password"""))
+        assertFalse(looksLikeBackupEnvelope("""p@ss{"word"""))
+        assertFalse(looksLikeBackupEnvelope(envelope + " and more"))
+        assertFalse(looksLikeBackupEnvelope("correct horse battery staple"))
+    }
+
+    @Test
+    fun `an envelope typed into the password field moves to the backup box`() {
+        val activity = launch()
+        val valid = BackupCodec.encrypt(VALID_INNER, PASSWORD, 55, 1_700_000_000_000L)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText(valid)
+        awaitCondition {
+            activity.findViewById<View>(R.id.importStartBtn).visibility == View.VISIBLE &&
+                activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString()
+                    .contains(activity.getString(R.string.import_backup_loaded))
+        }
+        assertEquals("", password.text.toString())
+        val card = activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString()
+        assertTrue(card.startsWith(activity.getString(R.string.import_backup_loaded)))
+        assertTrue(snackbarTexts(activity).contains(activity.getString(R.string.import_backup_moved_note)))
+    }
+
+    @Test
+    fun `a byte order mark prefixed envelope in the password field moves to the backup box`() {
+        val activity = launch()
+        val valid = BackupCodec.encrypt(VALID_INNER, PASSWORD, 55, 1_700_000_000_000L)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText("\uFEFF" + valid)
+        awaitLoaded(activity)
+        assertEquals("", password.text.toString())
+        assertTrue(snackbarTexts(activity).contains(activity.getString(R.string.import_backup_moved_note)))
+    }
+
+    @Test
+    fun `a zero width space prefixed envelope in the password field moves to the backup box`() {
+        val activity = launch()
+        val valid = BackupCodec.encrypt(VALID_INNER, PASSWORD, 55, 1_700_000_000_000L)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText("\u200B" + valid)
+        awaitLoaded(activity)
+        assertEquals("", password.text.toString())
+    }
+
+    @Test
+    fun `a tail truncated envelope in the password field moves and is reported damaged`() {
+        val activity = launch()
+        val valid = BackupCodec.encrypt(VALID_INNER, PASSWORD, 55, 1_700_000_000_000L)
+        val truncated = valid.dropLast(20)
+        assertFalse(truncated.trimEnd().endsWith("}"))
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText(truncated)
+        awaitCondition {
+            snackbarTexts(activity).contains(activity.getString(R.string.backup_damaged_or_incomplete))
+        }
+        assertEquals("", password.text.toString())
+        assertEquals("", activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString())
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.importStartBtn).visibility)
+    }
+
+    @Test
+    fun `an invalid envelope shaped password does not clear a loaded backup`() {
+        val activity = launch()
+        val valid = BackupCodec.encrypt(VALID_INNER, PASSWORD, 55, 1_700_000_000_000L)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val card = activity.findViewById<TextView>(R.id.importPayloadTextView)
+        password.setText(valid)
+        awaitLoaded(activity)
+        val loadedCard = card.text.toString()
+        val details = activity.findViewById<TextView>(R.id.importPayloadDetails).text.toString()
+        assertTrue(loadedCard.startsWith(activity.getString(R.string.import_backup_loaded)))
+
+        password.setText("""{"payload":"x","time":1}""")
+        awaitCondition {
+            password.text.toString().isEmpty() &&
+                snackbarTexts(activity).any {
+                    it == activity.getString(R.string.backup_damaged_or_incomplete) ||
+                        it == activity.getString(R.string.invalid_payload)
+                }
+        }
+        ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+        assertEquals("", password.text.toString())
+        assertEquals(loadedCard, card.text.toString())
+        assertEquals(details, activity.findViewById<TextView>(R.id.importPayloadDetails).text.toString())
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.importPayloadDetailsToggle).visibility)
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.importStartBtn).visibility)
+        assertTrue(activity.findViewById<View>(R.id.importStartBtn).isEnabled)
+    }
+
+    @Test
+    fun `a truncated pairing envelope with a nested object still counts as an envelope`() {
+        val pairing = """{"external":{"name":"Ashigaru","version":"2.0.0"},"payload":"QUJD"}"""
+        assertTrue(looksLikeBackupEnvelope(pairing.dropLast(1)))
+        assertTrue(looksLikeBackupEnvelope(pairing.dropLast(6)))
+        assertTrue(looksLikeBackupEnvelope("\uFEFF" + pairing.dropLast(1)))
+        // A closed object followed by other text is not a truncated envelope.
+        assertFalse(looksLikeBackupEnvelope(pairing + " and more"))
+        assertFalse(looksLikeBackupEnvelope("""{"external":{"name":"Ashigaru"}} tail"""))
+        // Braces inside strings do not close the object.
+        assertTrue(looksLikeBackupEnvelope("""{"time":1,"payload":"a}b"""))
+        assertFalse(looksLikeBackupEnvelope("""{"time":1,"payload":"a{b"} and more"""))
+        // Password text with braces stays a password.
+        assertFalse(looksLikeBackupEnvelope("""p@ss{"word"}!"""))
+        assertFalse(looksLikeBackupEnvelope("""{"quoted":"password"} x"""))
+    }
+
+    @Test
+    fun `a truncated pairing envelope in the password field moves and is reported damaged`() {
+        val activity = launch()
+        val truncated = pairingEnvelope().dropLast(1)
+        assertFalse(truncated.endsWith("}"))
+        assertTrue(truncated.contains("}"))
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText(truncated)
+        awaitCondition {
+            snackbarTexts(activity).contains(activity.getString(R.string.backup_damaged_or_incomplete))
+        }
+        assertEquals("", password.text.toString())
+        assertEquals("", activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString())
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.importStartBtn).visibility)
+    }
+
+    @Test
+    fun `password text with a closing brace and trailing text stays in the password field`() {
+        val activity = launch()
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val typed = BackupCodec.encrypt(VALID_INNER, PASSWORD, 55, 1_700_000_000_000L) + " and more"
+        password.setText(typed)
+        ShadowLooper.idleMainLooper()
+        assertEquals(typed, password.text.toString())
+        assertEquals("", activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString())
+    }
+
+    @Test
+    fun `a malformed pairing envelope from the password field does not replace a loaded backup`() {
+        val activity = launch()
+        val valid = BackupCodec.encrypt(VALID_INNER, PASSWORD, 55, 1_700_000_000_000L)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val card = activity.findViewById<TextView>(R.id.importPayloadTextView)
+        password.setText(valid)
+        awaitLoaded(activity)
+        val loadedCard = card.text.toString()
+        val details = activity.findViewById<TextView>(R.id.importPayloadDetails).text.toString()
+
+        password.setText("""{"external":true,"payload":"x"}""")
+        awaitCondition {
+            password.text.toString().isEmpty() &&
+                snackbarTexts(activity).contains(activity.getString(R.string.backup_damaged_or_incomplete))
+        }
+        ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+        assertEquals(loadedCard, card.text.toString())
+        assertEquals(details, activity.findViewById<TextView>(R.id.importPayloadDetails).text.toString())
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.importStartBtn).visibility)
+        assertTrue(activity.findViewById<View>(R.id.importStartBtn).isEnabled)
+    }
+
+    @Test
+    fun `a real pairing envelope in the password field still loads`() {
+        val activity = launch()
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText(pairingEnvelope())
+        awaitLoaded(activity)
+        assertEquals("", password.text.toString())
+        assertTrue(looksLikePairingCiphertext(JSONObject(pairingEnvelope())))
+        assertFalse(looksLikePairingCiphertext(JSONObject("""{"external":true,"payload":"x"}""")))
+    }
+
+    @Test
+    fun `a password with braces or quotes is not rerouted`() {
+        val activity = launch()
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val typed = "p@ss{\"word\"}"
+        password.setText(typed)
+        ShadowLooper.idleMainLooper()
+        assertEquals(typed, password.text.toString())
+        assertEquals("", activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString())
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.importStartBtn).visibility)
+        assertTrue(snackbarTexts(activity).isEmpty())
+    }
+
+    @Test
+    fun `an empty clipboard paste says so`() {
+        val activity = launch()
+        val cm = app.getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("empty", ""))
+        activity.findViewById<View>(R.id.importPastePayloadBtn).performClick()
+        ShadowLooper.idleMainLooper()
+        assertEquals(
+            listOf(activity.getString(R.string.import_clipboard_empty)),
+            snackbarTexts(activity),
+        )
+    }
+
+    @Test
+    fun `a clip with no text counts as empty`() {
+        val activity = launch()
+        val cm = app.getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("empty", null))
+        activity.findViewById<View>(R.id.importPastePayloadBtn).performClick()
+        ShadowLooper.idleMainLooper()
+        assertEquals(
+            listOf(activity.getString(R.string.import_clipboard_empty)),
+            snackbarTexts(activity),
+        )
+    }
+
+    @Test
+    fun `the guard logs nothing at runtime while rerouting`() {
+        val lines = ArrayList<String>()
+        val tree = object : Timber.Tree() {
+            override fun log(priority: Int, tag: String?, message: String, t: Throwable?) {
+                lines.add(message)
+            }
+        }
+        val activity = launch()
+        val valid = BackupCodec.encrypt(VALID_INNER, PASSWORD, 55, 1_700_000_000_000L)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        Timber.plant(tree)
+        try {
+            password.setText("\uFEFF" + valid)
+            awaitLoaded(activity)
+            assertEquals("", password.text.toString())
+            password.setText(valid.dropLast(20))
+            awaitCondition { password.text.toString().isEmpty() }
+            password.setText("""{"payload":"x","time":1}""")
+            awaitCondition { password.text.toString().isEmpty() }
+            password.setText("p@ss{\"word\"}")
+            ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+            // Let the background validation of the refused candidates finish.
+            Thread.sleep(500)
+            ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+        } finally {
+            Timber.uproot(tree)
+        }
+        assertEquals(emptyList<String>(), lines)
+    }
+
+    @Test
+    fun `the guard helper logs nothing`() {
+        val shape = source("app/src/main/java/com/samourai/sentinel/ui/settings/BackupEnvelopeShape.kt")
+        assertFalse(shape.contains("Timber"))
+        assertFalse(shape.contains("Log."))
+        assertFalse(shape.contains("println"))
+        val activity = source("app/src/main/java/com/samourai/sentinel/ui/settings/ImportBackUpActivity.kt")
+        val guard = activity.substringAfter("addTextChangedListener(afterTextChanged = {")
+            .substringBefore("binding.importPastePayloadBtn.setOnClickListener")
+        assertTrue(guard.contains("looksLikeBackupEnvelope(typed)"))
+        assertFalse(guard.contains("Timber"))
+        assertFalse(guard.contains("Log."))
+        assertFalse(guard.contains("println"))
+    }
+
+    private fun awaitLoaded(activity: ImportBackUpActivity) {
+        awaitCondition {
+            activity.findViewById<View>(R.id.importStartBtn).visibility == View.VISIBLE &&
+                activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString()
+                    .contains(activity.getString(R.string.import_backup_loaded))
+        }
+    }
+
+    private fun awaitCondition(timeoutMs: Long = 10_000L, predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+            if (predicate()) return
+            Thread.sleep(20)
+        }
+        ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+        assertTrue("Timed out waiting for condition", predicate())
+    }
+
+    private fun snackbarTexts(activity: ImportBackUpActivity): List<String> {
+        val found = ArrayList<String>()
+        fun walk(view: View) {
+            if (view.id == R.id.mainText && view is TextView && view.isShown) {
+                val text = view.text?.toString().orEmpty()
+                if (text.isNotEmpty()) found.add(text)
+            }
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) walk(view.getChildAt(i))
+            }
+        }
+        walk(activity.window.decorView)
+        return found
+    }
+
+    private fun source(relative: String): String {
+        val file = sequenceOf(File(relative), File(relative.removePrefix("app/")))
+            .firstOrNull { it.isFile }
+            ?: error("missing $relative from ${File(".").absolutePath}")
+        return file.readText()
+    }
+
+    private fun launch(): ImportBackUpActivity {
+        val created = Robolectric.buildActivity(ImportBackUpActivity::class.java).setup()
+        controller = created
+        return created.get()
+    }
+
+    private fun staticBoolean(name: String): Boolean {
+        val field = AccessFactory::class.java.getDeclaredField(name)
+        field.isAccessible = true
+        return field.getBoolean(null)
+    }
+
+    private fun staticBoolean(name: String, value: Boolean) {
+        val field = AccessFactory::class.java.getDeclaredField(name)
+        field.isAccessible = true
+        field.setBoolean(null, value)
+    }
+
+    private fun staticLong(name: String): Long {
+        val field = AccessFactory::class.java.getDeclaredField(name)
+        field.isAccessible = true
+        return field.getLong(null)
+    }
+
+    private fun staticLong(name: String, value: Long) {
+        val field = AccessFactory::class.java.getDeclaredField(name)
+        field.isAccessible = true
+        field.setLong(null, value)
+    }
+
+    private fun pairingEnvelope(): String {
+        val encrypted = AESUtil.encrypt(
+            """{"watch-only":[]}""",
+            CharSequenceX("apple banana cherry"),
+            AESUtil.DefaultPBKDF2Iterations,
+        )
+        return JSONObject()
+            .put("external", JSONObject().put("name", "Ashigaru").put("version", "2.0.0"))
+            .put("payload", encrypted)
+            .toString()
+    }
+
+    companion object {
+        private const val PASSWORD = "correct horse"
+        private const val VALID_INNER = """{"collections":[],"prefs":{"selectedCurrency":"USD"}}"""
+    }
+}

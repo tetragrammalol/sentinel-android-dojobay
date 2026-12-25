@@ -274,6 +274,8 @@ Leave the release-signing environment variables unset (`CI_RELEASE_KEYSTORE`,
 `app/build/outputs/apk/production/release/app-production-release-unsigned.apk`.
 Use the same toolchain as the container: Temurin JDK 21.0.8+9, the Gradle
 version in the tag's wrapper, Android SDK platform 35 and build-tools 34.0.0.
+GitHub Actions CI uses Azul Zulu 21 (21.0.13+1.2), so a comparison against the
+CI build can differ because of the JDK.
 A mismatch outside the container can come from a different JDK or build
 environment; it isn't by itself proof of tampering.
 

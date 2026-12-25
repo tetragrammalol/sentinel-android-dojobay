@@ -139,7 +139,7 @@ class MigrationLeaveTest {
         val message = waitForLeaveMessage(activity)
         assertTrue(message.contains("protected by your PIN"))
         tapLeave(activity)
-        val notice = waitForSnack(activity)
+        val notice = waitForSnack(activity, "could not read or protect")
         assertTrue(notice.contains("could not read or protect"))
         assertFalse(notice.contains("in the clear"))
         assertFalse(activity.isFinishing)
@@ -157,7 +157,7 @@ class MigrationLeaveTest {
         assertTrue(message.contains("could not read"))
         assertFalse(message.contains("in the clear"))
         tapLeave(activity)
-        val notice = waitForSnack(activity)
+        val notice = waitForSnack(activity, "could not read or protect")
         assertTrue(notice.contains("could not read or protect"))
         assertFalse(notice.contains("in the clear"))
         assertFalse(activity.isFinishing)
@@ -252,8 +252,8 @@ class MigrationLeaveTest {
         ShadowLooper.idleMainLooper()
     }
 
-    private fun waitForSnack(activity: MigrationActivity): String {
-        waitUntil { snackText(activity) != null }
+    private fun waitForSnack(activity: MigrationActivity, expect: String): String {
+        waitUntil { snackText(activity)?.contains(expect) == true }
         return snackText(activity)!!
     }
 

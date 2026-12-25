@@ -287,7 +287,7 @@ class ImportBackUpActivity : SentinelActivity() {
         binding.importPasswordInput.filters = arrayOf<InputFilter>(
             InputFilter { source, start, end, _, _, _ ->
                 val inserted = source.subSequence(start, end)
-                if (inserted.isNotEmpty() && looksLikeBackupEnvelope(inserted.toString())) {
+                if (inserted.isNotEmpty() && looksLikeBackupEnvelope(inserted)) {
                     // Filters run inside the text change, so the move is
                     // posted until that change has finished.
                     val backup = inserted.toString()
@@ -1189,7 +1189,11 @@ class ImportBackUpActivity : SentinelActivity() {
         binding.importPasswordInput.setText("")
         passwordGuardMoving = false
         binding.importPasswordInputLayout.error = null
-        deliverImportPayload(stripBackupEnvelopeEdges(text), fromPasswordField = true)
+        // Text still over the cap after edge stripping is reported too
+        // large by intake whatever its edges are, so it is passed on
+        // without copying it.
+        val moved = if (backupEnvelopeOverIntakeCap(text)) text else stripBackupEnvelopeEdges(text)
+        deliverImportPayload(moved, fromPasswordField = true)
     }
 
     /**

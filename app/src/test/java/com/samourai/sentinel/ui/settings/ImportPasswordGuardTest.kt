@@ -613,6 +613,116 @@ class ImportPasswordGuardTest {
         assertFalse(guard.contains("println"))
     }
 
+    @Test
+    fun `the password field filter judges only the inserted slice of the source`() {
+        val activity = launch()
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val preFilter = password.filters.first()
+        val backup = largeCurrentBackup()
+        assertTrue(backup.length > 5000)
+        val loaded = activity.getString(R.string.import_backup_loaded)
+
+        // A backup slice inside a larger source buffer: only start until
+        // end is inserted, so the slice is moved to the backup box.
+        val prefix = "xx "
+        val wrapper = prefix + backup + " yy"
+        val kept = preFilter.filter(
+            wrapper,
+            prefix.length,
+            prefix.length + backup.length,
+            password.text,
+            0,
+            0,
+        )
+        assertEquals("", kept?.toString())
+        awaitLoaded(activity)
+        assertTrue(
+            activity.findViewById<TextView>(R.id.importPayloadTextView).text.toString().contains(loaded)
+        )
+        assertEquals("", password.text.toString())
+
+        // A plain slice inside a source buffer that holds a backup: the
+        // slice is not a backup, so the filter leaves it alone.
+        val plain = "correct horse"
+        val untouched = preFilter.filter(plain + backup, 0, plain.length, password.text, 0, 0)
+        assertEquals(null, untouched)
+        val middle = preFilter.filter(backup, 20, 23, password.text, 0, 0)
+        assertEquals(null, middle)
+        ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+        assertEquals("", password.text.toString())
+    }
+
+    @Test
+    fun `a very large envelope shaped paste is reported too large without a full scan`() {
+        val activity = launch()
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val huge = "  " + oversizedEnvelopeOf(10_000_000) + "\n"
+        assertTrue(huge.length > 10_000_000)
+        val tooLarge = importTooLargeMessage()
+
+        // Shape check alone, on the inserted slice.
+        var t = System.nanoTime()
+        val shaped = looksLikeBackupEnvelope(huge.subSequence(0, huge.length))
+        val shapeMs = (System.nanoTime() - t) / 1_000_000
+        assertTrue(shaped)
+        assertTrue("shape check took $shapeMs ms", shapeMs < 500)
+
+        // System paste path through the field's filters.
+        setClipboard(huge)
+        t = System.nanoTime()
+        password.onTextContextMenuItem(android.R.id.paste)
+        val pasteMs = (System.nanoTime() - t) / 1_000_000
+        var seen = awaitSeen(activity) { snackbarTexts(activity).contains(tooLarge) }
+        assertTrue(seen.contains(tooLarge))
+        assertFalse(seen.contains(activity.getString(R.string.backup_damaged_or_incomplete)))
+        assertEquals("", password.text.toString())
+        assertTrue("system paste took $pasteMs ms", pasteMs < 500)
+
+        // Paste icon path.
+        setClipboard(huge)
+        t = System.nanoTime()
+        clickPasswordPasteIcon(activity)
+        val iconMs = (System.nanoTime() - t) / 1_000_000
+        seen = awaitSeen(activity) { snackbarTexts(activity).contains(tooLarge) }
+        assertTrue(seen.contains(tooLarge))
+        assertEquals("", password.text.toString())
+        assertTrue("paste icon took $iconMs ms", iconMs < 500)
+    }
+
+    @Test
+    fun `oversized envelopes keep their shape in either key order and padded backups under the cap still load`() {
+        val cap = com.samourai.sentinel.util.ImportLimits.BACKUP_MAX_BYTES
+        // Markers first, payload last (current backup), tail truncated.
+        assertTrue(looksLikeBackupEnvelope(oversizedEnvelopeOf(cap + 1000)))
+        // Payload first, markers after it (pairing envelope).
+        val payloadFirst = "{\"payload\":\"" + "QUJD".repeat(cap / 4 + 1000) +
+            "\",\"version\":2,\"external\":true}"
+        assertTrue(payloadFirst.length > cap)
+        assertTrue(looksLikeBackupEnvelope(payloadFirst))
+        // Large text that is not an envelope stays out.
+        assertFalse(looksLikeBackupEnvelope("{" + "a".repeat(cap + 1000) + "}"))
+        assertFalse(looksLikeBackupEnvelope("x" + oversizedEnvelopeOf(cap + 1000)))
+
+        // Over the cap only because of surrounding whitespace: still loads.
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        val pad = " ".repeat(cap - backup.length + 10)
+        val padded = pad + backup + pad
+        assertTrue(padded.length > cap)
+        assertTrue(backup.length < cap)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText(padded)
+        awaitLoaded(activity)
+        assertEquals("", password.text.toString())
+    }
+
+    /** An envelope shaped string of about [chars] characters with no closing brace. */
+    private fun oversizedEnvelopeOf(chars: Int): String {
+        val sb = StringBuilder("{\"format\":3,\"version\":55,\"time\":1,\"payload\":\"")
+        while (sb.length < chars) sb.append("QUJDRA")
+        return sb.toString()
+    }
+
     private fun setClipboard(text: String) {
         val cm = app.getSystemService(ClipboardManager::class.java)
         cm.setPrimaryClip(ClipData.newPlainText("Sentinel BackUp", text))

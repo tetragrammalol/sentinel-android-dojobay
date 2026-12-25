@@ -19,6 +19,8 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.DialogFragment
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.access.AccessFactory
+import com.samourai.sentinel.core.access.PinAttemptThrottle
+import com.samourai.sentinel.core.access.PrefsPinAttemptStore
 import com.samourai.sentinel.databinding.FragmentLockScreenBinding
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import org.koin.java.KoinJavaComponent.inject
@@ -75,6 +77,12 @@ class LockScreenDialog() : DialogFragment() {
     /** #415: true while the prompt slot shows the wrong-PIN advisory. */
     private var advisoryShowing = false
 
+    /** #791: true while the pad refuses input because of a wrong-PIN wait. */
+    private var lockoutActive = false
+
+    /** #791: the one-second countdown while [lockoutActive]. */
+    private var lockoutTick: Runnable? = null
+
     private var _binding: FragmentLockScreenBinding? = null
     private val binding get() = _binding!!
 
@@ -102,6 +110,11 @@ class LockScreenDialog() : DialogFragment() {
         // erase, import PIN).
         requireActivity().window.acquireHideUntrustedOverlays(this)
         binding.pinEntryView.setConfirmClickListener {
+            // #791: a confirm while locked is refused; the ticker owns the prompt.
+            if (lockoutActive) {
+                refreshLockout()
+                return@setConfirmClickListener
+            }
             val chars = userInput.copyChars()
             userInput.clear()
             // The digits are taken. Clear the mask and the keypad length
@@ -138,6 +151,11 @@ class LockScreenDialog() : DialogFragment() {
         prefsUtil.scramblePin?.let { binding.pinEntryView.setScramble(it) }
         prefsUtil.haptics?.let { binding.pinEntryView.isHapticFeedbackEnabled = it }
         binding.pinEntryView.setEntryListener { key, _ ->
+            // #791: digits are refused while the wait runs.
+            if (lockoutActive) {
+                refreshLockout()
+                return@setEntryListener
+            }
             restorePromptAfterAdvisory()
             if (userInput.length <= AccessFactory.MAX_PIN_LENGTH - 1) {
                 hapticFeedBack()
@@ -151,6 +169,11 @@ class LockScreenDialog() : DialogFragment() {
             }
         }
         binding.pinEntryView.setClearListener { clearType ->
+            // #791: backspace and clear are refused while the wait runs.
+            if (lockoutActive) {
+                refreshLockout()
+                return@setClearListener
+            }
             restorePromptAfterAdvisory()
             if (clearType === PinEntryView.KeyClearTypes.CLEAR) {
                 userInput.backspace()
@@ -167,11 +190,14 @@ class LockScreenDialog() : DialogFragment() {
             }
             setPinMaskView()
         }
+        // #791: a pad opened during a wait starts in it.
+        refreshLockout()
     }
 
     override fun onDestroyView() {
         // Digits typed and not yet confirmed must not wait for GC.
         userInput.clear()
+        stopLockoutTick()
         restoreHostWindowProtections()
         super.onDestroyView()
     }
@@ -257,6 +283,8 @@ class LockScreenDialog() : DialogFragment() {
             binding.lockScreenText.setTextColor(ContextCompat.getColor(requireContext(), R.color.red))
             advisoryShowing = true
         }
+        // #791: a wrong PIN that crossed the limit swaps to the wait state.
+        refreshLockout()
     }
 
     /**
@@ -273,7 +301,65 @@ class LockScreenDialog() : DialogFragment() {
         binding.lockScreenText.text = message
         binding.lockScreenText.setTextColor(ContextCompat.getColor(requireContext(), R.color.red))
         advisoryShowing = true
+        // #791: a throttled verdict keeps the pad in the wait state.
+        refreshLockout()
     }
+
+    /**
+     * #791: enters or refreshes the wait state from the stored lockout.
+     * While locked the pad clears any typed digits, hides the check
+     * button, shows the remaining seconds in red, and re-checks once a
+     * second until the wait expires.
+     */
+    private fun refreshLockout() {
+        // #791: only the pads that check the device PIN share its wait.
+        // Import checks an imported backup's own PIN, and set/confirm
+        // choose a new PIN, so a device lockout must not block them.
+        if (!enforcesLockout()) return
+        val remaining = throttle().remainingLockoutMs()
+        if (remaining <= 0L) {
+            if (lockoutActive) {
+                lockoutActive = false
+                stopLockoutTick()
+                binding.lockScreenText.text = lockScreenMessage
+                binding.lockScreenText.setTextColor(promptDefaultColor)
+                advisoryShowing = false
+            }
+            return
+        }
+        lockoutActive = true
+        binding.pinEntryMaskLayout.removeAllViews()
+        binding.pinEntryView.removeUserInput()
+        userInput.clear()
+        binding.pinEntryView.hideCheckButton()
+        val seconds = (remaining + 999L) / 1000L
+        binding.lockScreenText.text = getString(R.string.pin_throttled, seconds)
+        binding.lockScreenText.setTextColor(ContextCompat.getColor(requireContext(), R.color.red))
+        advisoryShowing = true
+        scheduleLockoutTick()
+    }
+
+    private fun scheduleLockoutTick() {
+        val root = _binding?.root ?: return
+        stopLockoutTick()
+        val tick = Runnable { refreshLockout() }
+        lockoutTick = tick
+        root.postDelayed(tick, LOCKOUT_TICK_MS)
+    }
+
+    private fun stopLockoutTick() {
+        lockoutTick?.let { _binding?.root?.removeCallbacks(it) }
+        lockoutTick = null
+    }
+
+    private fun enforcesLockout(): Boolean =
+        purpose == PURPOSE_UNLOCK || purpose == PURPOSE_GATE || purpose == PURPOSE_REMOVE
+
+    private fun throttle(): PinAttemptThrottle =
+        PinAttemptThrottle(
+            PrefsPinAttemptStore(prefsUtil),
+            lockoutNowForTest ?: { PinAttemptThrottle.monotonicNowMs() }
+        )
 
     companion object {
         const val ARG_MESSAGE = "lock_screen_dialog_arg_message"
@@ -289,6 +375,11 @@ class LockScreenDialog() : DialogFragment() {
 
         /** Settings actions that check the current PIN, then run. */
         const val PURPOSE_GATE = "gate"
+
+        /** #791: injectable clock for the wait countdown. Null uses the monotonic clock. */
+        internal var lockoutNowForTest: (() -> Long)? = null
+
+        private const val LOCKOUT_TICK_MS = 1_000L
 
         fun newInstance(message: String, requestKey: String, purpose: String): LockScreenDialog =
             LockScreenDialog().apply {

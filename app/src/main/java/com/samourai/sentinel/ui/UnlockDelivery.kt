@@ -66,8 +66,11 @@ internal suspend fun deliverUnlockResult(
  * or does not verify, its key is gone, or the PIN data is missing). The
  * lock screen then offers an erase, behind a confirmation. A transient
  * failure ([UnavailableReason.TRY_AGAIN]) never does.
+ *
+ * #791: a throttled attempt is transient too, so it never offers the erase.
  */
-internal fun UnavailableReason.offersErase(): Boolean = this != UnavailableReason.TRY_AGAIN
+internal fun UnavailableReason.offersErase(): Boolean =
+    this != UnavailableReason.TRY_AGAIN && this != UnavailableReason.THROTTLED
 
 /**
  * #790: after a successful unlock, which has already tried to seal the

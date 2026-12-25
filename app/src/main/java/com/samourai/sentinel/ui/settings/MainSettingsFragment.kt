@@ -24,7 +24,9 @@ import androidx.preference.PreferenceFragmentCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.samourai.sentinel.R
 import com.samourai.sentinel.core.access.AccessFactory
+import com.samourai.sentinel.core.access.PinAttemptThrottle
 import com.samourai.sentinel.core.access.PinMaterialStore
+import com.samourai.sentinel.core.access.PrefsPinAttemptStore
 import com.samourai.sentinel.core.access.PinVault
 import com.samourai.sentinel.core.access.PrefsPinMaterialStore
 import com.samourai.sentinel.core.access.UnlockResult
@@ -111,6 +113,9 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
     private val kdfOverlay by lazy { KdfProgressOverlay(requireActivity()) }
 
     private var gateBusy = false
+
+    /** #791: true while a PIN removal check runs, so a second entry waits. */
+    private var removeBusy = false
 
     internal var gatePinVerifier: (String) -> UnlockResult = { pin -> PinVault(prefsUtil).verify(pin) }
 
@@ -1034,6 +1039,9 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
     }
 
     private fun removePinCode(pin: String, lockScreenDialog: LockScreenDialog, checkBox: CheckBoxPreference) {
+        // #791: one removal check at a time, like unlockBusy and gateBusy.
+        if (removeBusy) return
+        removeBusy = true
         // #355: disable() re-derives the key (Argon2id) to verify first.
         kdfOverlay.show("Removing pin\u2026")
         val filesDir = requireContext().filesDir
@@ -1048,8 +1056,15 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                     }
                     ok
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                // #791: a failed write must not crash the settings screen.
+                Timber.e(t, "PIN removal failed")
+                false
             } finally {
                 kdfOverlay.dismiss()
+                removeBusy = false
             }
             // #708: same late-result guard as #663 for the Settings gate.
             // A result that arrives after the pad has been dismissed must
@@ -1068,10 +1083,24 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                 checkBox.isChecked = false
                 refreshLegacySentinelNotice()
                 parentFragmentManager.popBackStack()
+            } else if (removalThrottled()) {
+                // #791: the wait refused the check, so the PIN was never
+                // judged. Show the wait instead of the wrong-PIN cross.
+                lockScreenDialog.resetPad(pinRemovalWaitMessage())
             } else {
                 lockScreenDialog.showError()
             }
         }
+    }
+
+    /** #791: true while the shared wrong-PIN wait refuses PIN checks. */
+    private fun removalThrottled(): Boolean =
+        PinAttemptThrottle(PrefsPinAttemptStore(prefsUtil)).isLocked()
+
+    private fun pinRemovalWaitMessage(): String {
+        val remaining = PinAttemptThrottle(PrefsPinAttemptStore(prefsUtil)).remainingLockoutMs()
+        val seconds = (remaining + 999L) / 1000L
+        return getString(R.string.pin_throttled, seconds)
     }
 
     private fun setPinCode(pin: String, it: CheckBoxPreference) {

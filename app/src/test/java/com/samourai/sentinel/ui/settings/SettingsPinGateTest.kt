@@ -615,7 +615,12 @@ class SettingsPinGateTest {
         assertEquals(LockScreenDialog.PURPOSE_CONFIRM, confirm!!.purpose)
         confirmPinOnPad(confirm, RIGHT_PIN)
         idle()
-        waitUntil("PIN is saved") { prefs.pinEnabled == true && prefs.isPinConfigured() }
+        // PinVault.enable writes pinEnabled on the IO thread before the
+        // remaining IO work finishes and the Main continuation checks the
+        // row, so waiting on the saved prefs alone can return early.
+        waitUntil("PIN is saved and the row is checked") {
+            prefs.pinEnabled == true && prefs.isPinConfigured() && box.isChecked
+        }
         assertTrue(box.isChecked)
         assertHandoffEmpty()
         assertFalse(settings.isFinishing)

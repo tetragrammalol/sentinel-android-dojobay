@@ -130,6 +130,38 @@ class ImportPasswordClipboardReadGateTest {
     }
 
     @Test
+    fun `typing a 24 character alphanumeric password one by one never reads the clipboard`() {
+        val activity = launch()
+        setClipboard(largeCurrentBackup())
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val connection = password.onCreateInputConnection(EditorInfo())!!
+        CountingClipboardManager.reads = 0
+        val typed = "aB3dE5fG7hJ9kL1mN3pQ5rS7"
+        for (c in typed) {
+            connection.commitText(c.toString(), 1)
+            ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+        }
+        assertEquals(typed, password.text.toString())
+        assertEquals(0, CountingClipboardManager.reads)
+    }
+
+    @Test
+    fun `typing the start of the clipboard backup one by one never reads the clipboard`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        setClipboard(backup)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val connection = password.onCreateInputConnection(EditorInfo())!!
+        CountingClipboardManager.reads = 0
+        for (c in backup.take(24)) {
+            connection.commitText(c.toString(), 1)
+            ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
+        }
+        assertEquals(backup.take(24), password.text.toString())
+        assertEquals(0, CountingClipboardManager.reads)
+    }
+
+    @Test
     fun `a cut paste piece still reads the clipboard and recovers the backup`() {
         val activity = launch()
         val backup = largeCurrentBackup()

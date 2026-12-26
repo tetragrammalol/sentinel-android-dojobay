@@ -374,7 +374,7 @@ class ImportPasswordClipboardRecoveryTest {
     }
 
     @Test
-    fun `an inner chunk typed character by character leaves no trailing characters`() {
+    fun `an inner chunk pasted as one chunk and followed by a short tail leaves no trailing characters`() {
         val activity = launch()
         val backup = largeCurrentBackup()
         setClipboard(backup)
@@ -385,10 +385,11 @@ class ImportPasswordClipboardRecoveryTest {
         val chunk = run.value.substring(5, 25)
         val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
         val connection = password.onCreateInputConnection(EditorInfo())!!
-        for (c in chunk) {
-            connection.commitText(c.toString(), 1)
-            idle()
-        }
+        // A split keyboard paste delivers multi-character chunks.
+        connection.commitText(chunk, 1)
+        idle()
+        val chunkEnd = run.range.first + 25
+        connection.commitText(backup.substring(chunkEnd, chunkEnd + 3), 1)
         awaitSeen(activity) { loaded(activity) }
         idle()
         assertEquals("", password.text.toString())
@@ -450,6 +451,203 @@ class ImportPasswordClipboardRecoveryTest {
         assertFalse(loaded(activity))
     }
 
+
+    // R1: typing right after a recovered paste never loses characters.
+
+    @Test
+    fun `typing the next backup characters one by one right after a cut prefix reroute keeps them`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        setClipboard(backup)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val connection = password.onCreateInputConnection(EditorInfo())!!
+        connection.commitText(backup.take(5000), 1)
+        awaitSeen(activity) { loaded(activity) }
+        val typed = backup.substring(5000, 5004) + "Secret9"
+        for (c in typed) {
+            connection.commitText(c.toString(), 1)
+            idle()
+        }
+        assertEquals(typed, password.text.toString())
+    }
+
+    @Test
+    fun `typing the next backup character right after a cut prefix reroute keeps it`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        setClipboard(backup)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val connection = password.onCreateInputConnection(EditorInfo())!!
+        connection.commitText(backup.take(5000), 1)
+        awaitSeen(activity) { loaded(activity) }
+        connection.commitText(backup.substring(5000, 5001), 1)
+        idle()
+        assertEquals(backup.substring(5000, 5001), password.text.toString())
+    }
+
+    @Test
+    fun `typing the next backup characters one by one after an inner chunk reroute keeps them`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        setClipboard(backup)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val connection = password.onCreateInputConnection(EditorInfo())!!
+        connection.commitText(backup.substring(200, 900), 1)
+        awaitSeen(activity) { loaded(activity) }
+        val typed = backup.substring(900, 904) + "Qw7"
+        for (c in typed) {
+            connection.commitText(c.toString(), 1)
+            idle()
+        }
+        assertEquals(typed, password.text.toString())
+    }
+
+    @Test
+    fun `a multi character tail inside the burst is dropped and after the burst is kept`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        setClipboard(backup)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val connection = password.onCreateInputConnection(EditorInfo())!!
+        connection.commitText(backup.dropLast(3), 1)
+        idle()
+        clockMs += BACKUP_PASTE_BURST_MS - 1
+        connection.commitText(backup.takeLast(3), 1)
+        awaitSeen(activity) { loaded(activity) }
+        assertEquals("", password.text.toString())
+
+        val second = launchSecond()
+        val password2 = second.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val connection2 = password2.onCreateInputConnection(EditorInfo())!!
+        connection2.commitText(backup.dropLast(3), 1)
+        idle()
+        clockMs += BACKUP_PASTE_BURST_MS + 1
+        connection2.commitText(backup.takeLast(3), 1)
+        idle()
+        assertEquals(backup.takeLast(3), password2.text.toString())
+    }
+
+    // R2: accumulated single keystrokes never trigger recovery.
+
+    @Test
+    fun `typing the first 20 characters of the clipboard backup one by one keeps them`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        setClipboard(backup)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val connection = password.onCreateInputConnection(EditorInfo())!!
+        val typed = backup.take(20)
+        for (c in typed) {
+            connection.commitText(c.toString(), 1)
+            idle()
+        }
+        assertEquals(typed, password.text.toString())
+        assertFalse(loaded(activity))
+    }
+
+    @Test
+    fun `typing a 16 character run from inside the clipboard backup one by one keeps it`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        setClipboard(backup)
+        val payloadStart = backup.indexOf("\"payload\":\"") + "\"payload\":\"".length
+        val run = Regex("[A-Za-z0-9]{25,}").find(backup, payloadStart)!!
+        val typed = run.value.substring(5, 21)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val connection = password.onCreateInputConnection(EditorInfo())!!
+        for (c in typed) {
+            connection.commitText(c.toString(), 1)
+            idle()
+        }
+        assertEquals(typed, password.text.toString())
+        assertFalse(loaded(activity))
+    }
+
+    // R4: drag and drop is not swapped even after the field inserts it.
+
+    @Test
+    fun `drag and drop of a substantial backup piece stays in the field`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        setClipboard(backup)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val dragged = backup.substring(200, 240)
+        receive(password, dragged, ContentInfoCompat.SOURCE_DRAG_AND_DROP)
+        idle()
+        assertEquals(dragged, password.text.toString())
+        assertFalse(loaded(activity))
+    }
+
+    @Test
+    fun `a clipboard paste after a drag and drop is still recovered`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        setClipboard(backup)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        receive(password, backup.substring(200, 240), ContentInfoCompat.SOURCE_DRAG_AND_DROP)
+        idle()
+        password.setText("")
+        idle()
+        val connection = password.onCreateInputConnection(EditorInfo())!!
+        connection.commitText(backup.take(5000), 1)
+        awaitSeen(activity) { loaded(activity) }
+        assertEquals("", password.text.toString())
+    }
+
+    // R5: the remembered backup is released when the screen stops.
+
+    private fun rememberedBackup(activity: ImportBackUpActivity): String? {
+        val f = ImportBackUpActivity::class.java.getDeclaredField("recoveredBackupPaste").apply { isAccessible = true }
+        return f.get(activity) as String?
+    }
+
+    @Test
+    fun `stopping and destroying the screen clears the remembered backup`() {
+        val activity = launch()
+        val backup = largeCurrentBackup()
+        setClipboard(backup)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        password.setText(backup.take(5000))
+        awaitSeen(activity) { loaded(activity) }
+        assertTrue(rememberedBackup(activity) != null)
+        controller!!.pause().stop()
+        assertNull(rememberedBackup(activity))
+        controller!!.destroy()
+        controller = null
+        assertNull(rememberedBackup(activity))
+    }
+
+    // R6: the 16 character boundary.
+
+    @Test
+    fun `a pasted prefix of 15 characters is not recovered and 16 characters is recovered`() {
+        val backup = largeCurrentBackup()
+        assertEquals(16, BACKUP_PASTE_PIECE_MIN_CHARS)
+        assertFalse(mayBeCutBackupPastePiece(backup.take(15)))
+        assertTrue(mayBeCutBackupPastePiece(backup.take(16)))
+        assertNull(clipboardBackupForPasswordCandidate(backup.take(15), backup))
+        assertEquals(backup, clipboardBackupForPasswordCandidate(backup.take(16), backup))
+
+        val activity = launch()
+        setClipboard(backup)
+        val password = activity.findViewById<TextInputEditText>(R.id.importPasswordInput)
+        val connection = password.onCreateInputConnection(EditorInfo())!!
+        connection.commitText(backup.take(15), 1)
+        idle()
+        assertEquals(backup.take(15), password.text.toString())
+        assertFalse(loaded(activity))
+        password.setText("")
+        idle()
+        connection.commitText(backup.take(16), 1)
+        awaitSeen(activity) { loaded(activity) }
+        assertEquals("", password.text.toString())
+    }
+
+    private fun launchSecond(): ImportBackUpActivity {
+        controller?.pause()?.stop()?.destroy()
+        return launch()
+    }
+
     private fun idle() {
         repeat(3) {
             ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
@@ -496,9 +694,14 @@ class ImportPasswordClipboardRecoveryTest {
         return BackupCodec.encrypt(inner, "correct horse", 55, 1_700_000_000_000L)
     }
 
+    /** Manual monotonic clock, so the split paste burst window is deterministic. */
+    private var clockMs = 10_000L
+
     private fun launch(): ImportBackUpActivity {
         val created = Robolectric.buildActivity(ImportBackUpActivity::class.java).setup()
         controller = created
+        clockMs = 10_000L
+        created.get().monotonicClockMs = { clockMs }
         return created.get()
     }
 

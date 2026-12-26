@@ -4,6 +4,7 @@ import android.Manifest
 import android.animation.StateListAnimator
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.InputFilter
 import android.view.View
 import android.view.ViewGroup
@@ -103,12 +104,23 @@ class ImportBackUpActivity : SentinelActivity() {
     private var passwordGuardMoving = false
 
     // The whole backup moved out of the password field by the last
-    // recovery, and the piece of it that triggered the recovery. Later
-    // chunks of the same split paste continue that piece and are dropped,
-    // however short they are and whenever they arrive. Any other edit
-    // ends this, so the password typed next is left alone.
+    // recovery, the piece of it that triggered the recovery, and when
+    // that happened. Later multi-character chunks of the same split
+    // paste continue that piece and are dropped only inside a short
+    // burst after the move. Single character keystrokes are never
+    // dropped, so the password typed next is left alone.
     private var recoveredBackupPaste: String? = null
     private var recoveredBackupPiece: String = ""
+    private var recoveredBackupPasteAtMs: Long = 0L
+
+    /** Monotonic clock for the split paste burst window. Tests replace it. */
+    internal var monotonicClockMs: () -> Long = { SystemClock.elapsedRealtime() }
+
+    // Set while text handed back by the receive content listener, such
+    // as drag and drop, is inserted into the password field, so the
+    // filter and watcher do not swap it for the clipboard backup.
+    private var insertingReturnedContent = false
+    private var returnedContentClearPosted = false
     private val prefsUtil: PrefsUtil by inject(PrefsUtil::class.java)
     private var requireRestart = false
     private val viewModel: ImportBackUpViewModel by viewModels()
@@ -307,6 +319,7 @@ class ImportBackUpActivity : SentinelActivity() {
             if (source != ContentInfoCompat.SOURCE_CLIPBOARD &&
                 source != ContentInfoCompat.SOURCE_INPUT_METHOD
             ) {
+                markReturnedContentInsertion()
                 return@setOnReceiveContentListener payload
             }
             val clip = payload.clip
@@ -318,6 +331,7 @@ class ImportBackUpActivity : SentinelActivity() {
                 // the main thread with no size bound.
                 val text = item.text
                 if (text == null && item.uri != null) {
+                    markReturnedContentInsertion()
                     return@setOnReceiveContentListener payload
                 }
                 received.append(text ?: item.coerceToText(this@ImportBackUpActivity))
@@ -332,6 +346,7 @@ class ImportBackUpActivity : SentinelActivity() {
                 return@setOnReceiveContentListener null
             }
             if (!mayBeCutBackupPastePiece(receivedText)) {
+                markReturnedContentInsertion()
                 return@setOnReceiveContentListener payload
             }
             val whole = clipboardBackupForPasswordCandidate(receivedText, clipboardTextForImport())
@@ -339,6 +354,7 @@ class ImportBackUpActivity : SentinelActivity() {
                 rerouteBackupFromPasswordField(whole, receivedText)
                 null
             } else {
+                markReturnedContentInsertion()
                 payload
             }
         }
@@ -357,13 +373,20 @@ class ImportBackUpActivity : SentinelActivity() {
                 val inserted = source.subSequence(start, end)
                 if (inserted.isEmpty()) return@InputFilter null
                 val insertedText = inserted.toString()
-                // A later chunk of a split paste continues the piece
-                // that moved the backup. Drop it, however short it is.
+                if (insertingReturnedContent) return@InputFilter null
+                // A later multi-character chunk of a split paste
+                // continues the piece that moved the backup. Drop it
+                // when it arrives inside the burst after the move.
                 if (swallowContinuedBackupPasteChunk(insertedText)) {
                     return@InputFilter ""
                 }
                 // Any other edit ends the dropping of later chunks.
-                if (!passwordGuardMoving) forgetRecoveredBackupPaste()
+                // A single character keystroke is left in the field and
+                // ends it too, unless it continues the piece inside the
+                // burst, in which case it may be a one character tail.
+                if (!passwordGuardMoving && !keepsBurstForSingleKeystroke(insertedText)) {
+                    forgetRecoveredBackupPaste()
+                }
                 if (looksLikeBackupEnvelope(inserted)) {
                     // A cut start of the clipboard backup is moved as
                     // the whole clipboard backup, and remembered as
@@ -393,13 +416,26 @@ class ImportBackUpActivity : SentinelActivity() {
             },
             InputFilter.LengthFilter(PASSWORD_FIELD_MAX_CHARS),
         )
+        // Counts how many characters this change inserted, so recovery
+        // can tell a paste sized insertion from a single keystroke.
+        binding.importPasswordInput.addTextChangedListener(
+            onTextChanged = { _, _, _, count -> lastPasswordChangeCount = count },
+        )
         binding.importPasswordInput.addTextChangedListener(afterTextChanged = {
             val typed = binding.importPasswordInput.text?.toString().orEmpty()
+            val insertedCount = lastPasswordChangeCount
             if (passwordGuardMoving) return@addTextChangedListener
-            // A chunk that landed in the field before the backup was
-            // moved, or that continues the moved piece, is cleared.
-            val recovered = recoveredBackupPaste
-            if (recovered != null && typed.isNotEmpty()) {
+            if (insertingReturnedContent) {
+                insertingReturnedContent = false
+                binding.importPasswordInputLayout.error = null
+                return@addTextChangedListener
+            }
+            // A multi-character chunk that landed in the field before
+            // the backup was moved, or that continues the moved piece
+            // inside the burst, is cleared. Text typed one character at
+            // a time is never cleared here.
+            val recovered = recoveredBackupInBurst()
+            if (recovered != null && typed.isNotEmpty() && insertedCount >= 2) {
                 val piece = stripBackupEnvelopeEdges(typed)
                 if (piece.isNotEmpty() &&
                     (recovered.contains(piece) && piece == recoveredBackupPiece ||
@@ -411,11 +447,14 @@ class ImportBackUpActivity : SentinelActivity() {
                     clearPasswordFieldAfterBackupMove()
                     return@addTextChangedListener
                 }
-                forgetRecoveredBackupPaste()
             }
-            // The clipboard is read only when the field holds text long
-            // and shaped enough to be a cut or split paste piece.
-            val whole = if (mayBeCutBackupPastePiece(typed)) {
+            // Recovery runs only when this change inserted a paste sized
+            // piece at once. Text built up by single keystrokes is never
+            // recovered, and the clipboard is read only when this change
+            // inserted text long and shaped enough to be a cut or split
+            // paste piece.
+            val pasteSizedChange = insertedCount >= BACKUP_PASTE_PIECE_MIN_CHARS
+            val whole = if (pasteSizedChange && mayBeCutBackupPastePiece(typed)) {
                 clipboardBackupForPasswordCandidate(typed, clipboardTextForImport())
             } else {
                 null
@@ -1309,17 +1348,58 @@ class ImportBackUpActivity : SentinelActivity() {
      * The remembered backup is used, so this never reads the clipboard.
      */
     private fun swallowContinuedBackupPasteChunk(text: String): Boolean {
-        val recovered = recoveredBackupPaste ?: return false
+        val recovered = recoveredBackupInBurst() ?: return false
         val piece = stripBackupEnvelopeEdges(text)
-        if (piece.isEmpty()) return false
+        // Single character insertions are manual keystrokes.
+        if (piece.length < 2) return false
         if (!continuesBackupPiece(recovered, recoveredBackupPiece, piece)) return false
         recoveredBackupPiece += piece
         return true
     }
 
+    private var lastPasswordChangeCount = 0
+
     private fun forgetRecoveredBackupPaste() {
         recoveredBackupPaste = null
         recoveredBackupPiece = ""
+        recoveredBackupPasteAtMs = 0L
+    }
+
+    /** The remembered backup while the split paste burst is still open, else null. */
+    private fun recoveredBackupInBurst(): String? {
+        val recovered = recoveredBackupPaste ?: return null
+        if (monotonicClockMs() - recoveredBackupPasteAtMs > BACKUP_PASTE_BURST_MS) {
+            forgetRecoveredBackupPaste()
+            return null
+        }
+        return recovered
+    }
+
+    /**
+     * True when [text] is a single character that continues the moved
+     * piece inside the burst. It is not dropped, but the burst stays
+     * open so a later multi-character chunk is still dropped.
+     */
+    private fun keepsBurstForSingleKeystroke(text: String): Boolean {
+        val recovered = recoveredBackupInBurst() ?: return false
+        val piece = stripBackupEnvelopeEdges(text)
+        return piece.length == 1 && continuesBackupPiece(recovered, recoveredBackupPiece, piece)
+    }
+
+    /**
+     * Marks the insertion that follows when the receive content listener
+     * hands content back to the field, so it is not swapped for the
+     * clipboard backup. The mark is cleared after that insertion, or on
+     * the next loop pass when nothing was inserted.
+     */
+    private fun markReturnedContentInsertion() {
+        insertingReturnedContent = true
+        if (returnedContentClearPosted) return
+        returnedContentClearPosted = true
+        binding.importPasswordInput.post {
+            returnedContentClearPosted = false
+            insertingReturnedContent = false
+        }
     }
 
     private fun clearPasswordFieldAfterBackupMove() {
@@ -1358,6 +1438,7 @@ class ImportBackUpActivity : SentinelActivity() {
             }
             recoveredBackupPaste = clip
             recoveredBackupPiece = strippedPiece
+            recoveredBackupPasteAtMs = monotonicClockMs()
         }
     }
 
@@ -2082,7 +2163,13 @@ class ImportBackUpActivity : SentinelActivity() {
         outState.putBoolean(STATE_HOLD_IMPORT_CHROME, importButtonHeld)
     }
 
+    override fun onStop() {
+        forgetRecoveredBackupPaste()
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        forgetRecoveredBackupPaste()
         supportFragmentManager.unregisterFragmentLifecycleCallbacks(importPadLifecycle)
         accessibilityBeforePad.clear()
         // #358: the import derive blocks on IO. viewModelScope is

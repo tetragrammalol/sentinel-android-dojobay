@@ -259,6 +259,12 @@ private fun topLevelObjectClosedAtEnd(text: String): Boolean {
 internal const val BACKUP_PASTE_PIECE_MIN_CHARS = 16
 
 /**
+ * How long after a backup is moved out of the password field later
+ * multi-character chunks of the same split paste are still dropped.
+ */
+internal const val BACKUP_PASTE_BURST_MS = 500L
+
+/**
  * True when [text] is long enough, and shaped enough, to be a piece of a
  * pasted backup. The password field checks this before it reads the
  * clipboard, so ordinary typing never reads the clipboard. A piece

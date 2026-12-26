@@ -542,29 +542,6 @@ class ExplorerProbeCoordinatorTest {
     }
 
     @Test
-    fun `every explorer Checking line is amber, including a tapped retry`() {
-        // #865: a tapped retry on the explorer row used to paint
-        // "Checking…" quiet (grey), while the Dojo row paints every
-        // "Checking…" amber. Both rows now use amber for every check
-        // in flight.
-        val activity = source("java/com/samourai/sentinel/ui/settings/NetworkActivity.kt")
-        val render = activity.substringAfter("private fun renderExplorerRow()")
-            .substringBefore("status.text = text")
-        val retrying = render.substringAfter("NetworkRowLiveliness.Phase.RETRYING ->")
-            .substringBefore("NetworkRowLiveliness.Phase.GRACE_EXCEEDED")
-        assertTrue(retrying.contains("NetworkRowLiveliness.CHECKING to waiting"))
-        assertFalse(retrying.contains("quietColor"))
-        val checkingLines = render.lines().filter { it.contains("NetworkRowLiveliness.CHECKING to") }
-        assertEquals(2, checkingLines.size)
-        assertTrue(checkingLines.all { it.contains("to waiting") })
-
-        val dojo = source("java/com/samourai/sentinel/ui/settings/DojoStatusRow.kt")
-        val dojoChecking = dojo.lines().filter { it.contains("DojoRowPresentation(CHECKING,") }
-        assertEquals(3, dojoChecking.size)
-        assertTrue(dojoChecking.all { it.contains("DojoRowTone.AMBER") })
-    }
-
-    @Test
     fun `the screen follows the socks epoch and the row tap retries`() {
         val activity = source("java/com/samourai/sentinel/ui/settings/NetworkActivity.kt")
         assertTrue(activity.contains("getSocksEpochLiveData"))

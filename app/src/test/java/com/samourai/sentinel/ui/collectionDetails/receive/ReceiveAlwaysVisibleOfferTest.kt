@@ -13,6 +13,11 @@ import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.data.db.SentinelRoomDb
 import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.data.repository.CollectionTxSyncResult
+import com.samourai.sentinel.data.Tx
+import com.samourai.sentinel.data.Out
+import com.samourai.sentinel.data.db.entity.LabelEntry
+import com.samourai.sentinel.ui.collectionDetails.send.derivedReceiveAddress
+import kotlinx.coroutines.runBlocking
 import com.samourai.sentinel.data.repository.LabelRepository
 import com.samourai.sentinel.data.repository.PubSyncHealth
 import com.samourai.sentinel.service.InboundCollectionRefreshCoordinator
@@ -55,6 +60,8 @@ class ReceiveAlwaysVisibleOfferTest {
     private val refreshGate = CompletableDeferred<Unit>()
     @Volatile
     private var holdRefresh = false
+    @Volatile
+    private var failRefresh = false
     private var viewModels = ViewModelStore()
     private var viewModelCount = 0
 
@@ -96,8 +103,12 @@ class ReceiveAlwaysVisibleOfferTest {
                             awaitReady = { true },
                             refresh = {
                                 if (holdRefresh) refreshGate.await()
-                                CollectionTxSyncResult.Fetched(1)
+                                // A transport failure that leaves the
+                                // pre-payment freshness CONFIRMED.
+                                if (failRefresh) CollectionTxSyncResult.Indeterminate()
+                                else CollectionTxSyncResult.Fetched(1)
                             },
+                            retryDelaysMs = emptyList(),
                         )
                     }
                 },
@@ -236,5 +247,166 @@ class ReceiveAlwaysVisibleOfferTest {
             selection(otherXpub),
         )
         assertEquals(otherPreview, late.offer)
+    }
+
+    private fun twoKeyCollection() = PubKeyCollection(
+        collectionLabel = "Desktop",
+        id = "desktop",
+        pubs = arrayListOf(pub(xpub), pub(otherXpub)),
+    )
+
+    /** Verified offer shown, payment round held, then the round fails unproven. */
+    private fun failedPaymentLock(vm: ReceiveViewModel): Pair<VerifiedReceiveOffer, ReceiveScreenState> {
+        PubSyncHealth.markSynced(xpub, System.currentTimeMillis(), incompleteHistory = false)
+        vm.dojoPaired = { true }
+        vm.setVisible(true)
+        vm.requestOffer(twoKeyCollection(), pub())
+        waitUntil { vm.offer.value?.resolution is ReceiveOfferResolution.Ready }
+        val verified = (vm.offer.value?.resolution as ReceiveOfferResolution.Ready).offer
+        var painted = receiveScreenState(vm.offer.value, selection(), null, null)
+        assertTrue(painted.actionable)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        holdRefresh = true
+        coordinator().request(listOf("desktop"))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(vm.offer.value?.paymentChecking == true)
+        painted = receiveScreenState(vm.offer.value, selection(), painted, selection())
+        assertFalse(painted.actionable)
+
+        failRefresh = true
+        holdRefresh = false
+        refreshGate.complete(Unit)
+        waitUntil {
+            coordinator().states.value["desktop"]?.phase == InboundCollectionRefreshCoordinator.Phase.FAILED &&
+                vm.offer.value?.paymentChecking == false &&
+                vm.offer.value?.resolution !is ReceiveOfferResolution.Waiting
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+        return verified to painted
+    }
+
+    @Test
+    fun `a failed payment refresh keeps the watched address not copyable`() {
+        val vm = receiveViewModel()
+        val (verified, painted) = failedPaymentLock(vm)
+        val settled = vm.offer.value
+        assertEquals(InboundCollectionRefreshCoordinator.Phase.FAILED, coordinator().states.value["desktop"]?.phase)
+        assertEquals("the failed payment check locks the watched address", verified.address, settled?.unconfirmedPaid)
+        val state = receiveScreenState(settled, selection(), painted, selection())
+        assertEquals(verified, state.offer)
+        assertFalse("a failed payment refresh never unlocks the watched address", state.actionable)
+    }
+
+    @Test
+    fun `returning or asking again keeps the failed payment lock`() {
+        val vm = receiveViewModel()
+        val (verified, paintedStart) = failedPaymentLock(vm)
+        var painted = receiveScreenState(vm.offer.value, selection(), paintedStart, selection())
+        assertFalse(painted.actionable)
+
+        vm.setVisible(false)
+        vm.setVisible(true)
+        val returned = vm.offer.value
+        assertEquals(verified.address, returned?.unconfirmedPaid)
+        painted = receiveScreenState(returned, selection(), painted, selection())
+        assertEquals(verified, painted.offer)
+        assertFalse("returning to the screen keeps the failed-payment lock", painted.actionable)
+
+        vm.requestOffer(twoKeyCollection(), pub())
+        val asked = vm.offer.value
+        assertEquals(verified.address, asked?.unconfirmedPaid)
+        painted = receiveScreenState(asked, selection(), painted, selection())
+        assertFalse("asking again for the same selection keeps the lock", painted.actionable)
+
+        waitUntil { vm.offer.value?.resolution !is ReceiveOfferResolution.Waiting }
+        shadowOf(Looper.getMainLooper()).idle()
+        painted = receiveScreenState(vm.offer.value, selection(), painted, selection())
+        assertFalse("the settled re-check keeps the lock", painted.actionable)
+    }
+
+    @Test
+    fun `switching to another key and back keeps the failed payment lock`() {
+        val vm = receiveViewModel()
+        val (verified, paintedStart) = failedPaymentLock(vm)
+        val locked = receiveScreenState(vm.offer.value, selection(), paintedStart, selection())
+        assertFalse(locked.actionable)
+
+        PubSyncHealth.markSynced(otherXpub, System.currentTimeMillis(), incompleteHistory = false)
+        vm.requestOffer(twoKeyCollection(), pub(otherXpub))
+        waitUntil {
+            vm.offer.value?.selection == selection(otherXpub) &&
+                vm.offer.value?.resolution is ReceiveOfferResolution.Ready
+        }
+        val other = receiveScreenState(vm.offer.value, selection(otherXpub), null, selection(otherXpub))
+        assertTrue("the other key verifies normally", other.actionable)
+
+        vm.requestOffer(twoKeyCollection(), pub())
+        val back = vm.offer.value
+        assertEquals("key A keeps its lock on the first emission back", verified.address, back?.unconfirmedPaid)
+        var painted = receiveScreenState(back, selection(), null, selection())
+        assertFalse(painted.actionable)
+        waitUntil {
+            vm.offer.value?.selection == selection() &&
+                vm.offer.value?.resolution !is ReceiveOfferResolution.Waiting
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+        val settled = vm.offer.value
+        assertEquals(verified.address, settled?.unconfirmedPaid)
+        painted = receiveScreenState(settled, selection(), painted, selection())
+        assertEquals(verified, painted.offer)
+        assertFalse("switching away and back keeps key A locked", painted.actionable)
+    }
+
+    @Test
+    fun `the local preview skips a labelled address`() {
+        val first = derivedReceiveAddress(xpub, AddressTypes.BIP84, 0)!!
+        runBlocking {
+            db.labelEntryDao().upsert(
+                LabelEntry(
+                    network = "mainnet", type = "addr", ref = first,
+                    label = "Handed out", origin = "manual",
+                    createdAt = 1L, updatedAt = 1L,
+                )
+            )
+        }
+        val vm = receiveViewModel()
+        vm.dojoPaired = { false }
+        vm.setVisible(true)
+        vm.requestOffer(collection(), pub())
+        waitUntil { vm.offer.value?.preview != null }
+        val preview = vm.offer.value?.preview
+        assertNotNull(preview)
+        assertTrue("the labelled address is skipped", preview!!.address != first)
+        assertEquals(1, preview.index)
+    }
+
+    @Test
+    fun `the local preview never returns a used standalone address`() {
+        val standalone = derivedReceiveAddress(xpub, AddressTypes.BIP84, 0)!!
+        runBlocking {
+            db.txDao().insertAll(
+                listOf(
+                    Tx(
+                        hash = "used-standalone", time = 1L, associatedPubKey = standalone,
+                        collectionId = "desktop", version = 1, locktime = 0, result = 1L,
+                        inputs = emptyList(), out = listOf(Out(0, 1000L, standalone, null)),
+                        block_height = 1L, confirmations = 1,
+                    )
+                )
+            )
+        }
+        val addressPub = PubKeyModel(pubKey = standalone, label = "Single", type = AddressTypes.ADDRESS, account_index = 0)
+        val vm = receiveViewModel()
+        vm.dojoPaired = { false }
+        vm.setVisible(true)
+        vm.requestOffer(
+            PubKeyCollection(collectionLabel = "Desktop", id = "desktop", pubs = arrayListOf(addressPub)),
+            addressPub,
+        )
+        waitUntil { vm.offer.value?.resolution !is ReceiveOfferResolution.Waiting || vm.offer.value?.preview != null }
+        Thread.sleep(200)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("a used standalone address is never previewed", null, vm.offer.value?.preview)
     }
 }

@@ -126,6 +126,7 @@ internal fun receiveScreenState(
             },
         )
     }
+    val lockedShown = update.unconfirmedPaid != null
     val note = if (resolution is ReceiveOfferResolution.Waiting) {
         ReceiveNote.Waiting(resolution.state, resolution.lastGoodSync, paymentChecking = false)
     } else {
@@ -154,8 +155,14 @@ internal fun receiveScreenState(
             ReceiveScreenState(null, false, generation, note)
         }
     }
-    val blocked = update.unconfirmedPaid != null && shown.address == update.unconfirmedPaid
-    return ReceiveScreenState(shown, !blocked, generation, note)
+    val blocked = lockedShown && shown.address == update.unconfirmedPaid
+    val shownNote = if (blocked && note is ReceiveNote.Waiting) {
+        // A failed payment lock is a payment check that did not confirm.
+        note.copy(paymentChecking = true)
+    } else {
+        note
+    }
+    return ReceiveScreenState(shown, !blocked, generation, shownNote)
 }
 
 /** A dialog action must revalidate its captured generation before use. */

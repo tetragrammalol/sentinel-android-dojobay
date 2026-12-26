@@ -12,7 +12,12 @@ import com.samourai.sentinel.data.db.dao.TxDao
 import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.data.repository.LabelRepository
 import com.samourai.sentinel.service.InboundCollectionRefreshCoordinator
+import com.samourai.sentinel.ui.collectionDetails.send.FreshWalk
 import com.samourai.sentinel.ui.collectionDetails.send.FreshnessState
+import com.samourai.sentinel.ui.collectionDetails.send.RECEIVE_WALK_CEILING
+import com.samourai.sentinel.ui.collectionDetails.send.derivedReceiveAddress
+import com.samourai.sentinel.ui.collectionDetails.send.firstFresh
+import com.samourai.sentinel.ui.collectionDetails.send.walkAddressMatches
 import com.samourai.sentinel.ui.collectionDetails.send.OwnAddressReservations
 import com.samourai.sentinel.ui.collectionDetails.send.RecentlyPaidOwnAddresses
 import com.samourai.sentinel.ui.collectionDetails.send.addressOfScript
@@ -38,6 +43,16 @@ internal data class ReceiveOfferUpdate(
     val generation: Int,
     val resolution: ReceiveOfferResolution,
     val paymentChecking: Boolean = false,
+    /**
+     * #868: the last verified offer of this selection, kept so a
+     * routine re-check or a payment check never blanks the screen.
+     */
+    val retained: VerifiedReceiveOffer? = null,
+    /**
+     * #868: the next address this key derives locally, shown from the
+     * first frame so the address is visible before the check resolves.
+     */
+    val preview: VerifiedReceiveOffer? = null,
 )
 
 /**
@@ -85,6 +100,12 @@ class ReceiveViewModel : ViewModel() {
 
     @Volatile
     private var currentOfferAddress: String? = null
+
+    /** #868: the last verified offer, with the selection it belongs to. */
+    private var lastReady: Pair<ReceiveOfferSelection, VerifiedReceiveOffer>? = null
+
+    private fun retainedFor(selection: ReceiveOfferSelection): VerifiedReceiveOffer? =
+        lastReady?.takeIf { it.first == selection }?.second
     private val offerReservation = OwnAddressReservations.register {
         currentOfferAddress
     }
@@ -137,7 +158,10 @@ class ReceiveViewModel : ViewModel() {
         request = next
         lastInboundSequence = inbound.states.value[collection.id]?.sequence
         offerJob?.cancel()
-        currentOfferAddress = null
+        val paymentChecking = paymentRoundInFlight(collection.id)
+        // #868: the reservation follows the address that stays on screen.
+        val retained = retainedFor(next.selection)
+        currentOfferAddress = retained?.address
         _offer.value = ReceiveOfferUpdate(
             next.selection,
             ++requestGeneration,
@@ -147,7 +171,9 @@ class ReceiveViewModel : ViewModel() {
             ),
             // #844: a payment-driven round already running keeps its
             // "Payment detected" label from the first emission.
-            paymentChecking = paymentRoundInFlight(collection.id),
+            paymentChecking = paymentChecking,
+            retained = retained,
+            preview = localPreview(next, retained),
         )
         // #844: opening the screen is a view trigger for this collection.
         requestRefreshIfStale(collection.id, pub.pubKey)
@@ -210,7 +236,10 @@ class ReceiveViewModel : ViewModel() {
     ) {
         offerJob?.cancel()
         val generation = ++requestGeneration
-        currentOfferAddress = null
+        // #868: a re-check keeps the verified address of this selection
+        // reserved and on screen while it runs.
+        val retained = retainedFor(target.selection)
+        currentOfferAddress = retained?.address
         _offer.value = ReceiveOfferUpdate(
             target.selection,
             generation,
@@ -219,6 +248,8 @@ class ReceiveViewModel : ViewModel() {
                 lastGoodSyncOf(listOf(target.pub.pubKey)),
             ),
             paymentChecking,
+            retained = retained,
+            preview = localPreview(target, retained),
         )
         offerJob = viewModelScope.launch(Dispatchers.Default) {
             val resolution = try {
@@ -242,12 +273,24 @@ class ReceiveViewModel : ViewModel() {
                     requestOffer(target, attempt + 1, paymentChecking)
                     return@withContext
                 }
-                currentOfferAddress = ready?.offer?.address
+                val settled = if (taken) ReceiveOfferResolution.Unverified else resolution
+                val verified = (settled as? ReceiveOfferResolution.Ready)?.offer
+                if (verified != null) {
+                    lastReady = target.selection to verified
+                } else if (settled == ReceiveOfferResolution.NoneFresh) {
+                    // The shown address has no fresh successor: forget it
+                    // as a verified offer so it is never actionable again.
+                    if (retainedFor(target.selection) != null) lastReady = null
+                }
+                val retained = retainedFor(target.selection)
+                currentOfferAddress = verified?.address ?: retained?.address
                 _offer.value = ReceiveOfferUpdate(
                     target.selection,
                     generation,
-                    if (taken) ReceiveOfferResolution.Unverified else resolution,
+                    settled,
                     paymentChecking,
+                    retained = retained,
+                    preview = if (verified != null) null else localPreview(target, retained),
                 )
             }
         }
@@ -336,6 +379,66 @@ class ReceiveViewModel : ViewModel() {
                 it
             }
         }
+    }
+
+    /**
+     * #868: the next address this key derives from local evidence only,
+     * so the screen can show an address before the synced check resolves.
+     * It starts at the stored counter (or past [retained] when a payment
+     * when [retained] is known paid or reserved), skips
+     * addresses other screens reserved and addresses this app just paid,
+     * and is trusted only when the independent derivation agrees. It is
+     * never actionable by itself: only a Ready result is.
+     */
+    private fun localPreview(
+        target: Request,
+        retained: VerifiedReceiveOffer?,
+    ): VerifiedReceiveOffer? = try {
+        val type = target.pub.type
+        val params = SentinelState.getNetworkParam()
+        if (type == null || params == null) {
+            null
+        } else {
+            val network = RecentlyPaidOwnAddresses.networkName(SentinelState.isTestNet())
+            val reserved = OwnAddressReservations.heldByOthers(offerReservation)
+            val recentlyPaid = { address: String ->
+                RecentlyPaidOwnAddresses.containsAddress(network, address, params)
+            }
+            if (type == AddressTypes.ADDRESS) {
+                VerifiedReceiveOffer(
+                    target.collection.id,
+                    target.pub.pubKey,
+                    target.pub.pubKey,
+                    target.pub.account_index,
+                )
+            } else {
+                val retainedKnownUsed = retained != null &&
+                    (recentlyPaid(retained.address) || retained.address in reserved)
+                // Advance past the verified offer only once it is known
+                // paid or reserved; a payment elsewhere keeps it.
+                val start = if (retained != null && retainedKnownUsed) {
+                    maxOf(target.pub.account_index, retained.index + 1)
+                } else {
+                    maxOf(target.pub.account_index, retained?.index ?: 0)
+                }
+                val found = firstFresh(
+                    start = start,
+                    ceiling = RECEIVE_WALK_CEILING,
+                    usedAddresses = reserved,
+                    isLabelled = { false },
+                    isRecentlyPaid = recentlyPaid,
+                    derive = { index -> derivedReceiveAddress(target.pub.pubKey, type, index) },
+                ) as? FreshWalk.Found
+                if (found == null || !walkAddressMatches(found.address, target.pub.pubKey, type, found.index)) {
+                    null
+                } else {
+                    VerifiedReceiveOffer(target.collection.id, target.pub.pubKey, found.address, found.index)
+                }
+            }
+        }
+    } catch (e: Exception) {
+        Timber.w("Receive preview failed: %s", e.javaClass.simpleName)
+        null
     }
 
     override fun onCleared() {

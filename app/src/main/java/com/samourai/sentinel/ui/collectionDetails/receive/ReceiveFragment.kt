@@ -101,12 +101,27 @@ class ReceiveFragment : Fragment() {
 
     private data class DisplayedOffer(
         val display: ReceiveOfferDisplay.Ready,
-        val bitmap: Bitmap,
+        val bitmap: Bitmap?,
         val generation: Int,
     )
 
     private var displayedOffer: DisplayedOffer? = null
     private var renderedGeneration = 0
+
+    // #868: the address on screen, kept across re-checks.
+    private var paintedState: ReceiveScreenState? = null
+    private var paintedSelection: ReceiveOfferSelection? = null
+    private var paintedAddress: String? = null
+    private var paintedBitmap: Bitmap? = null
+    private var pendingNoteText: String? = null
+    private var noteRevealPosted = false
+    private val noteReveal = Runnable {
+        noteRevealPosted = false
+        val text = pendingNoteText ?: return@Runnable
+        if (view == null) return@Runnable
+        receiveFreshnessNote.text = text
+        receiveFreshnessNote.visibility = View.VISIBLE
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -135,7 +150,9 @@ class ReceiveFragment : Fragment() {
             populateSpinner()
         }
         tvPath.text = getPath()
-        clearDisplayedOffer(ReceiveOfferDisplay.Checking)
+        // #868: no advisory text on the first frame; the address paints
+        // as soon as the selection is requested.
+        clearAddressArea()
         setUpToolBar()
 
         addressTypesSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -182,27 +199,7 @@ class ReceiveFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         receiveViewModel.offer.observe(viewLifecycleOwner) { update ->
-            val expected = selectedPubKey?.let {
-                ReceiveOfferSelection(collection.id, it)
-            }
-            when (val display = receiveOfferDisplay(update, expected)) {
-                is ReceiveOfferDisplay.Ready -> renderOffer(display)
-                else -> clearDisplayedOffer(display)
-            }
-            // #844: while the offer cannot be confirmed, say when the
-            // evidence was last checked - the Send screen's freshness
-            // copy, verbatim.
-            val waiting = update?.takeIf { it.selection == expected }?.resolution
-                as? ReceiveOfferResolution.Waiting
-            if (waiting == null) {
-                receiveFreshnessNote.visibility = View.GONE
-            } else {
-                receiveFreshnessNote.text = freshnessNoteText(
-                    requireContext(),
-                    FreshnessNote(waiting.state, collection.collectionLabel, waiting.lastGoodSync),
-                )
-                receiveFreshnessNote.visibility = View.VISIBLE
-            }
+            applyScreenState(update)
         }
         // #730: the collection arrives before attach (checkIntent),
         // so the ViewModel learns it with the first live view.
@@ -212,18 +209,23 @@ class ReceiveFragment : Fragment() {
 
     override fun onStart() {
         super.onStart()
-        clearDisplayedOffer(ReceiveOfferDisplay.Checking)
+        // #868: returning to the screen keeps the address on show while
+        // it is checked again.
         receiveViewModel.setVisible(true)
     }
 
     override fun onStop() {
         receiveViewModel.setVisible(false)
-        clearDisplayedOffer(ReceiveOfferDisplay.Checking)
+        cancelNoteReveal()
         super.onStop()
     }
 
     override fun onDestroyView() {
+        cancelNoteReveal()
         displayedOffer = null
+        paintedState = null
+        paintedSelection = null
+        paintedAddress = null
         super.onDestroyView()
     }
 
@@ -256,52 +258,138 @@ class ReceiveFragment : Fragment() {
 
     private fun requestSelectedOffer() {
         if (view == null) return
-        displayedOffer = null
-        clearDisplayedOffer(ReceiveOfferDisplay.Checking)
         val pub = selectedPub()
+        val next = pub?.let { ReceiveOfferSelection(collection.id, it.pubKey) }
+        if (next != paintedSelection) {
+            // #868: a different selection never inherits the previous
+            // one's address; the new one paints from its first emission.
+            displayedOffer = null
+            paintedState = null
+            paintedSelection = next
+            paintedAddress = null
+            cancelNoteReveal()
+            clearAddressArea()
+        }
         if (pub == null) {
-            clearDisplayedOffer(ReceiveOfferDisplay.Unavailable)
+            applyScreenState(null)
         } else {
             receiveViewModel.requestOffer(collection, pub)
         }
     }
 
-    private fun clearDisplayedOffer(display: ReceiveOfferDisplay) {
-        if (display is ReceiveOfferDisplay.Ready) {
-            renderOffer(display)
-            return
+    private fun expectedSelection(): ReceiveOfferSelection? =
+        selectedPubKey?.let { ReceiveOfferSelection(collection.id, it) }
+            ?: selectedPub()?.let { ReceiveOfferSelection(collection.id, it.pubKey) }
+
+    /** #868: paints the always-visible address and the quiet note. */
+    private fun applyScreenState(update: ReceiveOfferUpdate?) {
+        val expected = expectedSelection()
+        val state = receiveScreenState(update, expected, paintedState, paintedSelection)
+        paintedState = state
+        paintedSelection = expected
+        val offer = state.offer
+        if (offer == null) {
+            displayedOffer = null
+            if (state.note == ReceiveNote.Unavailable) {
+                clearAddressArea()
+                receiveAddressText.text = RECEIVE_UNAVAILABLE
+            }
+            activity?.invalidateOptionsMenu()
+        } else {
+            if (paintedAddress != offer.address || receiveQR.drawable == null) {
+                paintAddress(offer.address)
+            }
+            if (state.actionable) {
+                val ready = ReceiveOfferDisplay.Ready(state.generation, offer)
+                val current = displayedOffer
+                if (current == null || current.display.offer.address != offer.address) {
+                    renderedGeneration++
+                    displayedOffer = DisplayedOffer(ready, paintedBitmap, renderedGeneration)
+                } else {
+                    displayedOffer = current.copy(display = ready)
+                }
+                receiveAddressText.isEnabled = true
+            } else {
+                displayedOffer = null
+                receiveAddressText.isEnabled = true
+            }
+            activity?.invalidateOptionsMenu()
         }
-        displayedOffer = null
+        applyNote(state.note)
+    }
+
+    private fun clearAddressArea() {
         receiveQR.setImageDrawable(null)
-        receiveFreshnessNote.visibility = View.GONE
-        receiveAddressText.text = when (display) {
-            ReceiveOfferDisplay.Checking -> RECEIVE_CHECKING
-            ReceiveOfferDisplay.PaymentChecking -> RECEIVE_PAYMENT_CHECKING
-            else -> RECEIVE_UNAVAILABLE
-        }
+        receiveAddressText.text = ""
         receiveAddressText.isEnabled = false
+        receiveFreshnessNote.visibility = View.GONE
+        paintedAddress = null
+        paintedBitmap = null
         activity?.invalidateOptionsMenu()
     }
 
-    private fun renderOffer(display: ReceiveOfferDisplay.Ready) {
-        val address = display.offer.address
+    private fun paintAddress(address: String) {
         val width = Point().also {
             activity?.windowManager?.defaultDisplay?.getSize(it)
         }.x - 200
         val bitmap = generateQRCode(receiveUri(address), width)
-        if (bitmap == null) {
-            clearDisplayedOffer(ReceiveOfferDisplay.Unavailable)
-            return
-        }
-        renderedGeneration++
-        displayedOffer = DisplayedOffer(display, bitmap, renderedGeneration)
+        val previous = paintedAddress
+        paintedAddress = address
+        paintedBitmap = bitmap
         receiveAddressText.text = ZebraStripedAddress.stripe(requireContext(), address)
         receiveAddressText.isEnabled = true
-        receiveQR.setImageBitmap(bitmap)
+        // A QR that fails to encode keeps the previous image only if it
+        // was this same address; otherwise the address text still shows.
+        if (bitmap != null) {
+            receiveQR.setImageBitmap(bitmap)
+        } else if (previous != address) {
+            // Never leave another address's QR beside this address.
+            receiveQR.setImageDrawable(null)
+        }
         qrCacheDir().listFiles()?.forEach { file ->
             if (file.name != "offer-$renderedGeneration.png") file.delete()
         }
-        activity?.invalidateOptionsMenu()
+    }
+
+    private fun applyNote(note: ReceiveNote) {
+        when (note) {
+            ReceiveNote.None -> {
+                cancelNoteReveal()
+                receiveFreshnessNote.visibility = View.GONE
+            }
+            ReceiveNote.Unavailable -> {
+                cancelNoteReveal()
+                receiveFreshnessNote.text = RECEIVE_UNAVAILABLE
+                receiveFreshnessNote.visibility = View.VISIBLE
+            }
+            is ReceiveNote.Waiting -> {
+                val text = if (note.paymentChecking) {
+                    RECEIVE_PAYMENT_CHECKING
+                } else {
+                    freshnessNoteText(
+                        requireContext(),
+                        FreshnessNote(note.state, collection.collectionLabel, note.lastGoodSync),
+                    )
+                }
+                if (receiveFreshnessNote.visibility == View.VISIBLE) {
+                    receiveFreshnessNote.text = text
+                    return
+                }
+                pendingNoteText = text
+                if (!noteRevealPosted) {
+                    noteRevealPosted = true
+                    receiveFreshnessNote.postDelayed(noteReveal, RECEIVE_NOTE_GRACE_MS)
+                }
+            }
+        }
+    }
+
+    private fun cancelNoteReveal() {
+        if (::receiveFreshnessNote.isInitialized) {
+            receiveFreshnessNote.removeCallbacks(noteReveal)
+        }
+        noteRevealPosted = false
+        pendingNoteText = null
     }
 
     private fun copyDisplayedAddress(): Boolean {
@@ -336,8 +424,9 @@ class ReceiveFragment : Fragment() {
     private fun shareQR(generation: Int) {
         val current = displayedOffer?.takeIf { it.generation == generation } ?: return
         val file = File(qrCacheDir(), "offer-$generation.png")
+        val bitmap = current.bitmap ?: return
         try {
-            FileOutputStream(file).use { current.bitmap.compress(Bitmap.CompressFormat.PNG, 0, it) }
+            FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 0, it) }
             val clipboard = requireContext().getSystemService(
                 Context.CLIPBOARD_SERVICE,
             ) as ClipboardManager
@@ -412,7 +501,12 @@ class ReceiveFragment : Fragment() {
     }
 
     private fun generateQR() {
-        displayedOffer?.display?.let { renderOffer(it) }
+        // The amount changed: redraw the QR of the address on screen,
+        // verified or not, without changing which address is shown.
+        paintedAddress?.let { paintAddress(it) }
+        displayedOffer?.let { current ->
+            displayedOffer = current.copy(bitmap = paintedBitmap)
+        }
     }
 
     private fun generateQRCode(uri: String, imgWidth: Int): Bitmap? {

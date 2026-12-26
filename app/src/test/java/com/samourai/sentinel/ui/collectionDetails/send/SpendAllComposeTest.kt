@@ -764,7 +764,7 @@ class SpendAllComposeTest {
         }
     }
 
-    /** How the fake Dojo answers /tx/{txid}/HEX. */
+    /** How the fake Dojo answers /tx/{txid}/hex. */
     internal enum class Mode {
         SERVE,
         /** 401 Invalid JSON Web Token until the login has been refreshed once. */
@@ -833,7 +833,7 @@ class SpendAllComposeTest {
                             return MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
                         Mode.SLOW -> Unit
                     }
-                    val txid = path.substringAfter("/tx/").substringBefore("/HEX")
+                    val txid = path.substringAfter("/tx/").substringBefore("/hex")
                     val hex = served[txid]
                         ?: return MockResponse().setResponseCode(404)
                             .setBody("""{"status":"error"}""")

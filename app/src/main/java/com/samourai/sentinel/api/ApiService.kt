@@ -699,7 +699,7 @@ open class ApiService {
         val http = buildClient(excludeAuthenticator = true)
         val request = Request.Builder()
             .get()
-            .url("${getAPIUrl()}/tx/$utxoHash/HEX")
+            .url("${getAPIUrl()}/tx/$utxoHash/hex")
             .build()
         return callOnRetryingExpiredJwt(http, request, maxBodyBytes = ImportLimits.PREV_TX_RESPONSE_MAX_BYTES)
     }

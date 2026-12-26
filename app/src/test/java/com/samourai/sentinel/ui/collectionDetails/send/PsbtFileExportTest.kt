@@ -893,7 +893,7 @@ class PsbtFileExportTest {
         private fun installDispatcher() {
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
-                    val txid = request.path!!.substringAfter("/tx/").removeSuffix("/HEX")
+                    val txid = request.path!!.substringAfter("/tx/").removeSuffix("/hex")
                     val hex = served[txid]
                         ?: return MockResponse().setResponseCode(404)
                             .setBody("""{"status":"error"}""")

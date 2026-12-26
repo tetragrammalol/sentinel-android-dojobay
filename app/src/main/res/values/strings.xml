@@ -468,6 +468,16 @@
     <string name="add_another_public_key">Add another public key</string>
     <string name="public_keys">Public Keys</string>
     <string name="choose_export_opt">Choose export option</string>
+    <string name="backup_export_title">Export backup</string>
+    <string name="backup_export_message">The backup includes collections, settings, and any Dojo pairing. Choose a password to encrypt it.</string>
+    <string name="backup_export_password">Password</string>
+    <string name="backup_export_confirm_password">Confirm password</string>
+    <string name="backup_export_password_blank">Password cannot be empty</string>
+    <string name="backup_export_password_mismatch">Passwords do not match</string>
+    <string name="backup_export_short_password_warning">Short password: fewer than 15 characters is easier to guess. You can still continue.</string>
+    <string name="backup_export_save_to_file">Save to file</string>
+    <string name="backup_export_save_to_file_note">Recommended. Avoids leaving the backup in clipboard history.</string>
+    <string name="backup_export_copy_to_clipboard">Copy to clipboard</string>
     <string name="options">Options</string>
     <string name="import_supports">Import a Sentinel backup</string>
     <string name="show_qr_code">SHOW QR CODE</string>

@@ -1,7 +1,6 @@
 package com.samourai.sentinel.ui.settings;
 
 import android.app.Activity
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -58,6 +57,7 @@ import com.samourai.sentinel.ui.collectionDetails.send.RecentlyPaidOwnAddresses
 import com.samourai.sentinel.ui.home.HomeActivity
 import com.samourai.sentinel.ui.home.fiatDisabledPreference
 import com.samourai.sentinel.ui.utils.PrefsUtil
+import com.samourai.sentinel.ui.utils.SensitiveClipboard
 import com.samourai.sentinel.ui.utils.showFloatingSnackBar
 import com.samourai.sentinel.ui.utils.startDocumentPickerForResult
 import com.samourai.sentinel.ui.views.KdfProgressOverlay
@@ -186,6 +186,10 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         parentFragmentManager.setFragmentResultListener(ExplorerOptionsBottomSheet.REQUEST_KEY, this) { _, bundle ->
             parentFragmentManager.clearFragmentResult(ExplorerOptionsBottomSheet.REQUEST_KEY)
             onExplorerOptionChosen(bundle)
+        }
+        parentFragmentManager.setFragmentResultListener(BackupExportBottomSheet.REQUEST_KEY, this) { _, bundle ->
+            parentFragmentManager.clearFragmentResult(BackupExportBottomSheet.REQUEST_KEY)
+            onBackupExportChosen(bundle)
         }
     }
 
@@ -1144,99 +1148,81 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
 
 
     private fun export() {
-        fun makeExportPayload(copyToClipBoard: Boolean) {
-            settingsScope.launch(Dispatchers.IO) {
-                val payload = try {
-                    ExportImportUtil().makePayload()
-                } catch (e: CollectionsNotLoadedException) {
-                    // #289: do not offer a password for an empty snapshot.
-                    Timber.e(e, "export refused: collections not loaded")
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(
-                            context,
-                            "Backup not created. Unlock the wallet and try again.",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                    return@launch
+        if (parentFragmentManager.findFragmentByTag(BackupExportBottomSheet.TAG) != null) return
+        BackupExportBottomSheet.newInstance()
+            .show(parentFragmentManager, BackupExportBottomSheet.TAG)
+    }
+
+    /** #789: the export sheet answered with a confirmed password and an exit. */
+    private fun onBackupExportChosen(bundle: Bundle) {
+        val password = bundle.getString(BackupExportBottomSheet.RESULT_PASSWORD).orEmpty()
+        val copyToClipBoard = bundle.getBoolean(BackupExportBottomSheet.RESULT_COPY_TO_CLIPBOARD, false)
+        if (!isAdded) return
+        // The sheet already refused these; guard again before any encryption.
+        if (BackupExportPassword.check(password, password) != null) {
+            Toast.makeText(
+                context,
+                "Password cannot be empty - backup not created",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        settingsScope.launch {
+            // #289: do not encrypt an empty snapshot when collections
+            // were never loaded.
+            val payloadText = try {
+                withContext(Dispatchers.IO) {
+                    ExportImportUtil().makePayload().toString()
                 }
-                val payloadText = payload.toString()
-                withContext(Dispatchers.Main) {
-                    if (!isAdded) return@withContext
-                    (activity as SentinelActivity).alertWithInput(labelEditText = "Password",
-                            buttonLabel = "Encrypt",
-                            maskInput = true,
-                            maxLen = 128,
-                            label = "Add payload password", onConfirm = { password ->
-                        // #48: an empty password IS a valid AES key input, so
-                        // export would silently produce a backup that import
-                        // refuses (line-93 guard). Reject at the source.
-                        if (password.isBlank()) {
-                            Toast.makeText(
-                                context,
-                                "Password cannot be empty - backup not created",
-                                Toast.LENGTH_LONG
-                            ).show()
-                            return@alertWithInput
-                        }
-                        settingsScope.launch {
-                            // #355: the Argon2id encrypt is the app's longest
-                            // wait; both exits below dismiss the overlay.
-                            kdfOverlay.show("Encrypting backup\u2026")
-                            val payloadEncrypted = try {
-                                withContext(Dispatchers.IO) {
-                                    ExportImportUtil().encryptBackup(payloadText, password)
-                                }
-                            } catch (e: Exception) {
-                                kdfOverlay.dismiss()
-                                Toast.makeText(context, "Could not create backup", Toast.LENGTH_LONG).show()
-                                return@launch
-                            }
-                            kdfOverlay.dismiss()
-                            exportedBackUp = payloadEncrypted
-                            if (copyToClipBoard) {
-                                val cm = context?.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager?
-                                val clipData = ClipData
-                                        .newPlainText("Sentinel BackUp", payloadEncrypted)
-                                if (cm != null) {
-                                    cm.setPrimaryClip(clipData)
-                                    Toast.makeText(context, getString(R.string.copied_to_clipboard), Toast.LENGTH_SHORT).show()
-                                }
-                                view?.let { it1 -> (activity as SentinelActivity).showFloatingSnackBar(it1, getString(R.string.copied_to_clipboard)) }
-                            } else {
-                                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
-                                intent.addCategory(Intent.CATEGORY_OPENABLE)
-                                intent.type = "text/plain"
-                                val current = Calendar.getInstance().time
-                                val formatter = SimpleDateFormat("dd-MM-yyyy", Locale.getDefault())
-                                // #404: the envelope just built carries the
-                                // network when the keychain is unanimous; put
-                                // that word in the file name. Mixed or empty
-                                // wallets keep today's name - the envelope is
-                                // the single verdict, never a second one.
-                                val declaredNetwork = JSONObject(payloadEncrypted).optString("network", "")
-                                val networkWord = if (declaredNetwork.isEmpty()) "" else "_$declaredNetwork"
-                                intent.putExtra(Intent.EXTRA_TITLE, "sentinel_backup${networkWord}_${formatter.format(current)}.txt")
-                                startDocumentPickerForResult(intent, REQ_CODE_WRITE_BACKUP)
-                            }
-                        }
-                    })
+            } catch (e: CollectionsNotLoadedException) {
+                Timber.e(e, "export refused: collections not loaded")
+                Toast.makeText(
+                    context,
+                    "Backup not created. Unlock the wallet and try again.",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@launch
+            }
+            // #355: the Argon2id encrypt is the app's longest
+            // wait; both exits below dismiss the overlay.
+            kdfOverlay.show("Encrypting backup\u2026")
+            val payloadEncrypted = try {
+                withContext(Dispatchers.IO) {
+                    ExportImportUtil().encryptBackup(payloadText, password)
                 }
+            } catch (e: Exception) {
+                kdfOverlay.dismiss()
+                Toast.makeText(context, "Could not create backup", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            kdfOverlay.dismiss()
+            exportedBackUp = payloadEncrypted
+            if (copyToClipBoard) {
+                val cm = context?.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager?
+                // #789: keep the encrypted backup out of clipboard previews.
+                val clipData = SensitiveClipboard.sensitivePlainText("Sentinel BackUp", payloadEncrypted)
+                if (cm != null) {
+                    cm.setPrimaryClip(clipData)
+                    Toast.makeText(context, getString(R.string.copied_to_clipboard), Toast.LENGTH_SHORT).show()
+                }
+                view?.let { it1 -> (activity as SentinelActivity).showFloatingSnackBar(it1, getString(R.string.copied_to_clipboard)) }
+            } else {
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                intent.addCategory(Intent.CATEGORY_OPENABLE)
+                intent.type = "text/plain"
+                val current = Calendar.getInstance().time
+                val formatter = SimpleDateFormat("dd-MM-yyyy", Locale.getDefault())
+                // #404: the envelope just built carries the
+                // network when the keychain is unanimous; put
+                // that word in the file name. Mixed or empty
+                // wallets keep today's name - the envelope is
+                // the single verdict, never a second one.
+                val declaredNetwork = JSONObject(payloadEncrypted).optString("network", "")
+                val networkWord = if (declaredNetwork.isEmpty()) "" else "_$declaredNetwork"
+                intent.putExtra(Intent.EXTRA_TITLE, "sentinel_backup${networkWord}_${formatter.format(current)}.txt")
+                startDocumentPickerForResult(intent, REQ_CODE_WRITE_BACKUP)
             }
         }
-
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle(getString(R.string.choose_export_opt))
-            .setMessage("The backup includes collections, settings, and any Dojo pairing. You will choose a password to encrypt it.")
-            .setPositiveButton("Save to file") { _, _ ->
-                makeExportPayload(false)
-            }
-            .setNeutralButton("Copy to clipboard") { _, _ ->
-                makeExportPayload(true)
-            }
-            .setNegativeButton(R.string.cancel, null)
-            .show()
-
     }
 
     /**

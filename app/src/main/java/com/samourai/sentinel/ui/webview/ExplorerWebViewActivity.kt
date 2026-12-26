@@ -1,7 +1,6 @@
 package com.samourai.sentinel.ui.webview
 
 import android.annotation.SuppressLint
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
@@ -32,6 +31,7 @@ import com.samourai.sentinel.tor.EnumTorState
 import com.samourai.sentinel.tor.SentinelTorManager
 import com.samourai.sentinel.ui.SentinelActivity
 import com.samourai.sentinel.ui.dojo.PayNymPage
+import com.samourai.sentinel.ui.utils.SensitiveClipboard
 import com.samourai.sentinel.ui.utils.showFloatingSnackBar
 import org.koin.java.KoinJavaComponent.inject
 import timber.log.Timber
@@ -635,8 +635,8 @@ class ExplorerWebViewActivity : SentinelActivity() {
 
     private fun copyText(string: String, toast: Int = R.string.copied_to_clipboard) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager?
-        val clipData = ClipData
-                .newPlainText("", string)
+        // #789: transaction ids and explorer URLs stay out of clipboard previews.
+        val clipData = SensitiveClipboard.sensitivePlainText("", string)
         if (cm != null) {
             cm.setPrimaryClip(clipData)
             Toast.makeText(applicationContext, getString(toast), Toast.LENGTH_SHORT).show()

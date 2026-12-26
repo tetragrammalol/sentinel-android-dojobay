@@ -509,7 +509,7 @@ class RecentlyPaidPickerWalkTest {
             server.start(InetAddress.getByName("127.0.0.1"), 0)
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
-                    val txid = request.path!!.substringAfter("/tx/").removeSuffix("/HEX")
+                    val txid = request.path!!.substringAfter("/tx/").removeSuffix("/hex")
                     val hex = served[txid]
                         ?: return MockResponse().setResponseCode(404).setBody("""{"status":"error"}""")
                     return MockResponse().setBody("""{"status":"ok","data":"$hex"}""")

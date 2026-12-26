@@ -679,8 +679,8 @@ class RescanExpiredTokenTest {
     private fun isXpub(hit: Hit) = hit.path.substringBefore("?").let { it == "/xpub" || it.endsWith("/xpub") }
     private fun isImportStatus(req: RecordedRequest) = req.path.orEmpty().contains("/import/status")
     private fun isImportStatus(hit: Hit) = hit.path.contains("/import/status")
-    private fun isTxHex(req: RecordedRequest) = req.path.orEmpty().contains("/tx/") && req.path.orEmpty().contains("/HEX")
-    private fun isTxHex(hit: Hit) = hit.path.contains("/tx/") && hit.path.contains("/HEX")
+    private fun isTxHex(req: RecordedRequest) = req.path.orEmpty().contains("/tx/") && req.path.orEmpty().contains("/hex")
+    private fun isTxHex(hit: Hit) = hit.path.contains("/tx/") && hit.path.contains("/hex")
     private fun hasFresh(req: RecordedRequest) = req.path.orEmpty().contains("at=$FRESH")
     private fun xpubHits() = seen.filter { isXpub(it) && it.method == "POST" }
     private fun xpubCount() = xpubHits().size

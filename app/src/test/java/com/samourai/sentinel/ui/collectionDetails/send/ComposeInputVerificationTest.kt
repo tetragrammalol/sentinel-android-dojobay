@@ -408,7 +408,7 @@ class ComposeInputVerificationTest {
                         oneShot = null
                         return it
                     }
-                    val txid = request.path!!.substringAfter("/tx/").removeSuffix("/HEX")
+                    val txid = request.path!!.substringAfter("/tx/").removeSuffix("/hex")
                     val hex = served[txid]
                         ?: return MockResponse().setResponseCode(404)
                             .setBody("""{"status":"error"}""")

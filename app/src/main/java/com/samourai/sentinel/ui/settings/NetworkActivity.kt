@@ -997,7 +997,10 @@ class NetworkActivity : SentinelActivity() {
                         NetworkRowLiveliness.NOT_CHECKED to quietColor
                     }
                 NetworkRowLiveliness.Phase.RETRYING ->
-                    NetworkRowLiveliness.CHECKING to quietColor
+                    // #865: a tapped retry shows "Checking…" in amber,
+                    // like every other check in flight on this row and on
+                    // the Dojo row.
+                    NetworkRowLiveliness.CHECKING to waiting
                 NetworkRowLiveliness.Phase.GRACE_EXCEEDED ->
                     NetworkRowLiveliness.COULD_NOT_CONFIRM to waiting
                 NetworkRowLiveliness.Phase.HARD_FAILURE ->

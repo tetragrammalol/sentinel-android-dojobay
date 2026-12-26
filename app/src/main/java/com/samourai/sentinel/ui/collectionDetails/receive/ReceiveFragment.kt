@@ -177,7 +177,7 @@ class ReceiveFragment : Fragment() {
         }
         receiveAddressText.setOnClickListener {
             if (!copyDisplayedAddress()) {
-                Toast.makeText(context, RECEIVE_CHECKING, Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, nonActionableToast(), Toast.LENGTH_SHORT).show()
             }
         }
         advancedButton.setOnClickListener {
@@ -226,6 +226,7 @@ class ReceiveFragment : Fragment() {
         paintedState = null
         paintedSelection = null
         paintedAddress = null
+        paintedBitmap = null
         super.onDestroyView()
     }
 
@@ -289,11 +290,12 @@ class ReceiveFragment : Fragment() {
         paintedSelection = expected
         val offer = state.offer
         if (offer == null) {
+            // No address only when none is fresh (NoneFresh) or no key
+            // is selected. A shown address stays visible and its QR
+            // stays scannable even when it is not copyable.
             displayedOffer = null
-            if (state.note == ReceiveNote.Unavailable) {
-                clearAddressArea()
-                receiveAddressText.text = RECEIVE_UNAVAILABLE
-            }
+            clearAddressArea()
+            // The unavailable message is said once, in the note below.
             activity?.invalidateOptionsMenu()
         } else {
             if (paintedAddress != offer.address || receiveQR.drawable == null) {
@@ -351,6 +353,14 @@ class ReceiveFragment : Fragment() {
         }
     }
 
+    /** The toast for a tap while no verified address can be copied. */
+    private fun nonActionableToast(): String = when (val note = paintedState?.note) {
+        is ReceiveNote.Waiting ->
+            if (note.paymentChecking) RECEIVE_PAYMENT_CHECKING else RECEIVE_CHECKING
+        ReceiveNote.Unavailable -> RECEIVE_UNAVAILABLE
+        else -> RECEIVE_CHECKING
+    }
+
     private fun applyNote(note: ReceiveNote) {
         when (note) {
             ReceiveNote.None -> {
@@ -392,12 +402,27 @@ class ReceiveFragment : Fragment() {
         pendingNoteText = null
     }
 
+    /**
+     * A receive address clip marked sensitive on Android 13 and later,
+     * so the clipboard preview does not show it. Older releases have no
+     * such flag.
+     */
+    private fun sensitiveReceiveClip(label: String, text: String): ClipData {
+        val clip = ClipData.newPlainText(label, text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = android.os.PersistableBundle().apply {
+                putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        return clip
+    }
+
     private fun copyDisplayedAddress(): Boolean {
         val current = displayedOffer ?: return false
         val offer = receiveOfferForAction(current.display, current.display.generation)
             ?: return false
         val clipboard = context?.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager?
-        clipboard?.setPrimaryClip(ClipData.newPlainText("Address", offer.address))
+        clipboard?.setPrimaryClip(sensitiveReceiveClip("Address", offer.address))
         Toast.makeText(context, getString(R.string.copied_to_clipboard), Toast.LENGTH_SHORT).show()
         return true
     }
@@ -431,7 +456,7 @@ class ReceiveFragment : Fragment() {
                 Context.CLIPBOARD_SERVICE,
             ) as ClipboardManager
             clipboard.setPrimaryClip(
-                ClipData.newPlainText("Receive address", current.display.offer.address),
+                sensitiveReceiveClip("Receive address", current.display.offer.address),
             )
             val uri = if (Build.VERSION.SDK_INT >= 24) {
                 FileProvider.getUriForFile(

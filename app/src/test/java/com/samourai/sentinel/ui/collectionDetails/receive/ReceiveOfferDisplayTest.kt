@@ -43,14 +43,22 @@ class ReceiveOfferDisplayTest {
             update(ReceiveOfferResolution.Waiting(FreshnessState.SYNCING), preview = preview),
         )
         assertEquals(preview, state.offer)
-        assertFalse("an unverified preview is never copyable", state.actionable)
+        assertTrue("a locally checked address is copyable even before Dojo confirms", state.actionable)
         assertTrue(state.note is ReceiveNote.Waiting)
     }
 
     @Test
-    fun `a failed check keeps the address visible with a quiet unavailable note`() {
+    fun `a failed check keeps the locally checked address visible and copyable with an advisory`() {
         val state = screen(update(ReceiveOfferResolution.Unverified, preview = preview))
         assertEquals(preview, state.offer)
+        assertTrue(state.actionable)
+        assertTrue(state.note is ReceiveNote.Waiting)
+    }
+
+    @Test
+    fun `a failed check with no locally checked address is unavailable`() {
+        val state = screen(update(ReceiveOfferResolution.Unverified))
+        assertEquals(null, state.offer)
         assertFalse(state.actionable)
         assertEquals(ReceiveNote.Unavailable, state.note)
     }
@@ -115,7 +123,7 @@ class ReceiveOfferDisplayTest {
             painted = readyPainted,
         )
         assertEquals(next, state.offer)
-        assertFalse(state.actionable)
+        assertTrue("the next locally fresh address can be handed out", state.actionable)
     }
 
     @Test
@@ -150,9 +158,9 @@ class ReceiveOfferDisplayTest {
     }
 
     @Test
-    fun `no fresh successor keeps the shown address visible but not copyable`() {
+    fun `no fresh successor shows no address`() {
         val state = screen(update(ReceiveOfferResolution.NoneFresh), painted = readyPainted)
-        assertEquals(offer, state.offer)
+        assertEquals(null, state.offer)
         assertFalse(state.actionable)
         assertEquals(ReceiveNote.Unavailable, state.note)
     }
@@ -185,7 +193,7 @@ class ReceiveOfferDisplayTest {
             selected = other,
         )
         assertEquals(otherPreview, state.offer)
-        assertFalse(state.actionable)
+        assertTrue(state.actionable)
     }
 
     @Test

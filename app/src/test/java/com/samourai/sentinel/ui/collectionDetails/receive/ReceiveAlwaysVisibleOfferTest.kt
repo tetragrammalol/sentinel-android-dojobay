@@ -137,7 +137,10 @@ class ReceiveAlwaysVisibleOfferTest {
     fun `opening on unconfirmed keys carries a local preview address from the first emission`() {
         val vm = receiveViewModel()
         vm.dojoPaired = { false }
+        vm.setVisible(true)
         vm.requestOffer(collection(), pub())
+        // The local derivation runs off the main thread, once per request.
+        waitUntil { vm.offer.value?.preview != null }
         val first = vm.offer.value
         assertTrue(first?.resolution is ReceiveOfferResolution.Waiting)
         val preview = first?.preview
@@ -146,7 +149,7 @@ class ReceiveAlwaysVisibleOfferTest {
         assertEquals(0, preview.index)
         val state = receiveScreenState(first, selection(), null, null)
         assertEquals(preview, state.offer)
-        assertFalse("the preview is not copyable until verified", state.actionable)
+        assertTrue("a locally checked address is copyable with an advisory", state.actionable)
     }
 
     @Test
@@ -191,7 +194,12 @@ class ReceiveAlwaysVisibleOfferTest {
         shadowOf(Looper.getMainLooper()).idle()
         val checking = vm.offer.value
         assertTrue("a payment round labels the check", checking?.paymentChecking == true)
-        assertEquals(verified, checking?.retained)
+        assertEquals("a payment check forgets the verified offer", null, checking?.retained)
+        // The pre-payment state is never resolved while the refresh is held.
+        Thread.sleep(150)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(vm.offer.value?.paymentChecking == true)
+        assertTrue(vm.offer.value?.resolution is ReceiveOfferResolution.Waiting)
         val state = receiveScreenState(checking, selection(), painted, selection())
         assertEquals("the address stays visible during the payment check", verified, state.offer)
         assertFalse("copy and share close while the payment is checked", state.actionable)
@@ -204,10 +212,13 @@ class ReceiveAlwaysVisibleOfferTest {
     fun `switching to another key never carries the previous key preview`() {
         val vm = receiveViewModel()
         vm.dojoPaired = { false }
+        vm.setVisible(true)
         vm.requestOffer(collection(), pub())
+        waitUntil { vm.offer.value?.preview != null }
         val firstPreview = vm.offer.value?.preview
         assertNotNull(firstPreview)
         vm.requestOffer(collection(otherXpub), pub(otherXpub))
+        waitUntil { vm.offer.value?.preview != null }
         val switched = vm.offer.value
         assertEquals(selection(otherXpub), switched?.selection)
         assertEquals(null, switched?.retained)

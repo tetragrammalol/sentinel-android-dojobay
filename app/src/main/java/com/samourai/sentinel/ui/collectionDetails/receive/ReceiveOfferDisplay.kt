@@ -13,16 +13,20 @@ internal const val RECEIVE_UNAVAILABLE =
 internal const val RECEIVE_NOTE_GRACE_MS = 300L
 
 /**
- * #868: what the Receive screen paints, Sparrow style. The address and
- * its QR stay visible at all times: on open, during background syncs,
- * on a flaky connection, and while a payment moves the screen on to the
- * next fresh address. A pending or failed check is said quietly in the
- * note under the address, never by blanking it.
+ * #868: what the Receive screen paints, Sparrow style. Once a locally
+ * checked address is derived, the address and its QR stay visible,
+ * copyable and shareable, even while Dojo is syncing, offline, not
+ * synced, incomplete or failed. An unconfirmed Dojo state is said
+ * quietly in the note under the address, never by hiding it or locking
+ * copy and share. Only a payment check on the shown address closes copy
+ * and share of that address, and the screen moves straight on to the
+ * next locally fresh address when local evidence shows the shown one
+ * used. No address is shown only when no fresh address exists
+ * (NoneFresh) or no key is selected.
  *
- * [offer] is the address on screen, or null only when no address of
- * this selection can be shown at all. [actionable] is true only when
- * [offer] is a verified offer that may be copied or shared, at
- * [generation]. [note] is the quiet advisory under the address.
+ * [offer] is the address on screen. [actionable] is true when [offer]
+ * may be copied or shared, at [generation]. [note] is the quiet
+ * advisory under the address.
  */
 internal data class ReceiveScreenState(
     val offer: VerifiedReceiveOffer?,
@@ -48,16 +52,21 @@ internal sealed interface ReceiveNote {
  *
  * [painted] is what the screen shows now for [paintedSelection].
  *
- * - A Ready result paints its verified offer, actionable.
- * - A routine re-check (Waiting, not a payment) keeps a verified offer
- *   of the same selection on screen and actionable: it was verified,
- *   and nothing says it was used. With nothing verified yet, the local
- *   preview is painted, not actionable.
- * - A payment check keeps the address on screen but never actionable.
- *   When the preview already moved past the shown address (the shown
- *   one is known paid or reserved), the preview replaces it directly.
- * - NoneFresh or Unverified keeps the shown address visible, not
- *   actionable, with the unavailable note.
+ * - A Ready result paints its verified offer, actionable, unless a
+ *   payment check is running.
+ * - A routine check that has not confirmed (syncing, offline, failed,
+ *   incomplete or not synced) keeps the retained verified offer, or
+ *   else the locally checked preview, visible and actionable, with the
+ *   quiet note.
+ * - Unverified keeps a locally checked address visible and actionable
+ *   with an advisory; with no address at all it is unavailable.
+ * - NoneFresh shows no address.
+ * - A payment check never leaves the watched address actionable. When
+ *   the local preview already moved past it, the preview replaces it
+ *   directly and is actionable. Otherwise the watched address stays
+ *   visible, not actionable.
+ * - An address whose payment check failed stays visible with an
+ *   advisory, not actionable, until a verified result replaces it.
  * - A result for another selection never paints; the screen keeps what
  *   it shows only if that belongs to [selected].
  * - A different selection never inherits the previous one's address.
@@ -81,40 +90,72 @@ internal fun receiveScreenState(
         return kept ?: ReceiveScreenState(null, false, 0, ReceiveNote.None)
     }
     val generation = update.generation
-    when (val resolution = update.resolution) {
-        is ReceiveOfferResolution.Ready -> return ReceiveScreenState(
-            resolution.offer,
-            actionable = true,
-            generation = generation,
-            note = ReceiveNote.None,
+    val resolution = update.resolution
+    if (update.paymentChecking) {
+        val note = ReceiveNote.Waiting(
+            (resolution as? ReceiveOfferResolution.Waiting)?.state ?: FreshnessState.SYNCING,
+            (resolution as? ReceiveOfferResolution.Waiting)?.lastGoodSync ?: 0L,
+            paymentChecking = true,
         )
-        is ReceiveOfferResolution.Waiting -> {
-            val note = ReceiveNote.Waiting(
-                resolution.state,
-                resolution.lastGoodSync,
-                update.paymentChecking,
-            )
-            val current = kept?.offer ?: update.retained
-            if (!update.paymentChecking && update.retained != null) {
-                return ReceiveScreenState(update.retained, true, generation, note)
-            }
-            if (update.paymentChecking) {
-                val advanced = update.preview?.takeIf { preview ->
-                    current != null && preview.address != current.address &&
-                        preview.index > current.index
-                }
-                val shown = advanced ?: current ?: update.preview
-                return ReceiveScreenState(shown, false, generation, note)
-            }
-            val shown = current ?: update.preview
-            val actionable = kept?.actionable == true && shown == kept.offer
-            return ReceiveScreenState(shown, actionable, generation, note)
-        }
-        else -> {
-            val shown = kept?.offer ?: update.retained ?: update.preview
-            return ReceiveScreenState(shown, false, generation, ReceiveNote.Unavailable)
+        val current = kept?.offer
+        val preview = update.preview
+        // With nothing painted yet there is no shown address to have
+        // moved past, so a preview stays visible but not actionable.
+        val advanced = preview != null && current != null &&
+            preview.address != current.address && preview.index > current.index
+        return when {
+            advanced -> ReceiveScreenState(preview, true, generation, note)
+            current != null -> ReceiveScreenState(current, false, generation, note)
+            preview != null -> ReceiveScreenState(preview, false, generation, note)
+            else -> ReceiveScreenState(null, false, generation, note)
         }
     }
+    if (resolution == ReceiveOfferResolution.NoneFresh) {
+        return ReceiveScreenState(null, false, generation, ReceiveNote.Unavailable)
+    }
+    if (resolution is ReceiveOfferResolution.Ready) {
+        val blocked = update.unconfirmedPaid == resolution.offer.address
+        return ReceiveScreenState(
+            resolution.offer,
+            actionable = !blocked,
+            generation = generation,
+            note = if (blocked) {
+                ReceiveNote.Waiting(FreshnessState.FAILED, 0L, paymentChecking = true)
+            } else {
+                ReceiveNote.None
+            },
+        )
+    }
+    val note = if (resolution is ReceiveOfferResolution.Waiting) {
+        ReceiveNote.Waiting(resolution.state, resolution.lastGoodSync, paymentChecking = false)
+    } else {
+        ReceiveNote.Waiting(FreshnessState.NOT_SYNCED, 0L, paymentChecking = false)
+    }
+    val retained = update.retained
+    val preview = update.preview
+    val shown = when {
+        preview != null && retained != null && preview.address != retained.address &&
+            preview.index > retained.index -> preview
+        retained != null -> retained
+        preview != null -> preview
+        kept?.offer != null -> kept.offer
+        else -> null
+    }
+    if (shown == null) {
+        // Nothing derived yet: keep waiting quietly. A settled result
+        // with no locally checked address has nothing to offer.
+        val settledEmpty = resolution !is ReceiveOfferResolution.Waiting ||
+            resolution.state != FreshnessState.SYNCING
+        return if (kept == null && settledEmpty && preview == null && retained == null &&
+            resolution !is ReceiveOfferResolution.Waiting
+        ) {
+            ReceiveScreenState(null, false, generation, ReceiveNote.Unavailable)
+        } else {
+            ReceiveScreenState(null, false, generation, note)
+        }
+    }
+    val blocked = update.unconfirmedPaid != null && shown.address == update.unconfirmedPaid
+    return ReceiveScreenState(shown, !blocked, generation, note)
 }
 
 /** A dialog action must revalidate its captured generation before use. */

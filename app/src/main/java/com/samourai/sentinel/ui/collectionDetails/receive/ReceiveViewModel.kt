@@ -1,5 +1,7 @@
 package com.samourai.sentinel.ui.collectionDetails.receive
 
+import android.os.Handler
+import android.os.Looper
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
@@ -30,8 +32,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import android.os.Handler
-import android.os.Looper
 import org.koin.java.KoinJavaComponent.inject
 import timber.log.Timber
 

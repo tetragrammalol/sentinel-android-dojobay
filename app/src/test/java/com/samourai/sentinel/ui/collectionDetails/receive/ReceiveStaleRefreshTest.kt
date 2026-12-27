@@ -56,6 +56,9 @@ class ReceiveStaleRefreshTest {
     @Volatile
     private var holdRefresh = false
 
+    @Volatile
+    private var failRefresh = false
+
     private var viewModels = ViewModelStore()
     private var viewModelCount = 0
 
@@ -98,7 +101,9 @@ class ReceiveStaleRefreshTest {
                             refresh = { id ->
                                 refreshed.add(id)
                                 if (holdRefresh) refreshGate.await()
-                                CollectionTxSyncResult.Fetched(1)
+                                // A transport failure leaves the key stale.
+                                if (failRefresh) CollectionTxSyncResult.Indeterminate()
+                                else CollectionTxSyncResult.Fetched(1)
                             },
                             retryDelaysMs = emptyList(),
                         )
@@ -284,5 +289,43 @@ class ReceiveStaleRefreshTest {
         waitUntil { coordinator().states.value["desktop"]?.phase == InboundCollectionRefreshCoordinator.Phase.SYNCED }
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals("a refresh already running is not queued again", listOf("desktop"), refreshed.toList())
+    }
+
+    @Test
+    fun `the resume right after a start whose refresh already failed does not ask again`() {
+        provenAgo(120_000L)
+        failRefresh = true
+        val vm = receiveViewModel()
+        vm.dojoPaired = { true }
+        // The view asks for the offer before the page starts, as onViewCreated does.
+        vm.requestOffer(collection(), pub())
+        waitUntil { coordinator().states.value["desktop"]?.phase == InboundCollectionRefreshCoordinator.Phase.FAILED }
+        assertEquals(listOf("desktop"), refreshed.toList())
+
+        // Start checks staleness, and that refresh also fails at once, so
+        // nothing is in flight when the resume of the same pass arrives.
+        vm.setVisible(true)
+        // Do not idle the main looper here: idling would run the posted
+        // end of the start pass before the resume of that same pass.
+        for (attempt in 0 until 400) {
+            if (
+                refreshed.size >= 2 &&
+                coordinator().states.value["desktop"]?.phase == InboundCollectionRefreshCoordinator.Phase.FAILED
+            ) break
+            Thread.sleep(25)
+        }
+        assertEquals(
+            "the start refresh failed and is no longer in flight",
+            InboundCollectionRefreshCoordinator.Phase.FAILED,
+            coordinator().states.value["desktop"]?.phase,
+        )
+        val afterStart = refreshed.size
+        vm.onReceiveResumed()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(
+            "the resume that follows the start does not ask again after the start refresh failed",
+            afterStart,
+            refreshed.size,
+        )
     }
 }

@@ -463,7 +463,7 @@ class ReusedAddressSwapTest {
     }
 
     @Test
-    fun `a sync that finishes and shows the picked address was used says it may have been used since`() {
+    fun `a sync that finishes and shows the picked address was used swaps To to the next fresh address before compose`() {
         PubSyncHealth.clearAll()
         val vm = sendViewModel()
         val picked = pickDesktop(vm)
@@ -472,9 +472,52 @@ class ReusedAddressSwapTest {
         syncRound(finish = false)
         seedHistory(picked)
         syncRound(start = false)
+        waitUntil { vm.autoSwapAdvisory.value != null }
+        assertNotEquals("To moves to the next fresh address", picked, vm.destinationAddress())
+        assertEquals(spending.receiveAt(3), vm.destinationAddress())
+        assertEquals("Desktop", vm.autoSwapAdvisory.value)
+        assertEquals(R.string.send_freshness_autoswapped, vm.destinationNotice.value)
+        assertNull("no stale-address note beside the swapped address", vm.destinationFreshness.value)
+        // a later round confirms the swapped address: no second swap, no loop
+        val swapped = vm.destinationAddress()
+        syncRound()
+        assertEquals(swapped, vm.destinationAddress())
+        assertEquals("Desktop", vm.autoSwapAdvisory.value)
+        // typing another destination drops the advisory
+        vm.setDestinationAddress(outside)
+        assertNull(vm.autoSwapAdvisory.value)
+    }
+
+    @Test
+    fun `before compose, a used picked address with no verified fresh address keeps To and says it may have been used since`() {
+        PubSyncHealth.clearAll()
+        val vm = sendViewModel()
+        val picked = pickDesktop(vm)
+        // the re-walk finds a next address, but it cannot be re-derived
+        vm.walkAddressVerified = { _, _, _ -> false }
+        syncRound(finish = false)
+        seedHistory(picked)
+        syncRound(start = false)
         waitUntil { vm.destinationFreshness.value?.state == FreshnessState.CHANGED }
         assertEquals(FreshnessState.CHANGED, vm.destinationFreshness.value!!.state)
-        assertEquals("the destination is left alone, never swapped silently", picked, vm.destinationAddress())
+        assertEquals("no verified fresh address: To stays", picked, vm.destinationAddress())
+        assertNull(vm.autoSwapAdvisory.value)
+    }
+
+    @Test
+    fun `after compose, a full sync that finds the reviewed address used warns on the review and never swaps`() {
+        val vm = sendViewModel()
+        val picked = pickDesktop(vm)
+        compose(vm, picked, "")
+        val reviewed = vm.getPsbtBytes()!!.copyOf()
+        assertNotEquals("no warning before the payment is seen", OfferReviewState.STALE, vm.offerReview.value)
+        seedHistory(picked)
+        syncRound()
+        waitUntil { vm.offerReview.value == OfferReviewState.STALE }
+        assertEquals(OfferReviewState.STALE, vm.offerReview.value)
+        assertEquals("the reviewed destination stays", picked, vm.destinationAddress())
+        assertTrue("the composed PSBT is untouched", reviewed.contentEquals(vm.getPsbtBytes()))
+        assertNull(vm.autoSwapAdvisory.value)
     }
 
     @Test
@@ -778,6 +821,22 @@ class ReusedAddressSwapTest {
         assertNotNull("the card stays up", after)
         assertEquals(used, after!!.verdict.address)
         assertNull("and shows there is no fresh address to swap to", after.freshAddress)
+    }
+
+    @Test
+    fun `freshness sentences name a collection as name collection, without doubling it`() {
+        val ctx = ApplicationProvider.getApplicationContext<Application>()
+        assertEquals("w collection", freshnessCollectionName(ctx, "w"))
+        assertEquals("Desktop collection", freshnessCollectionName(ctx, " Desktop "))
+        assertEquals("Savings Collection", freshnessCollectionName(ctx, "Savings Collection"))
+        assertEquals("my collections", freshnessCollectionName(ctx, "my collections"))
+        assertEquals("collection", freshnessCollectionName(ctx, "collection"))
+        assertEquals("one of your collections", freshnessCollectionName(ctx, "  "))
+        assertEquals("the reuse card keeps the plain label", "w", reuseCollectionName(ctx, "w"))
+        val changed = freshnessNoteText(ctx, FreshnessNote(FreshnessState.CHANGED, "w", 0L)) { "never" }
+        assertTrue(changed, changed.startsWith("A sync of w collection finished after this address was picked"))
+        val blank = freshnessNoteText(ctx, FreshnessNote(FreshnessState.SYNCING, "", 0L)) { "never" }
+        assertTrue(blank, blank.contains("one of your collections is syncing now"))
     }
 
     // --- harness ---

@@ -311,7 +311,7 @@ class SendReusedAddressCardTest {
         assertTrue(
             b.reusedAddressSyncNote.text.toString(),
             b.reusedAddressSyncNote.text.startsWith(
-                "Sentinel couldn't confirm this address is unused: the last sync of Desktop failed. Last synced: "
+                "Sentinel couldn't confirm this address is unused: the last sync of Desktop collection failed. Last synced: "
             ),
         )
         assertTrue(!b.reusedAddressSyncNote.text.contains("never"))
@@ -369,7 +369,7 @@ class SendReusedAddressCardTest {
         waitUntil { b.destinationFreshnessNote.visibility == View.VISIBLE }
         assertEquals(View.VISIBLE, b.destinationFreshnessNote.visibility)
         val text = b.destinationFreshnessNote.text.toString()
-        assertTrue(text, text.startsWith("Sentinel couldn't confirm this address is unused yet: Desktop has not synced since the app started. Last synced: "))
+        assertTrue(text, text.startsWith("Sentinel couldn't confirm this address is unused yet: Desktop collection has not synced since the app started. Last synced: "))
         assertTrue("nothing was proven in this process, so the time is never", text.endsWith("Last synced: never."))
         assertEquals("the pick still lands, advice only", receiveAt(deposit.pubKey, 12), b.btcAddress.text.toString())
         // the toast never says "confirmed, unused" next to a note that says it could not be
@@ -414,7 +414,7 @@ class SendReusedAddressCardTest {
         waitUntil { cardShown(b) }
         assertEquals(View.VISIBLE, b.reusedAddressSyncNote.visibility)
         assertTrue(b.reusedAddressSyncNote.text.toString(), b.reusedAddressSyncNote.text.startsWith(
-            "Sentinel couldn't confirm this address is unused yet: Desktop is syncing now. Last synced: "
+            "Sentinel couldn't confirm this address is unused yet: Desktop collection is syncing now. Last synced: "
         ))
         assertEquals("Fresh in Desktop (receive #12, no known use)", b.reusedAddressFreshCaption.text.toString())
         assertEquals(View.VISIBLE, b.reusedAddressSwapBtn.visibility)
@@ -445,7 +445,7 @@ class SendReusedAddressCardTest {
         val sheet = b.fragmentBroadcastTx
         val footer = sheet.txDiagramFooter
         assertEquals(View.VISIBLE, footer.visibility)
-        assertTrue(footer.text.toString(), footer.text.startsWith("Sentinel couldn't confirm this address is unused yet: Desktop has not synced since the app started."))
+        assertTrue(footer.text.toString(), footer.text.startsWith("Sentinel couldn't confirm this address is unused yet: Desktop collection has not synced since the app started."))
         assertEquals(
             "unknown is not found: the line is the quiet grey, not the warning amber",
             ContextCompat.getColor(fragment.requireContext(), R.color.md_grey_500),

@@ -27,6 +27,7 @@ import com.samourai.sentinel.data.repository.LabelRepository
 import com.samourai.sentinel.data.repository.TransactionsRepository
 import com.samourai.sentinel.service.InboundCollectionRefreshCoordinator
 import com.samourai.sentinel.test.LiveActivities
+import com.samourai.sentinel.ui.collectionDetails.receive.ReceiveFragment
 import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import java.util.concurrent.Executor
@@ -35,6 +36,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -199,6 +201,53 @@ class CollectionDetailsToolbarMenuTest {
     }
 
     @Test
+    fun `a collection update while Receive is showing leaves the Receive toolbar as the action bar`() {
+        val a = launch()
+        bottomNav(a, R.id.bottom_nav_receive)
+        bottomNav(a, R.id.bottom_nav_transaction)
+        bottomNav(a, R.id.bottom_nav_receive)
+        assertSame("Receive toolbar is the support action bar", receiveToolbar(a), supportActionBarToolbar(a))
+
+        // Transactions is off screen but still started, and the update
+        // re-runs its toolbar setup. It must not take the action bar.
+        assertFalse("Transactions is not resumed behind Receive", a.supportFragmentManager.findFragmentByTag("f1")!!.isResumed)
+        emitCollection()
+
+        assertSame(
+            "Receive toolbar stays the support action bar after a collection update",
+            receiveToolbar(a),
+            supportActionBarToolbar(a),
+        )
+        assertReceiveShowsShare(a, "Receive after a collection update with Transactions off screen")
+    }
+
+    @Test
+    fun `a collection update while Transactions is showing leaves the Transactions toolbar as the action bar`() {
+        val a = launch()
+        bottomNav(a, R.id.bottom_nav_receive)
+        bottomNav(a, R.id.bottom_nav_transaction)
+        assertSame("Transactions toolbar is the support action bar", transactionsToolbar(a), supportActionBarToolbar(a))
+
+        // Receive is off screen but still started. A repository emission
+        // hands the collection to Receive and then to Transactions, and
+        // Transactions re-claims the action bar last because it is on
+        // screen, which would hide a Receive toolbar setup that claimed
+        // it while off screen. Delivering the collection to Receive the
+        // way the activity does on each emission isolates that setup.
+        val receive = a.supportFragmentManager.findFragmentByTag("f0") as ReceiveFragment
+        assertFalse("Receive is not resumed behind Transactions", receive.isResumed)
+        receive.setCollection(repository.findById(collection.id)!!)
+        settle()
+
+        assertSame(
+            "Transactions toolbar stays the support action bar after Receive takes a collection update",
+            transactionsToolbar(a),
+            supportActionBarToolbar(a),
+        )
+        assertTransactionsMenu(a, "Transactions after Receive takes a collection update off screen")
+    }
+
+    @Test
     fun `Receive Share stays enabled while an address is shown`() {
         val a = launch()
         bottomNav(a, R.id.bottom_nav_receive)
@@ -267,12 +316,10 @@ class CollectionDetailsToolbarMenuTest {
 
     private fun assertTransactionsMenu(a: CollectionDetailsActivity, step: String) {
         assertEquals("page at $step", 1, pager(a).currentItem)
-        val items = overflowItems(transactionsToolbar(a))
-        assertFalse("Transactions overflow at $step must not show Share: $items", items.contains(share))
-        assertTrue("Transactions overflow at $step shows its own items: $items", items.containsAll(transactionsItems))
+        assertEquals("Transactions overflow at $step", transactionsItems, overflowItems(transactionsToolbar(a)))
     }
 
-    /** Opens the toolbar overflow and returns the menu titles it shows. */
+    /** Opens the toolbar overflow and returns the menu titles it shows, in order. */
     private fun overflowItems(toolbar: Toolbar): List<String> {
         var overflow: View? = null
         fun find(v: View) {
@@ -281,21 +328,40 @@ class CollectionDetailsToolbarMenuTest {
         }
         find(toolbar)
         assertTrue("overflow button is present", overflow != null)
+        val before = windowRoots(toolbar).toSet()
         overflow!!.performClick()
         ShadowLooper.idleMainLooper()
-        val wm = toolbar.context.getSystemService(Context.WINDOW_SERVICE)
-        val shadow = Shadow.extract<Any>(wm)
-        val getViews = shadow.javaClass.methods.first { it.name == "getViews" && it.parameterCount == 0 }
-        val roots = (getViews.invoke(shadow) as List<*>).filterIsInstance<View>()
-        val known = transactionsItems + share
+        // Only the popup windows the overflow opened are read, so every
+        // title in the popup counts, including one no menu should show.
+        val popups = windowRoots(toolbar).filter { it !in before }
+        assertTrue("overflow popup opened", popups.isNotEmpty())
         val texts = ArrayList<String>()
         fun walk(v: View) {
-            if (v is TextView && v.text.toString() in known) texts.add(v.text.toString())
+            if (v is TextView && v.isShown && v.text.isNotBlank()) texts.add(v.text.toString())
             if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
         }
-        roots.forEach { walk(it) }
+        popups.forEach { walk(it) }
         toolbar.hideOverflowMenu()
         ShadowLooper.idleMainLooper()
         return texts
+    }
+
+    private fun windowRoots(view: View): List<View> {
+        val wm = view.context.getSystemService(Context.WINDOW_SERVICE)
+        val shadow = Shadow.extract<Any>(wm)
+        val getViews = shadow.javaClass.methods.first { it.name == "getViews" && it.parameterCount == 0 }
+        return (getViews.invoke(shadow) as List<*>).filterIsInstance<View>()
+    }
+
+    /**
+     * The Toolbar currently installed as the activity's support action
+     * bar, read from the AppCompat ToolbarActionBar wrapper.
+     */
+    private fun supportActionBarToolbar(a: CollectionDetailsActivity): Toolbar? {
+        val actionBar = a.supportActionBar ?: return null
+        val decor = actionBar.javaClass.getDeclaredField("mDecorToolbar")
+            .apply { isAccessible = true }.get(actionBar) ?: return null
+        return decor.javaClass.getDeclaredField("mToolbar")
+            .apply { isAccessible = true }.get(decor) as? Toolbar
     }
 }

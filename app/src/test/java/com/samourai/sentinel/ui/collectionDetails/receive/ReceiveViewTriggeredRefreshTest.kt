@@ -335,8 +335,8 @@ class ReceiveViewTriggeredRefreshTest {
 
     /**
      * #868: a payment check no longer blanks the screen. Whatever
-     * address of this selection is shown stays shown, and it is not
-     * copyable while the payment check runs.
+     * address of this selection is shown stays shown, copyable and
+     * shareable, with the payment advisory.
      */
     private fun assertPaymentCheckKeepsAddressVisible(vm: ReceiveViewModel, selection: ReceiveOfferSelection) {
         val update = vm.offer.value
@@ -345,7 +345,7 @@ class ReceiveViewTriggeredRefreshTest {
         val painted = ReceiveScreenState(shown, actionable = true, generation = 1, note = ReceiveNote.None)
         val state = receiveScreenState(update, selection, painted, selection)
         assertEquals("the shown address stays visible during a payment check", shown, state.offer)
-        assertFalse("a payment check closes copy and share", state.actionable)
+        assertTrue("a payment check keeps copy and share open", state.actionable)
     }
 
     /**

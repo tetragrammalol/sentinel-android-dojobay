@@ -351,11 +351,8 @@ class ReceiveAlwaysVisibleOfferTest {
         var painted = receiveScreenState(back, selection(), null, selection())
         // The first emission back has not derived an address yet, so
         // there is nothing to copy until the address is shown again.
-        if (painted.offer == null) {
-            assertFalse(painted.actionable)
-        } else {
-            assertTrue(painted.actionable)
-        }
+        assertEquals("the first emission back shows no address yet", null, painted.offer)
+        assertFalse("there is nothing to copy until the address is shown again", painted.actionable)
         waitUntil {
             vm.offer.value?.selection == selection() &&
                 vm.offer.value?.resolution !is ReceiveOfferResolution.Waiting

@@ -234,7 +234,6 @@ class ReceiveViewTriggeredRefreshTest {
         vm.setVisible(true)
         vm.requestOffer(desktop(), receivePub())
         shadowOf(Looper.getMainLooper()).idle()
-        assertFalse("a round this screen did not start is not its own", vm.selfRefresh)
         assertTrue("the offer keeps the payment label", vm.offer.value?.paymentChecking == true)
         assertPaymentCheckKeepsAddressVisible(vm, ReceiveOfferSelection("desktop", "pub-key-a"))
         assertTrue("the address stays hidden while waiting", vm.offer.value?.resolution is ReceiveOfferResolution.Waiting)
@@ -247,17 +246,15 @@ class ReceiveViewTriggeredRefreshTest {
         vm.dojoPaired = { true }
         vm.setVisible(true)
         vm.requestOffer(desktop(), receivePub())
-        // Let the screen's own open round finish, so its flag clears.
+        // Let the screen's own open round finish.
         waitUntil { coordinator().states.value["desktop"]?.phase == InboundCollectionRefreshCoordinator.Phase.SYNCED }
         shadowOf(Looper.getMainLooper()).idle()
-        assertFalse(vm.selfRefresh)
         vm.setVisible(false)
 
         holdRefresh = true
         coordinator().request(listOf("desktop"))
         vm.setVisible(true)
         shadowOf(Looper.getMainLooper()).idle()
-        assertFalse("a round this screen did not start is not its own", vm.selfRefresh)
         assertTrue("the offer keeps the payment label", vm.offer.value?.paymentChecking == true)
         assertTrue("the address stays hidden while waiting", vm.offer.value?.resolution is ReceiveOfferResolution.Waiting)
         releaseHeldRound()
@@ -270,11 +267,9 @@ class ReceiveViewTriggeredRefreshTest {
         vm.dojoPaired = { true }
         vm.setVisible(true)
         vm.requestOffer(desktop(), receivePub())
-        assertTrue(vm.selfRefresh)
         vm.setVisible(false)
         vm.setVisible(true)
         shadowOf(Looper.getMainLooper()).idle()
-        assertTrue("the screen's own round stays its own", vm.selfRefresh)
         assertFalse("the screen's own round is a plain re-check", vm.offer.value?.paymentChecking == true)
         releaseHeldRound()
     }
@@ -287,7 +282,6 @@ class ReceiveViewTriggeredRefreshTest {
         vm.setVisible(true)
         vm.requestOffer(desktop(), receivePub())
         shadowOf(Looper.getMainLooper()).idle()
-        assertTrue(vm.selfRefresh)
         assertFalse(vm.offer.value?.paymentChecking == true)
         assertRoutineCheckKeepsAddressVisible(vm, ReceiveOfferSelection("desktop", "pub-key-a"))
         releaseHeldRound()
@@ -300,12 +294,10 @@ class ReceiveViewTriggeredRefreshTest {
         vm.dojoPaired = { true }
         vm.setVisible(true)
         vm.requestOffer(desktop(), receivePub())
-        assertTrue("the open itself must have started a self round", vm.selfRefresh)
         // A recreated view (rotation, returning from another screen)
         // asks for the same collection and key again.
         vm.requestOffer(desktop(), receivePub())
         shadowOf(Looper.getMainLooper()).idle()
-        assertTrue("the same selection keeps the screen's own round", vm.selfRefresh)
         assertFalse("the screen's own round is a plain re-check", vm.offer.value?.paymentChecking == true)
         assertTrue("the address stays hidden while waiting", vm.offer.value?.resolution is ReceiveOfferResolution.Waiting)
         assertRoutineCheckKeepsAddressVisible(vm, ReceiveOfferSelection("desktop", "pub-key-a"))
@@ -313,13 +305,12 @@ class ReceiveViewTriggeredRefreshTest {
     }
 
     @Test
-    fun `a different selection drops a leftover self-round flag and keeps the payment label`() {
+    fun `a different selection keeps the other collection's payment label`() {
         holdRefresh = true
         val vm = receiveViewModel()
         vm.dojoPaired = { true }
         vm.setVisible(true)
         vm.requestOffer(desktop(), receivePub())
-        assertTrue("the open itself must have started a self round", vm.selfRefresh)
         // A payment-driven round is held mid-refresh on another collection.
         val mobilePub = PubKeyModel(pubKey = "pub-key-b", label = "Mobile key", type = AddressTypes.BIP84, account_index = 0)
         val mobile = PubKeyCollection(collectionLabel = "Mobile", id = "mobile", pubs = arrayListOf(mobilePub))
@@ -327,7 +318,6 @@ class ReceiveViewTriggeredRefreshTest {
         assertEquals(InboundCollectionRefreshCoordinator.Phase.SYNCING, coordinator().states.value["mobile"]?.phase)
         vm.requestOffer(mobile, mobilePub)
         shadowOf(Looper.getMainLooper()).idle()
-        assertFalse("a new selection is not this screen's own round", vm.selfRefresh)
         assertTrue("the other collection's payment round keeps its label", vm.offer.value?.paymentChecking == true)
         assertPaymentCheckKeepsAddressVisible(vm, ReceiveOfferSelection("mobile", "pub-key-b"))
         releaseHeldRound()

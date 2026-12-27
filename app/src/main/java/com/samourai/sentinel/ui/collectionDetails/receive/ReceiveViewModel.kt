@@ -110,9 +110,6 @@ class ReceiveViewModel : ViewModel() {
      */
     internal var dojoPaired: () -> Boolean = { SentinelState.isDojoEnabled() }
 
-    /** #844: a coordinator round this screen started itself is in flight. */
-    internal var selfRefresh = false
-
     /**
      * #875: set when this screen has just become visible through its
      * start callback, which already ran the stale check. The resume
@@ -187,14 +184,6 @@ class ReceiveViewModel : ViewModel() {
                 if (state?.phase == InboundCollectionRefreshCoordinator.Phase.SYNCED) {
                     noteProvenSync(current.collection.id)
                 }
-                // #844: our own view-triggered round ended; from here the
-                // collector speaks about payments again.
-                if (state != null &&
-                    state.phase != InboundCollectionRefreshCoordinator.Phase.QUEUED &&
-                    state.phase != InboundCollectionRefreshCoordinator.Phase.SYNCING
-                ) {
-                    selfRefresh = false
-                }
                 if (!visible || state == null) return@collect
                 requestOffer(
                     target = current,
@@ -212,15 +201,6 @@ class ReceiveViewModel : ViewModel() {
     internal fun requestOffer(collection: PubKeyCollection, pub: PubKeyModel) {
         pubKeyCollection = collection
         val next = Request(collection, pub)
-        // #844: a new selection is not this screen's own round; a
-        // flag left from the selection before must not relabel a
-        // later payment as a plain re-check. Asking again for the
-        // same selection, as a recreated view does, is not a new
-        // selection, so the screen's own round keeps its plain
-        // re-check label.
-        if (request?.selection != next.selection) {
-            selfRefresh = false
-        }
         request = next
         lastInboundSequence = inbound.states.value[collection.id]?.sequence
         offerJob?.cancel()
@@ -318,7 +298,6 @@ class ReceiveViewModel : ViewModel() {
         // once from the offer request and again when the screen starts,
         // so a round already in flight is left alone.
         if (roundInFlight(collectionId)) return
-        selfRefresh = true
         inbound.requestViewRefresh(listOf(collectionId))
     }
 

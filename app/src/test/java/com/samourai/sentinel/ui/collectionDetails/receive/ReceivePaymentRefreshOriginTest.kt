@@ -175,7 +175,6 @@ class ReceivePaymentRefreshOriginTest {
         vm.setVisible(true)
         waitUntil { calls.get() == 1 && gates.size == 1 }
         shadowOf(Looper.getMainLooper()).idle()
-        assertTrue("the screen's own stale refresh is running", vm.selfRefresh)
         assertFalse("a plain stale refresh is not a payment check", vm.offer.value?.paymentChecking == true)
         val during = painted(vm, shown)
         assertEquals(verified, during.offer)
@@ -238,17 +237,15 @@ class ReceivePaymentRefreshOriginTest {
         // This harness does not record the payment in local history, so
         // the follow-up cannot prove the watched address unused. The
         // advisory stays, and Copy and Share stay open.
-        if (vm.offer.value?.unconfirmedPaid == verified.address) {
-            assertTrue(
-                "an unconfirmed payment keeps the warning advisory",
-                (settled.note as? ReceiveNote.Waiting)?.paymentChecking == true,
-            )
-        } else {
-            assertTrue(
-                "a confirmed unused address clears the payment advisory",
-                settled.note !is ReceiveNote.Waiting || !(settled.note as ReceiveNote.Waiting).paymentChecking,
-            )
-        }
+        assertEquals(
+            "the follow-up leaves the watched address marked unconfirmed",
+            verified.address,
+            vm.offer.value?.unconfirmedPaid,
+        )
+        assertTrue(
+            "an unconfirmed payment keeps the warning advisory",
+            (settled.note as? ReceiveNote.Waiting)?.paymentChecking == true,
+        )
     }
 
     @Test

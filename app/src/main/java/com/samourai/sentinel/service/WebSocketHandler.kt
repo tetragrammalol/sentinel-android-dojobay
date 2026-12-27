@@ -715,18 +715,28 @@ internal fun readDojoWsFrame(webSocket: WebSocket, text: String): JSONObject? {
  * #870: canonical form of a key or address named by a Dojo `utx` push,
  * used only to match the push against our collections.
  *
- * An extended public key (xpub/ypub/zpub, or testnet tpub/upub/vpub) is
+ * A SLIP-132 extended public key (ypub/zpub, or testnet upub/vpub) is
  * re-serialized with the plain version bytes of its network (xpub on
  * mainnet, tpub on testnet). Dojo converts zpub/ypub/vpub/upub to plain
- * xpub/tpub and pushes that form in `xpub.m`. A bech32 address (bc1, tb1, bcrt1) is
- * lowercased, since bech32 is case-insensitive. Anything else, including
- * base58 addresses and values that do not decode as an extended key, is
- * returned unchanged, so base58 stays case-sensitive and a malformed
- * value never throws.
+ * xpub/tpub and pushes that form in `xpub.m`. Plain xpub/tpub are already
+ * that form and are left unchanged. Only a value of 111 or 112 characters
+ * that starts with zpub, ypub, vpub or upub is decoded, so an oversized
+ * push field never reaches the quadratic Base58 decoder. A bech32 address
+ * (bc1, tb1, bcrt1) is lowercased, since bech32 is case-insensitive.
+ * Anything else, including base58 addresses and values that do not decode
+ * as an extended key, is returned unchanged, so base58 stays
+ * case-sensitive and a malformed value never throws.
  */
 internal fun canonicalDojoPushKey(value: String): String {
     val lower = value.lowercase(Locale.ROOT)
     if (BECH32_PREFIXES.any { lower.startsWith(it) }) return lower
+    // A serialized extended key is 78 bytes plus a 4-byte checksum, which
+    // is 111 or 112 Base58 characters. bitcoinj decodes Base58 in quadratic
+    // time, so an oversized push field must not reach XPUB.decode().
+    // Plain xpub/tpub are already the form Dojo pushes, so only the
+    // SLIP-132 serializations zpub/ypub/vpub/upub are re-serialized.
+    if (value.length !in EXTENDED_KEY_LENGTHS) return value
+    if (SLIP132_PREFIXES.none { value.startsWith(it) }) return value
     return try {
         val key = XPUB(value)
         key.decode()
@@ -747,3 +757,5 @@ internal fun canonicalDojoPushKey(value: String): String {
 }
 
 private val BECH32_PREFIXES = listOf("bc1", "tb1", "bcrt1")
+private val SLIP132_PREFIXES = listOf("zpub", "ypub", "vpub", "upub")
+private val EXTENDED_KEY_LENGTHS = 111..112

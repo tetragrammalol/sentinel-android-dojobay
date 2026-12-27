@@ -241,6 +241,26 @@ class WebSocketXpubMatchTest {
         assertTrue(requested.isEmpty())
     }
 
+    @Test
+    fun `an oversized base58 push field returns quickly without matching`() {
+        collectionHolding(bip84Zpub)
+        val oversizedZpub = "zpub" + "1".repeat(100_000)
+        val oversizedOnes = "1".repeat(100_000)
+        val started = System.nanoTime()
+        assertEquals(oversizedZpub, canonicalDojoPushKey(oversizedZpub))
+        assertEquals(oversizedOnes, canonicalDojoPushKey(oversizedOnes))
+        show(
+            frame(
+                inputs = listOf(input(addr = oversizedOnes, value = 1_000, xpub = oversizedZpub)),
+                outputs = listOf(output(addr = oversizedOnes, value = 50_000, xpub = oversizedZpub)),
+            ),
+        )
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        println("oversized push canonicalization took ${elapsedMs}ms")
+        assertTrue("oversized push took ${elapsedMs}ms", elapsedMs < 500)
+        assertTrue(requested.isEmpty())
+    }
+
     private fun reserialize(key: String, version: Int): String {
         val decoded = XPUB(key)
         decoded.decode()

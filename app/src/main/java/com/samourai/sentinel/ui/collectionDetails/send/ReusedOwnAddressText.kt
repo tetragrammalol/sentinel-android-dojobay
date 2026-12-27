@@ -24,12 +24,15 @@ internal fun reuseCollectionName(ctx: Context, label: String): String =
  * of your collections", and a label that already ends with the word
  * "collection" or "collections" is kept as it is, never doubled. Only
  * the freshness sentences use this; the reuse card and review lines
- * keep [reuseCollectionName].
+ * keep [reuseCollectionName]. Words are split on any run of
+ * whitespace, including tabs, line breaks and non-breaking spaces.
  */
+private val WHITESPACE_RUN = Regex("[\\s\\p{Z}]+")
+
 internal fun freshnessCollectionName(ctx: Context, label: String): String {
     val trimmed = label.trim()
     if (trimmed.isEmpty()) return ctx.getString(R.string.send_reuse_unnamed_collection)
-    val words = trimmed.lowercase(Locale.ROOT).split(' ')
+    val words = trimmed.lowercase(Locale.ROOT).split(WHITESPACE_RUN)
     val last = words.last()
     return if (last == "collection" || last == "collections") trimmed
     else ctx.getString(R.string.send_freshness_named_collection, trimmed)

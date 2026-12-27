@@ -505,6 +505,62 @@ class SendReusedAddressCardTest {
         )
     }
 
+    @Test
+    fun `a partial manual edit of a picked own address is not overwritten by a later sync`() {
+        PubSyncHealth.clearAll()
+        val fragment = launch()
+        val b = binding(fragment)
+        fragment.viewModel.setOwnDestination("desktop", deposit)
+        waitUntil { fragment.viewModel.destinationWalkIndex() != null }
+        idle()
+        val picked = receiveAt(deposit.pubKey, 12)
+        assertEquals(picked, b.btcAddress.text.toString())
+
+        // the user backspaces into a non-empty partial address
+        val partial = picked.dropLast(4)
+        b.btcAddress.setText(partial)
+        idle()
+        assertEquals(partial, b.btcAddress.text.toString())
+        assertFalse("Compose stays disabled for the partial address", b.composeBtn.isEnabled)
+
+        // a sync finishes and shows the picked address was used
+        seedHistory(picked)
+        PubSyncHealth.markSynced(deposit.pubKey, System.currentTimeMillis(), incompleteHistory = false)
+        SyncStateBus.syncState.value = SyncState.Syncing(0, 1)
+        idle()
+        SyncStateBus.syncState.value = SyncState.Success(System.currentTimeMillis())
+        for (i in 0 until 40) {
+            idle()
+            Thread.sleep(25)
+        }
+        assertEquals("the partial edit stays in To", partial, b.btcAddress.text.toString())
+        assertFalse("Compose is not re-enabled by a swap", b.composeBtn.isEnabled)
+        assertNull(fragment.viewModel.autoSwapAdvisory.value)
+    }
+
+    @Test
+    fun `an automatic swap still lands in To and keeps its advisory`() {
+        PubSyncHealth.clearAll()
+        val fragment = launch()
+        val b = binding(fragment)
+        fragment.viewModel.setOwnDestination("desktop", deposit)
+        waitUntil { fragment.viewModel.destinationWalkIndex() != null }
+        idle()
+        val picked = receiveAt(deposit.pubKey, 12)
+        assertEquals(picked, b.btcAddress.text.toString())
+        seedHistory(picked)
+        PubSyncHealth.markSynced(deposit.pubKey, System.currentTimeMillis(), incompleteHistory = false)
+        SyncStateBus.syncState.value = SyncState.Syncing(0, 1)
+        idle()
+        SyncStateBus.syncState.value = SyncState.Success(System.currentTimeMillis())
+        waitUntil { fragment.viewModel.autoSwapAdvisory.value != null }
+        idle()
+        val swapped = fragment.viewModel.destinationAddress()
+        assertTrue("To moved off the used address", swapped != null && swapped != picked)
+        assertEquals("the programmatic swap lands in To", swapped, b.btcAddress.text.toString())
+        assertEquals("Desktop", fragment.viewModel.autoSwapAdvisory.value)
+    }
+
     // --- the review line ---
 
     @Test

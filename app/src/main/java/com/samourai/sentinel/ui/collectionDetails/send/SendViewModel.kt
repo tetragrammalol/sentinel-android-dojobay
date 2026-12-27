@@ -2019,6 +2019,22 @@ class SendViewModel : ViewModel() {
         }
     }
 
+    /**
+     * #873: To was edited by hand into a non-empty partial or invalid
+     * address. The picked own destination no longer matches what To
+     * shows, so drop its walk record and bump the generation: a
+     * re-walk already running, or a later sync or push, can no longer
+     * swap To or prepare a spend for it. The destination itself is
+     * left alone; the screen keeps Compose disabled until To is a
+     * valid address or is cleared.
+     */
+    fun disarmOwnFreshnessForPartialEdit() {
+        if (ownWalkRecord == null) return
+        ownDestinationJob?.cancel()
+        destinationGeneration++
+        clearOwnFreshness()
+    }
+
     private fun clearOwnFreshness() {
         ownWalkRecord = null
         _destinationFreshness.value = null
@@ -2163,6 +2179,9 @@ class SendViewModel : ViewModel() {
             val stale = reviewedOfferStale(offer)
             withContext(Dispatchers.Main) {
                 if (reviewedPsbt?.offer !== offer) return@withContext
+                // #873: a recompose tap is in flight and owns the
+                // CHECKING state; let it publish its own outcome.
+                if (recomposeJob?.isActive == true) return@withContext
                 when (stale) {
                     null -> Unit
                     true -> _offerReview.value = OfferReviewState.STALE

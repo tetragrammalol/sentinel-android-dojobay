@@ -839,6 +839,61 @@ class ReusedAddressSwapTest {
         assertTrue(blank, blank.contains("one of your collections is syncing now"))
     }
 
+    @Test
+    fun `a partial manual edit disarms the picked own destination, so a later sync does not swap it`() {
+        PubSyncHealth.clearAll()
+        val vm = sendViewModel()
+        val picked = pickDesktop(vm)
+        // the screen reports To was edited into a non-empty partial address
+        vm.disarmOwnFreshnessForPartialEdit()
+        assertNull("the walk record is disarmed", vm.getField("ownWalkRecord"))
+        syncRound(finish = false)
+        seedHistory(picked)
+        syncRound(start = false)
+        waitFor(600)
+        assertEquals("no swap after the partial edit", picked, vm.destinationAddress())
+        assertNull(vm.autoSwapAdvisory.value)
+    }
+
+    @Test
+    fun `a full sync finishing while a recompose is in flight leaves the review checking`() {
+        val vm = sendViewModel()
+        val picked = pickDesktop(vm)
+        compose(vm, picked, "")
+        seedHistory(picked)
+        syncRound()
+        waitUntil { vm.offerReview.value == OfferReviewState.STALE }
+        assertEquals(OfferReviewState.STALE, vm.offerReview.value)
+
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        vm.walkAddressVerified = { address, pub, index ->
+            entered.countDown()
+            release.await(20, java.util.concurrent.TimeUnit.SECONDS)
+            walkAddressMatches(address, pub.pubKey, pub.type, index)
+        }
+        vm.recomposeStaleOffer()
+        waitUntil { entered.count == 0L }
+        assertEquals(OfferReviewState.CHECKING, vm.offerReview.value)
+        // a full sync round ends while the recompose walk is held
+        syncRound()
+        waitFor(600)
+        assertEquals("the recompose keeps CHECKING until it finishes", OfferReviewState.CHECKING, vm.offerReview.value)
+        release.countDown()
+        waitUntil { vm.offerReview.value != OfferReviewState.CHECKING }
+        assertNotEquals(OfferReviewState.CHECKING, vm.offerReview.value)
+    }
+
+    @Test
+    fun `a collection word after a tab, line break or non-breaking space is not doubled`() {
+        val ctx = ApplicationProvider.getApplicationContext<Application>()
+        assertEquals("Savings\tCollection", freshnessCollectionName(ctx, "Savings\tCollection"))
+        assertEquals("Savings\ncollections", freshnessCollectionName(ctx, "Savings\ncollections"))
+        assertEquals("Savings\u00A0Collection", freshnessCollectionName(ctx, "Savings\u00A0Collection"))
+        assertEquals("my  collections", freshnessCollectionName(ctx, "my  collections"))
+        assertEquals("w collection", freshnessCollectionName(ctx, "w"))
+    }
+
     // --- harness ---
 
     private fun waitUntil(condition: () -> Boolean) {

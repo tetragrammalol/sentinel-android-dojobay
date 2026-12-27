@@ -1179,6 +1179,13 @@ class SendFragment : Fragment() {
                     Toast.makeText(requireContext(), "Invalid address", Toast.LENGTH_SHORT).show()
                     fragmentSpendBinding.composeBtn.alpha = 0.6f
                     fragmentSpendBinding.composeBtn.isEnabled = false
+                    // #873: a manual edit left To as a partial or invalid
+                    // address, so the picked own destination is no longer
+                    // what To shows. Disarm it, so a sync or push that
+                    // finishes mid-edit never swaps To or re-enables
+                    // Compose. Programmatic own-destination writes and
+                    // re-stripes returned above and never get here.
+                    viewModel.disarmOwnFreshnessForPartialEdit()
                 }
             } else {
                 viewModel.setDestinationAddress("")

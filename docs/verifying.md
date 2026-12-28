@@ -63,7 +63,14 @@ lowercase `v` followed by the version (`v6.1.0`). `Signing cert SHA256`
 must be the certificate in step 2.
 
 `UPDATE-NOTICE.txt` binds `MESSAGE.txt` by hash and adds the dates used for
-freshness. It is signed on its own. Both files are part of the check.
+freshness: `Issued`, and `Expires`, which is 180 days after `Issued`. It is
+signed on its own. Both files are part of the check. The notice is only
+valid inside that window. Once `Expires` has passed, the checker rejects it
+as expired, and it rejects a notice whose `Issued` time is still in the
+future. Either result is a clean rejection. An expired notice can belong to
+a genuine release that was not re-signed, so it does not by itself mean the
+release was tampered with. Do not install from that copy until you have a
+notice that is still inside its window.
 
 You also need Python 3.9 or later (the standard library is enough) and
 `apksigner` from the Android SDK build tools
@@ -98,8 +105,11 @@ one APK in it. The command reads the signer list in
    APK and the source zip, and the APK hash equals `APK SHA256`.
 5. `Signing cert SHA256` is the certificate in step 2.
 6. The APK's size, hash, package name, versionCode, and signer match, and
-   `apksigner` reports that one certificate. A rotated APK, where the
-   signature blocks do not all name the same certificate, is refused.
+   `apksigner` reports that one certificate. A rotated APK is refused. An
+   APK counts as rotated when its v2, v3, and v3.1 signature blocks do not
+   all name the same signer certificate, or when a v3 or v3.1 signer
+   carries a proof-of-rotation lineage or a rotation minimum SDK
+   attribute.
 7. The source zip's hash matches `SHA256SUMS`.
 
 You want a last line that is exactly:
@@ -109,10 +119,17 @@ OK
 ```
 
 `OK` is printed only when every check above passed and the threshold was met
-on both files. Anything else means stop. Do not install the APK.
+on both files. Anything else means stop. Do not install the APK. If a
+signature, a hash, or the certificate does not match, open an issue at
+<https://github.com/tetragrammalol/sentinel-android-dojobay/issues> and say
+which file failed and what the checker printed. Do not attach keys, seeds,
+or wallet files.
 
-- `FAILED`, or a line starting with `REJECTED`, means a signature, a hash, or
-  the APK did not match.
+- `FAILED`, or a `REJECTED` line (the tool prints `REJECTED` indented by two
+  spaces), means a signature, a hash, or the APK did not match. `FAILED` is
+  also printed when `UPDATE-NOTICE.txt` has expired, or when its `Issued`
+  time is in the future. That is a clean rejection of a notice outside its
+  validity window, not by itself a sign that the release was tampered with.
 - `METADATA ONLY` and `SIGNED FILES ONLY` are partial checks. They are not
   `OK`. Passing `--metadata-only` skips `apksigner`. Passing `--signed-only`
   skips the APK and the source zip.
@@ -148,8 +165,9 @@ Every Android app is signed with a certificate, and Android will only upgrade
 an app with one signed by the same certificate. Checking it once tells you
 this is the same Sentinel line you may already have installed.
 
-Every official release since V5.1.0 (V5.1.0, V5.1.1, V5.1.1a, V5.1.2 and
-V5.2.0, checked with `apksigner`) has one signer, with this certificate:
+Every official release since V5.1.0 (V5.1.0, V5.1.1, V5.1.1a, V5.1.2,
+V5.2.0 and V6.0.0, checked with `apksigner`) has one signer, with this
+certificate:
 
 | | |
 |---|---|
@@ -331,10 +349,16 @@ unzip -p Sentinel_<tag>_production.apk META-INF/version-control-info.textproto
 
 ### Compare with the CI build (optional)
 
-For each release tag, CI builds the same unsigned production APK and attests
-it with GitHub's build provenance. The attested APK is a workflow artifact,
-not a release asset. It isn't meant to be installed. If you download it, you
-can check where it came from:
+CI attestation is not wired up yet, as
+[reproducible-builds.md](reproducible-builds.md) notes. Until it is, CI does
+not publish an attested unsigned APK, there is no attested artifact to
+compare with, and rebuilding the release yourself is the check to use.
+
+Once attestation is wired up, CI would build the same unsigned production
+APK for each release tag and attest it with GitHub's build provenance. That
+attested APK would be a workflow artifact, not a release asset, and it would
+not be meant to be installed. If you downloaded it, you could check where it
+came from:
 
 ```
 gh attestation verify Sentinel_v6.1.0_production-unsigned.apk --repo Sentinel-Watch-OSP/sentinel-android

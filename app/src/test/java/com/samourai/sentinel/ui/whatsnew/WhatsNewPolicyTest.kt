@@ -167,6 +167,11 @@ class WhatsNewPolicyTest {
             "app/src/main/assets/whats_new.json",
             "src/main/assets/whats_new.json",
         )
+        val bundled = org.json.JSONObject(asset)
+        assertEquals(setOf("versions"), bundled.keys().asSequence().toSet())
+        val versions = bundled.getJSONArray("versions")
+        assertEquals(1, versions.length())
+        assertEquals("6.1.0-dojobay.1", versions.getJSONObject(0).getString("version"))
         val catalog = WhatsNewCatalog.parse(asset)
         assertNull(catalog.entriesFor("5.1.3-dojobay.16"))
         assertNull(catalog.entriesFor("6.1.0"))

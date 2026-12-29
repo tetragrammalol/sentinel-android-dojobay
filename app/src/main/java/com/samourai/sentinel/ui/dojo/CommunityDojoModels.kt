@@ -13,7 +13,6 @@ import com.google.gson.stream.JsonWriter
 import com.samourai.sentinel.core.DojoReportedVersion
 import com.samourai.sentinel.data.txfacts.TxFactsResolver
 import com.samourai.sentinel.helpers.toJSON
-import com.samourai.sentinel.ui.webview.ExplorerBinding
 
 /**
  * Response shape of the Dojo Bay community directory

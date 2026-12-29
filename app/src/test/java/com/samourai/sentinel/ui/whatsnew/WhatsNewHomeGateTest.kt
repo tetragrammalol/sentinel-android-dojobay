@@ -274,6 +274,148 @@ class WhatsNewHomeGateTest {
         }
     }
 
+    @Test
+    fun `a fresh install records its version before any screen opens`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        resetAppData(app)
+        setPackageTimes(app, 1_000L, 1_000L)
+
+        WhatsNew.initialize(app)
+
+        assertEquals(BuildConfig.VERSION_NAME, WhatsNewStore(app).seenVersion())
+        val home = launchHomeWithPackageTimes()
+        assertNull(home.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG))
+    }
+
+    @Test
+    fun `clearing data after an update stays quiet after onboarding and a visit to network`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        setPackageTimes(app, 1_000L, 5_000L)
+        WhatsNewStore(app).remember("1.0.0")
+        resetAppData(app)
+        assertEquals(InstallKind.UPGRADE, installKindOf(app))
+        assertNull(WhatsNewStore(app).seenVersion())
+
+        WhatsNew.initialize(app)
+        assertEquals(BuildConfig.VERSION_NAME, WhatsNewStore(app).seenVersion())
+
+        prefs.firstRun = false
+        prefs.testnet = true
+        prefs.apiEndPoint = "http://example.onion"
+        prefs.apiEndPointTor = "http://example.onion"
+        val home = launchHomeWithPackageTimes()
+        assertNull(home.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG))
+
+        home.startActivity(Intent(home, com.samourai.sentinel.ui.settings.NetworkActivity::class.java))
+        homeController!!.pause().stop()
+        shadowOf(Looper.getMainLooper()).idle()
+        homeController!!.restart().resume()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull(home.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG))
+
+        WhatsNew.initialize(app)
+        homeController!!.pause().resume()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull(home.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG))
+        assertEquals(BuildConfig.VERSION_NAME, WhatsNewStore(app).seenVersion())
+    }
+
+    @Test
+    fun `an upgrade keeps its notes pending until the first unlock and shows them once`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        setPackageTimes(app, 1_000L, 5_000L)
+        prefs.pinHash = "stored-pin"
+
+        WhatsNew.initialize(app)
+        assertNull(WhatsNewStore(app).seenVersion())
+
+        val bounced = activities.track(Robolectric.buildActivity(HomeActivity::class.java)).create().get()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull(bounced.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG))
+        assertNull(WhatsNewStore(app).seenVersion())
+
+        val home = launchHomeWithPackageTimes()
+        val dialog = home.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG) as WhatsNewDialog?
+        assertNotNull(dialog)
+        dialog!!.requireDialog().findViewById<android.view.View>(com.samourai.sentinel.R.id.whats_new_dismiss)
+            .performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(BuildConfig.VERSION_NAME, WhatsNewStore(app).seenVersion())
+
+        WhatsNew.initialize(app)
+        homeController!!.pause().resume()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull(home.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG))
+    }
+
+    @Test
+    fun `existing wallet files alone mark an upgrade from an older version`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        resetAppData(app)
+        setPackageTimes(app, 1_000L, 5_000L)
+        val legacy = java.io.File(app.filesDir.parentFile, "app_wallet/sentinel.dat")
+        legacy.parentFile!!.mkdirs()
+        try {
+            legacy.writeText("{}")
+            WhatsNew.initialize(app)
+            assertNull(WhatsNewStore(app).seenVersion())
+        } finally {
+            legacy.delete()
+        }
+    }
+
+    @Test
+    fun `the next update after a recorded first run still offers its notes`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        resetAppData(app)
+        setPackageTimes(app, 1_000L, 1_000L)
+        WhatsNew.initialize(app, installedVersion = "1.0.0")
+        prefs.firstRun = false
+        prefs.notificationPromptDone = true
+        prefs.apiEndPoint = "http://example.onion"
+        prefs.apiEndPointTor = "http://example.onion"
+
+        setPackageTimes(app, 1_000L, 5_000L)
+        WhatsNew.initialize(app)
+        assertEquals("1.0.0", WhatsNewStore(app).seenVersion())
+        val home = launchHomeWithPackageTimes()
+        assertNotNull(home.supportFragmentManager.findFragmentByTag(WhatsNewDialog.TAG))
+    }
+
+    private fun launchHomeWithPackageTimes(): HomeActivity {
+        setAdmitted(true)
+        access.updatePin()
+        val controller = activities.track(Robolectric.buildActivity(HomeActivity::class.java))
+        homeController = controller
+        val activity = controller.create().get()
+        activity.whatsNewCatalog = { notesCatalog }
+        controller.start().resume()
+        shadowOf(Looper.getMainLooper()).idle()
+        return activity
+    }
+
+    private fun resetAppData(context: Context) {
+        clearSeen(context)
+        context.getSharedPreferences(context.packageName + "_preferences", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        context.getSharedPreferences("payment_notification_ids", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+    }
+
+    private fun setPackageTimes(context: Context, first: Long, last: Long) {
+        val info = shadowOf(context.packageManager).getInternalMutablePackageInfo(context.packageName)
+        info.firstInstallTime = first
+        info.lastUpdateTime = last
+        assertEquals(first, installTimes(context).first)
+        assertEquals(last, installTimes(context).second)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun installTimes(context: Context): Pair<Long, Long> {
+        val info = context.packageManager.getPackageInfo(context.packageName, 0)
+        return info.firstInstallTime to info.lastUpdateTime
+    }
+
     private fun launchHome(admitted: Boolean): HomeActivity {
         setAdmitted(admitted)
         if (admitted) access.updatePin()

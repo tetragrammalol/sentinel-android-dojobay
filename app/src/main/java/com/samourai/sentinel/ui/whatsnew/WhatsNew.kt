@@ -92,6 +92,44 @@ internal object WhatsNew {
         ).showNow(fragmentManager, WhatsNewDialog.TAG)
     }
 
+    /** Records a fresh setup before anything else writes app data. Never shows a dialog. */
+    fun initialize(
+        context: Context,
+        installedVersion: String = com.samourai.sentinel.BuildConfig.VERSION_NAME,
+    ) {
+        try {
+            val store = WhatsNewStore(context)
+            val seen = store.seenVersion()
+            if (seen != null) return
+            if (recordAtFirstRun(installedVersion, seen, installKindOf(context), hasAppData(context))) {
+                store.remember(installedVersion)
+            }
+        } catch (e: RuntimeException) {
+            Timber.w("What's new could not record the first run: %s", e.javaClass.simpleName)
+        }
+    }
+
+    private fun hasAppData(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(context.packageName + "_preferences", Context.MODE_PRIVATE)
+        if (prefs.all.isNotEmpty()) return true
+        val payments = context.getSharedPreferences("payment_notification_ids", Context.MODE_PRIVATE)
+        if (payments.all.isNotEmpty()) return true
+
+        val files = context.filesDir
+        val data = files.parentFile ?: files
+        val db = context.getDatabasePath(com.samourai.sentinel.data.db.SentinelRoomDb.DB_NAME)
+        val existing = listOf(
+            db,
+            java.io.File(db.path + "-wal"),
+            java.io.File(db.path + "-journal"),
+            com.samourai.sentinel.data.db.DatabaseKeyStore.keyFile(context),
+            java.io.File(data, "app_wallet/" + com.samourai.sentinel.data.db.LegacySentinelDat.FILE_NAME),
+            java.io.File(files, com.samourai.sentinel.ui.tasks.TaskStore.FILE_NAME),
+            java.io.File(context.noBackupFilesDir, com.samourai.sentinel.core.access.DojoTokenStore.FILE_NAME),
+        ) + com.samourai.sentinel.data.db.appWalletPayloads(files).map { it.file }
+        return existing.any { it.exists() && it.length() > 0L }
+    }
+
     fun catalog(context: Context): WhatsNewCatalog {
         return try {
             context.assets.open(ASSET).bufferedReader().use { reader ->

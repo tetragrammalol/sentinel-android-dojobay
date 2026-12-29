@@ -45,9 +45,10 @@ internal object TxDiagramColumnLayout {
         outputs: LinearLayout,
         links: View,
         columnWidth: Int,
+        outputColumnWidth: Int = columnWidth,
     ): Int {
         val inputMetrics = naturalRowMetrics(inputs, columnWidth)
-        val outputMetrics = naturalRowMetrics(outputs, columnWidth)
+        val outputMetrics = naturalRowMetrics(outputs, outputColumnWidth)
         val target = diagramBodyHeight(
             inputMetrics.map { it.height },
             outputMetrics.map { it.height },
@@ -64,6 +65,65 @@ internal object TxDiagramColumnLayout {
         )
         body.requestLayout()
         return target
+    }
+
+    /** Width a diagram row needs to show its name and amount in full. */
+    fun requiredRowWidth(row: View): Int {
+        val name = row.findViewById<android.widget.TextView>(R.id.txDiagramRowName) ?: return 0
+        val value = row.findViewById<android.widget.TextView>(R.id.txDiagramRowValue) ?: return 0
+        val icon = row.findViewById<View>(R.id.txDiagramRowIcon)
+        val line = row.findViewById<View>(R.id.txDiagramRowLine)
+        fun textWidth(t: android.widget.TextView): Int =
+            kotlin.math.ceil(
+                android.text.Layout.getDesiredWidth(t.text, t.paint).toDouble()
+            ).toInt() + t.compoundPaddingLeft + t.compoundPaddingRight
+        val iconWidth = if (icon != null && icon.visibility != View.GONE) {
+            icon.layoutParams.width.coerceAtLeast(0)
+        } else 0
+        return row.paddingLeft + row.paddingRight +
+            (line?.paddingLeft ?: 0) + (line?.paddingRight ?: 0) +
+            iconWidth + textWidth(name) + textWidth(value) + 2
+    }
+
+    /** Width needed for the first line's name alone. */
+    fun requiredNameLineWidth(row: View): Int {
+        val value = row.findViewById<android.widget.TextView>(R.id.txDiagramRowValue) ?: return 0
+        if (value.parent != row.findViewById<View>(R.id.txDiagramRowLine)) return requiredRowWidth(row)
+        val valueWidth = kotlin.math.ceil(
+            android.text.Layout.getDesiredWidth(value.text, value.paint).toDouble()
+        ).toInt() + value.compoundPaddingLeft + value.compoundPaddingRight
+        return requiredRowWidth(row) - valueWidth
+    }
+
+    /** Like the batch design, put the amount below the name when both
+     * cannot share one line. Each text remains a single line. */
+    fun setAmountBelowName(row: View, below: Boolean) {
+        val outer = row as? LinearLayout ?: return
+        val line = row.findViewById<LinearLayout>(R.id.txDiagramRowLine) ?: return
+        val value = row.findViewById<android.widget.TextView>(R.id.txDiagramRowValue) ?: return
+        val isBelow = value.parent === outer
+        if (isBelow == below) return
+        (value.parent as android.view.ViewGroup).removeView(value)
+        if (below) {
+            val icon = row.findViewById<View>(R.id.txDiagramRowIcon)
+            val name = row.findViewById<android.widget.TextView>(R.id.txDiagramRowName)
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            lp.marginStart = (icon?.layoutParams?.width ?: 0).coerceAtLeast(0) + name.paddingStart
+            value.gravity = Gravity.START
+            outer.addView(value, 1, lp)
+        } else {
+            value.gravity = Gravity.END
+            line.addView(
+                value,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
     }
 
     /** Restore wrap_content when the diagram card is hidden. */

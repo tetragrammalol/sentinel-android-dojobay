@@ -1874,6 +1874,8 @@ class SendFragment : Fragment() {
         footer.visibility = View.GONE
         footer.text = ""
         links.setSlots(emptyList(), emptyList(), 0L)
+        diagramCompactNames.clear()
+        diagramIsBatch = diagram?.isBatch == true
         if (diagram == null) {
             TxDiagramColumnLayout.reset(sheet.txDiagramBody)
             sheet.txDiagramCard.visibility = View.GONE
@@ -1929,10 +1931,15 @@ class SendFragment : Fragment() {
                     addressCaptionSubject(name, row.collections),
                 )
             }
+            val numbered = page.isBatch &&
+                row.kind == TxDiagramRow.Kind.DESTINATION &&
+                row.ordinal > 0 &&
+                paymentRowTitle(row.label) == null
             val view = diagramRow(
                 outputsColumn,
                 TxDiagramRowSpec(
                     name = name,
+                    compactName = if (numbered) "#" + row.ordinal else null,
                     value = value,
                     tint = zebra.takeIf { index % 2 == 1 },
                     // #699: every real output row carries its own marker.
@@ -2053,9 +2060,13 @@ class SendFragment : Fragment() {
     }
 
     /** #729: one painted row, bound from [spec]. */
+    private var diagramIsBatch = false
+    private val diagramCompactNames = mutableListOf<Triple<View, String, String>>()
+
     private fun diagramRow(container: ViewGroup, spec: TxDiagramRowSpec): View {
         val view = layoutInflater.inflate(R.layout.item_tx_diagram_row, container, false)
         bindTxDiagramRow(view, spec)
+        spec.compactName?.let { diagramCompactNames += Triple(view, spec.name, it) }
         return view
     }
 
@@ -2106,7 +2117,47 @@ class SendFragment : Fragment() {
             }
             return
         }
-        TxDiagramColumnLayout.apply(body, inputs, outputs, links, columnWidth)
+        var inputWidth = columnWidth
+        var outputWidth = columnWidth
+        val inputLp = inputs.layoutParams as LinearLayout.LayoutParams
+        val outputLp = outputs.layoutParams as LinearLayout.LayoutParams
+        if (diagramIsBatch) {
+            // #722: batch outputs carry numbered payments, so the output
+            // side gets the room the input side does not need.
+            val total = columnWidth * 2
+            val needed = (0 until inputs.childCount).maxOfOrNull {
+                TxDiagramColumnLayout.requiredRowWidth(inputs.getChildAt(it))
+            } ?: columnWidth
+            val minimum = (total * 0.30f).toInt()
+            inputWidth = needed.coerceIn(minimum, columnWidth)
+            outputWidth = total - inputWidth
+            inputLp.weight = inputWidth.toFloat()
+            outputLp.weight = outputWidth.toFloat()
+        } else {
+            inputLp.weight = 1f
+            outputLp.weight = 1f
+        }
+        inputs.layoutParams = inputLp
+        outputs.layoutParams = outputLp
+
+        for ((view, full, compact) in diagramCompactNames) {
+            val name = view.findViewById<TextView>(R.id.txDiagramRowName) ?: continue
+            TxDiagramColumnLayout.setAmountBelowName(view, below = false)
+            if (name.text.toString() != full) name.text = full
+            if (TxDiagramColumnLayout.requiredRowWidth(view) > outputWidth) {
+                name.text = compact
+                if (TxDiagramColumnLayout.requiredRowWidth(view) > outputWidth) {
+                    // Even the number alone does not fit beside the amount.
+                    // Give the name its own line, as in the batch design.
+                    TxDiagramColumnLayout.setAmountBelowName(view, below = true)
+                    name.text = full
+                    if (TxDiagramColumnLayout.requiredNameLineWidth(view) > outputWidth) {
+                        name.text = compact
+                    }
+                }
+            }
+        }
+        TxDiagramColumnLayout.apply(body, inputs, outputs, links, inputWidth, outputWidth)
     }
 
     private fun diagramColumnWidthPx(body: LinearLayout, links: View): Int {
@@ -2394,6 +2445,46 @@ class SendFragment : Fragment() {
     private var renderedBatchRowIds: List<Long> = emptyList()
     private var pendingBatchKeyboardRowId: Long? = null
     private var lockedBatchScrollY: Int? = null
+    private val composeBottomPadding = java.util.WeakHashMap<View, Int>()
+
+    /** #722: in batch mode the whole form, including the fee controls,
+     * can scroll clear of the Compose bar overlaid at the bottom. */
+    private fun updateComposeBottomSpace() {
+        val binding = _fragmentSpendBinding ?: return
+        val scroll = binding.fragmentComposeTx.composeTxRoot
+        val content = scroll.getChildAt(0) ?: return
+        val bar = binding.composeBtn.parent as? View ?: return
+        if (!composeBottomPadding.containsKey(content)) {
+            if (!lastRenderedBatchMode) return
+            composeBottomPadding[content] = content.paddingBottom
+            bar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                if (_fragmentSpendBinding === binding) updateComposeBottomSpace()
+            }
+            scroll.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                if (_fragmentSpendBinding === binding) updateComposeBottomSpace()
+            }
+        }
+        val original = composeBottomPadding[content] ?: content.paddingBottom
+        var overlap = 0
+        if (lastRenderedBatchMode && bar.visibility == View.VISIBLE) {
+            val scrollAt = IntArray(2)
+            val barAt = IntArray(2)
+            scroll.getLocationInWindow(scrollAt)
+            bar.getLocationInWindow(barAt)
+            overlap = if (scroll.height > 0 && bar.height > 0) {
+                (scrollAt[1] + scroll.height - barAt[1]).coerceIn(0, bar.height)
+            } else {
+                bar.height
+            }
+        }
+        val wanted = original + overlap
+        if (content.paddingBottom != wanted) {
+            content.setPaddingRelative(
+                content.paddingStart, content.paddingTop,
+                content.paddingEnd, wanted,
+            )
+        }
+    }
 
     /** Stop running motion where it is, so the next change continues from the current positions. */
     private fun stopBatchMotionInPlace() {
@@ -2578,6 +2669,7 @@ class SendFragment : Fragment() {
             binding.addressAreaContainer.visibility = if (batchMode) View.GONE else View.VISIBLE
             compose.batchSectionContainer.visibility = if (batchMode) View.VISIBLE else View.GONE
         }
+        updateComposeBottomSpace()
         if (!batchMode) return
 
         compose.batchAddPaymentBtn.isEnabled = state.canAddPayment
@@ -2585,6 +2677,7 @@ class SendFragment : Fragment() {
 
         val container = compose.batchPaymentsList
         val inflater = LayoutInflater.from(requireContext())
+        var structural = false
         renderingBatchRows = true
         try {
             val existingById = HashMap<Long, View>()
@@ -2597,7 +2690,7 @@ class SendFragment : Fragment() {
             val previousIds = renderedBatchRowIds
             val addedIds = state.rows.map { it.id }.filter { it !in previousIds }
             val removedIds = previousIds.filter { it !in wantedIds }
-            val structural = addedIds.isNotEmpty() || removedIds.isNotEmpty()
+            structural = addedIds.isNotEmpty() || removedIds.isNotEmpty()
             if (structural && !modeChanged) {
                 stopBatchMotionInPlace()
                 lockBatchScroll()
@@ -2919,7 +3012,14 @@ class SendFragment : Fragment() {
             val delay = if (isReducedMotion()) 100L else 350L
             showKeyboardAfterMotion(focusId, delay)
         }
-        compose.batchPaymentsList.post { restoreBatchScroll() }
+        // Keep the position stable during a transition, but do not send the
+        // user back to an old position when later updates render the form.
+        if (structural || modeChanged || batchMotionAnimators.isNotEmpty()) {
+            val locked = lockedBatchScrollY
+            compose.batchPaymentsList.post {
+                if (locked != null && lockedBatchScrollY == locked) restoreBatchScroll()
+            }
+        }
     }
 
     private fun renderBatchValidation(summary: BatchValidationSummary?) {

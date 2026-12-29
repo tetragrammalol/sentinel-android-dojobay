@@ -297,9 +297,37 @@ class BatchSendFragmentUiTest {
             root.findViewById<TextView>(R.id.smallChangeTitle).text.toString(),
         )
         val scroll = root.findViewById<android.widget.ScrollView>(R.id.fragment_compose_tx)
-        scroll.fullScroll(View.FOCUS_DOWN)
+        scroll.scrollTo(0, card.top - (card.height / 2))
         settle()
         shot(fragment, "small-change-offer")
+        scroll.scrollTo(0, scroll.getChildAt(0).height)
+        settle()
+        val slider = root.findViewById<View>(R.id.feeSlider)
+        val bar = root.findViewById<View>(R.id.composeBtn).parent as View
+        val sliderVisible = android.graphics.Rect()
+        val sliderShown = slider.getGlobalVisibleRect(sliderVisible)
+        shot(fragment, "batch-fee-slider-bottom")
+        val bottom = scroll.scrollY
+        val renderMethod = SendFragment::class.java.getDeclaredMethod("renderBatchSendState", BatchSendState::class.java)
+        renderMethod.isAccessible = true
+        renderMethod.invoke(fragment, fragment.viewModel.batchState.value)
+        settle()
+        assertEquals("a later update keeps the scrolled position", bottom, scroll.scrollY)
+        val feeControls = root.findViewById<View>(R.id.feeSelector)
+        assertTrue(
+            "all fee controls should be above the Compose bar",
+            top(feeControls) + feeControls.height <= top(bar),
+        )
+        assertEquals(View.VISIBLE, slider.visibility)
+        assertTrue(
+            "fee slider should be fully visible above the Compose bar: slider " +
+                top(slider) + ".." + (top(slider) + slider.height) +
+                ", visible " + sliderVisible + ", bar top " + top(bar) +
+                ", scroll " + scroll.scrollY + "/" + scroll.getChildAt(0).height +
+                " height " + scroll.height,
+            sliderShown && sliderVisible.height() == slider.height &&
+                top(slider) + slider.height <= top(bar),
+        )
         scroll.scrollTo(0, 0)
 
         val params = MainNetParams.get()
@@ -331,6 +359,117 @@ class BatchSendFragmentUiTest {
         root.findViewById<View>(R.id.psbtQRCodeCard)?.visibility = View.GONE
         settle()
         assertEquals(View.VISIBLE, root.findViewById<View>(R.id.txDiagramCard).visibility)
+        val outputs = root.findViewById<ViewGroup>(R.id.txDiagramOutputs)
+        val numbered = (0 until outputs.childCount)
+            .map { outputs.getChildAt(it) }
+            .first { v ->
+                v.contentDescription?.toString()?.contains("Payment 2") == true
+            }
+        val name = numbered.findViewById<TextView>(R.id.txDiagramRowName)
+        assertEquals(1, name.maxLines)
+        assertTrue(name.text.toString() == "Payment 2" || name.text.toString() == "#2")
+        assertEquals(0, name.layout.getEllipsisCount(0))
+        assertTrue(
+            root.findViewById<View>(R.id.txDiagramOutputs).width >
+                root.findViewById<View>(R.id.txDiagramInputs).width
+        )
         shot(fragment, "review-diagram")
+        numbered.performClick()
+        settle()
+        val caption = root.findViewById<TextView>(R.id.txDiagramAddressPanelCaption).text.toString()
+        assertTrue("tap card keeps the full payment name: " + caption, caption.contains("Payment 2"))
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-xxhdpi")
+    fun narrowReviewDiagramKeepsPaymentNumberVisibleAndFullNameInDetails() {
+        val fragment = launchFragment()
+        val root = fragment.requireView()
+        val params = MainNetParams.get()
+        val addr1 = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+        val addr2 = "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3"
+        val addr3 = "bc1q9vza2e8x573nczrlzms0wvx3gsqjx7vavgkx0l"
+        val diagram = diagramFor(
+            inputs = listOf(TxDiagramInput("a".repeat(64) + ":0", 100_000L)),
+            outputs = listOf(
+                TxDiagramOutput(scriptForAddress(addr3, params), 30_000L),
+                TxDiagramOutput(scriptForAddress(addr1, params), 40_000L),
+                TxDiagramOutput(scriptForAddress(addr2, params), 28_567L),
+            ),
+            destinationAddress = addr1,
+            params = params,
+            coinLabels = emptyMap(),
+            addressLabels = emptyMap(),
+            batchPayments = listOf(
+                BatchPaymentDiagramInfo(ordinal = 1, address = addr1, label = "Demo rent"),
+                BatchPaymentDiagramInfo(ordinal = 2, address = addr2, label = null),
+                BatchPaymentDiagramInfo(ordinal = 3, address = addr3, label = "Demo savings"),
+            ),
+        )
+        val render = SendFragment::class.java.getDeclaredMethod("renderTxDiagram", TxDiagram::class.java)
+        render.isAccessible = true
+        val review = root.findViewById<View>(R.id.fragment_broadcast_tx)
+        review.visibility = View.VISIBLE
+        render.invoke(fragment, diagram)
+        root.findViewById<View>(R.id.psbtQRCodeCard)?.visibility = View.GONE
+        settle()
+        val outputs = root.findViewById<ViewGroup>(R.id.txDiagramOutputs)
+        val numbered = (0 until outputs.childCount)
+            .map { outputs.getChildAt(it) }
+            .first { it.contentDescription?.toString()?.contains("Payment 2") == true }
+        val name = numbered.findViewById<TextView>(R.id.txDiagramRowName)
+        assertTrue(
+            "narrow diagram name: " + name.text,
+            name.text.toString() == "Payment 2" || name.text.toString() == "#2",
+        )
+        val value = numbered.findViewById<TextView>(R.id.txDiagramRowValue)
+        assertTrue(top(value) >= top(name) + name.height)
+        assertEquals(1, name.maxLines)
+        assertEquals(
+            "visible diagram name: width=" + name.width + " text=" + name.text,
+            0,
+            name.layout.getEllipsisCount(0),
+        )
+        assertTrue(root.findViewById<View>(R.id.txDiagramCard).contentDescription.toString().contains("Payment 2"))
+        shot(fragment, "review-diagram-narrow")
+        numbered.performClick()
+        settle()
+        val caption = root.findViewById<TextView>(R.id.txDiagramAddressPanelCaption).text.toString()
+        assertTrue(caption, caption.contains("Payment 2"))
+
+    }
+
+    @Test
+    fun singlePaymentWithSpendableCoinsKeepsTheExistingTapTotalToSpendAll() {
+        val fragment = launchFragment()
+        val root = fragment.requireView()
+        fragment.viewModel.applySelectableUtxos(
+            listOf(
+                Utxo(
+                    idx = "funded-coin",
+                    addr = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+                    confirmations = 6,
+                    script = "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+                    txHash = "a".repeat(64),
+                    txOutputN = 0,
+                    value = 50_000_000L,
+                    pubKey = zpub,
+                ),
+            ),
+        )
+        settle()
+        assertTrue(!fragment.viewModel.isBatchMode())
+        assertEquals(50_000_000L, fragment.viewModel.selectableSpendable.value)
+        val total = root.findViewById<TextView>(R.id.totalBTC)
+        assertTrue(total.isShown)
+        assertTrue(total.hasOnClickListeners())
+        assertTrue(root.findViewById<View>(R.id.textView12).hasOnClickListeners())
+        assertTrue(total.text.toString(), total.text.toString().contains("0.5"))
+        shot(fragment, "single-payment-funded")
+        total.performClick()
+        settle()
+        assertTrue(fragment.viewModel.isSpendAll())
+        val amount = root.findViewById<TextView>(R.id.btcEditText).text.toString()
+        assertTrue("amount should be the available balance: " + amount, amount.contains("0.5"))
     }
 }

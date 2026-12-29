@@ -100,6 +100,12 @@ class ExplorerWebViewActivity : SentinelActivity() {
     /** #580: true after the renderer died, until Retry makes a new WebView. */
     private var rendererGone = false
 
+    /**
+     * #580: true when browser data left by Erase could not be cleared
+     * before the first load, so nothing was loaded. Retry tries again.
+     */
+    private var browserClearFailed = false
+
     override fun onCreateAdmitted(savedInstanceState: Bundle?) {
         binding = ActivityExplorerWebViewBinding.inflate(layoutInflater)
         val view = binding.root
@@ -389,9 +395,12 @@ class ExplorerWebViewActivity : SentinelActivity() {
         // wallet before this WebView loads anything. If that fails, do not
         // load; the panel offers Retry.
         if (!BrowserData.clearBeforeFirstLoadIfPending(applicationContext, pageView)) {
+            browserClearFailed = true
+            payNymTimer.removeCallbacks(payNymTimeout)
             showRendererGonePanel()
             return
         }
+        browserClearFailed = false
         pageView.settings.builtInZoomControls = true
         pageView.settings.javaScriptEnabled = true
         pageView.settings.domStorageEnabled = true
@@ -584,6 +593,12 @@ class ExplorerWebViewActivity : SentinelActivity() {
     private fun retryPayNym() {
         if (rendererGone) {
             retryAfterRendererGone()
+            return
+        }
+        if (browserClearFailed) {
+            // The WebView is still usable: route again, which clears first.
+            binding.payNymStatus.visibility = View.GONE
+            beginRouting()
             return
         }
         if (payNymPhase != PayNymLoadPhase.FAILED) return

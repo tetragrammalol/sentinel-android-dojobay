@@ -27,8 +27,10 @@ import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.data.repository.CollectionTxSyncResult
 import com.samourai.sentinel.data.repository.LabelRepository
 import com.samourai.sentinel.data.repository.PubSyncHealth
+import com.samourai.sentinel.data.repository.SyncFailureKind
 import com.samourai.sentinel.service.InboundCollectionRefreshCoordinator
 import com.samourai.sentinel.ui.collectionDetails.send.derivedReceiveAddress
+import com.samourai.sentinel.ui.collectionDetails.send.FreshnessState
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.wallet.segwit.SegwitAddress
 import com.samourai.wallet.util.XPUB
@@ -40,6 +42,7 @@ import org.bitcoinj.crypto.HDKeyDerivation
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -246,5 +249,159 @@ class ReceiveAddressBrowserActivityTest {
         assertTrue(advisory.text.toString().contains("copy or share"))
         assertTrue("displayed rows stay tappable", rows.take(v.size).all { it.isEnabled && it.hasOnClickListeners() })
         shot(a, "browser-unverified")
+    }
+
+    // ----- Review follow-ups for PR #888 -----
+
+    private fun vmOf(a: ReceiveAddressBrowserActivity): ReceiveAddressBrowserViewModel =
+        androidx.lifecycle.ViewModelProvider(a)[ReceiveAddressBrowserViewModel::class.java]
+
+    private fun screenOf(a: ReceiveAddressBrowserActivity): BrowserScreen {
+        waitUntil { vmOf(a).screen.value?.loading == false && vmOf(a).screen.value?.rows?.isNotEmpty() == true }
+        idle()
+        return vmOf(a).screen.value!!
+    }
+
+    private fun indices(s: BrowserScreen) = s.rows.map { it.index }
+
+    @Test
+    fun m1DoubleTapOnLoadMoreAddsOnePageWithoutDuplicates() {
+        PubSyncHealth.markSynced(deposit.pubKey, System.currentTimeMillis(), incompleteHistory = false)
+        seedHistory()
+        val a = launch()
+        val before = screenOf(a)
+        val vm = vmOf(a)
+        vm.loadMore()
+        vm.loadMore()
+        waitUntil { vm.screen.value?.loading == false && (vm.screen.value?.rows?.size ?: 0) > before.rows.size }
+        idle()
+        val after = vm.screen.value!!
+        val idx = indices(after)
+        assertEquals("no duplicate indices", idx.size, idx.toSet().size)
+        assertEquals(before.rows.size + BROWSER_PAGE_SIZE, after.rows.size)
+        assertEquals(idx.sorted(), idx)
+    }
+
+    @Test
+    fun m1LoadMoreAfterFreshnessDegradesLowersEarlierFreshRows() {
+        PubSyncHealth.markSynced(deposit.pubKey, System.currentTimeMillis(), incompleteHistory = false)
+        seedHistory()
+        val a = launch()
+        val before = screenOf(a)
+        assertTrue(before.rows.any { it.verdict == BrowserVerdict.FRESH })
+        PubSyncHealth.markFailed(deposit.pubKey, SyncFailureKind.entries.first())
+        val vm = vmOf(a)
+        vm.loadMore()
+        waitUntil { vm.screen.value?.loading == false && (vm.screen.value?.rows?.size ?: 0) > before.rows.size }
+        idle()
+        val after = vm.screen.value!!
+        assertTrue("freshness degraded", after.freshness != FreshnessState.CONFIRMED)
+        assertFalse("no earlier row keeps Fresh", after.rows.any { it.verdict == BrowserVerdict.FRESH })
+        assertTrue(after.rows.filter { it.address != null }.all { browserRowActionable(it) })
+    }
+
+    @Test
+    fun m2RefreshRequestedDuringALoadIsAppliedWhenTheLoadFinishes() {
+        PubSyncHealth.markSynced(deposit.pubKey, System.currentTimeMillis(), incompleteHistory = false)
+        seedHistory()
+        val a = launch()
+        val before = screenOf(a)
+        assertEquals(BrowserVerdict.FRESH, before.rows.first { it.index == 3 }.verdict)
+        val vm = vmOf(a)
+        // Index 3 is paid after the browser loaded its evidence. Paging
+        // reuses the cached evidence, so only a refresh re-reads it.
+        runBlocking {
+            db.txDao().insertAll(
+                listOf(
+                    Tx(
+                        hash = "paid-3", time = 2L, associatedPubKey = deposit.pubKey,
+                        collectionId = collectionId, version = 1, locktime = 0, result = 1L,
+                        inputs = emptyList(), out = listOf(Out(0, 1000L, receiveAt(3), null)),
+                        block_height = 1L, confirmations = 1,
+                    ),
+                ),
+            )
+        }
+        vm.loadMore()
+        assertTrue("page load still running", vm.screen.value?.loading == true)
+        vm.refresh()
+        waitUntil { vm.screen.value?.loading == false && vm.screen.value?.rows?.first { it.index == 3 }?.verdict == BrowserVerdict.USED }
+        idle()
+        assertEquals(
+            "the refresh requested mid-load ran once the load finished",
+            BrowserVerdict.USED,
+            vm.screen.value!!.rows.first { it.index == 3 }.verdict,
+        )
+    }
+
+    @Test
+    fun m3LargeStoredCounterLoadsABoundedWindowAroundItAndEarlierPagesReachZero() {
+        PubSyncHealth.markSynced(deposit.pubKey, System.currentTimeMillis(), incompleteHistory = false)
+        deposit.account_index = 5000
+        val repository: CollectionRepository = GlobalContext.get().get()
+        runBlocking { repository.update(repository.findById(collectionId)!!)!!.await() }
+        val a = launch()
+        val s = screenOf(a)
+        assertTrue("bounded", s.rows.size <= BROWSER_MAX_DERIVE)
+        assertTrue(s.rows.first().index > 0)
+        assertTrue(indices(s).contains(5000))
+        assertTrue(s.canLoadEarlier)
+        val vm = vmOf(a)
+        var guard = 0
+        while ((vm.screen.value?.rows?.firstOrNull()?.index ?: 0) > 0 && guard < 400) {
+            vm.loadEarlier()
+            vm.loadEarlier()
+            waitUntil { vm.screen.value?.loading == false }
+            idle()
+            guard++
+        }
+        val all = vm.screen.value!!
+        assertEquals(0, all.rows.first().index)
+        assertEquals(indices(all).size, indices(all).toSet().size)
+        assertEquals(indices(all).sorted(), indices(all))
+        assertFalse(all.canLoadEarlier)
+    }
+
+    @Test
+    fun l1AddressHeldByTheReceiveScreenIsLabelledAsHeldNotAsHistory() {
+        PubSyncHealth.markSynced(deposit.pubKey, System.currentTimeMillis(), incompleteHistory = false)
+        seedHistory()
+        val held = receiveAt(3)
+        val holder = com.samourai.sentinel.ui.collectionDetails.send.OwnAddressReservations.register { held }
+        try {
+            val a = launch()
+            val s = screenOf(a)
+            val row = s.rows.first { it.index == 3 }
+            assertEquals(BrowserVerdict.USED, row.verdict)
+            assertTrue(row.heldByOtherScreen)
+            assertNull(row.usedReason)
+            val rows = rowsOf(a)
+            val detail = rows.mapNotNull { it.findViewById<TextView?>(R.id.browserRowDetail)?.text?.toString() }
+            assertTrue(detail.any { it.contains("Held by another screen") })
+            assertTrue(browserRowActionable(row))
+        } finally {
+            com.samourai.sentinel.ui.collectionDetails.send.OwnAddressReservations.unregister(holder)
+        }
+    }
+
+    @Test
+    fun i1RecreationKeepsTheSelectedKeyAndLoadedPages() {
+        PubSyncHealth.markSynced(deposit.pubKey, System.currentTimeMillis(), incompleteHistory = false)
+        seedHistory()
+        val a = launch()
+        val vm = vmOf(a)
+        screenOf(a)
+        vm.loadMore()
+        waitUntil { vm.screen.value?.loading == false }
+        idle()
+        val before = vm.screen.value!!.rows.size
+        assertTrue(before > 0)
+        // A recreated screen calls start again; the kept view model must
+        // not reset its loaded pages.
+        vm.start(collectionId, null)
+        idle()
+        assertTrue(vm.isStarted)
+        assertEquals(before, vm.screen.value!!.rows.size)
+        assertEquals(0, vm.screen.value!!.selectedPub)
     }
 }

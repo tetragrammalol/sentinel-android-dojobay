@@ -157,4 +157,131 @@ class ReceiveAddressBrowserTest {
         val standalone = PubKeyModel(pubKey = "1abc", label = "One", type = AddressTypes.ADDRESS)
         assertTrue(browserPubEligible(standalone, testnet = false))
     }
+
+    // ----- Review follow-ups for PR #888 -----
+
+    private fun judged(
+        index: Int,
+        counter: Int,
+        evidence: BrowserEvidence = BrowserEvidence(emptySet(), emptySet()),
+        freshness: FreshnessState = FreshnessState.CONFIRMED,
+    ): BrowserRow = browserRows(
+                pub = pub,
+                testnet = false,
+                from = index,
+                to = index,
+                evidence = evidence,
+                freshness = freshness,
+                storedCounter = counter,
+                derive = { i -> "a$i" },
+                matches = { _, _ -> true },
+                path = { i -> "p$i" },
+            ).single()
+
+    @Test
+    fun h1IndicesBeyondDojoLookaheadAreNotConfirmed() {
+        // Counter 0: Dojo with a gap of 20 checked indices 0..19 only.
+        for (i in 0..19) assertEquals("index $i", BrowserVerdict.FRESH, judged(i, 0).verdict)
+        for (i in listOf(20, 21, 40, 59, 100, 1000)) {
+            assertEquals("index $i", BrowserVerdict.NOT_CONFIRMED, judged(i, 0).verdict)
+        }
+        // Counter 3: window ends before 23.
+        assertEquals(BrowserVerdict.FRESH, judged(22, 3).verdict)
+        assertEquals(BrowserVerdict.NOT_CONFIRMED, judged(23, 3).verdict)
+    }
+
+    @Test
+    fun h1FirstLoadDoesNotClaimFreshForTheIndexPastTheWindow() {
+        val list = browserRows(
+            pub = pub, testnet = false, from = 0, to = browserInitialEnd(0),
+            evidence = BrowserEvidence(emptySet(), emptySet()), freshness = FreshnessState.CONFIRMED,
+            storedCounter = 0, derive = { "a$it" }, matches = { _, _ -> true }, path = { "p$it" },
+        )
+        assertEquals(BrowserVerdict.NOT_CONFIRMED, list.last().verdict)
+        assertEquals(20, list.last().index)
+        assertTrue(list.dropLast(1).all { it.verdict == BrowserVerdict.FRESH })
+        assertTrue(list.all { browserRowActionable(it) })
+    }
+
+    @Test
+    fun h1LocalEvidenceBeyondTheWindowStillMarksUsed() {
+        val row = judged(40, 0, BrowserEvidence(setOf("a40"), emptySet()))
+        assertEquals(BrowserVerdict.USED, row.verdict)
+        assertEquals(FreshnessReason.HISTORY, row.usedReason)
+        assertTrue(browserRowActionable(row))
+    }
+
+    @Test
+    fun h1WindowBoundDoesNotOverflowNearIntMax() {
+        assertTrue(browserInsideDojoWindow(Int.MAX_VALUE, Int.MAX_VALUE))
+        assertTrue(browserInsideDojoWindow(Int.MAX_VALUE, Int.MAX_VALUE - 5))
+        assertFalse(browserInsideDojoWindow(20, 0))
+        assertTrue(browserInsideDojoWindow(19, 0))
+        assertTrue(browserInsideDojoWindow(0, -5))
+    }
+
+    @Test
+    fun h1StandaloneAddressHasNoLookaheadWindow() {
+        val row = browserStandaloneRow("1abc", BrowserEvidence(emptySet(), emptySet()), FreshnessState.CONFIRMED)
+        assertEquals(BrowserVerdict.FRESH, row.verdict)
+    }
+
+    @Test
+    fun m3HugeRangesDoNotOverflowAndStayBounded() {
+        var derived = 0
+        val list = browserRows(
+            pub = pub, testnet = false, from = 0, to = browserInitialEnd(Int.MAX_VALUE),
+            evidence = BrowserEvidence(emptySet(), emptySet()), freshness = FreshnessState.CONFIRMED,
+            storedCounter = Int.MAX_VALUE, derive = { derived++; "a$it" }, matches = { _, _ -> true }, path = { "p$it" },
+        )
+        assertEquals(BROWSER_MAX_DERIVE, list.size)
+        assertEquals(BROWSER_MAX_DERIVE, derived)
+        val tail = browserRows(
+            pub = pub, testnet = false, from = Int.MAX_VALUE - 3, to = Int.MAX_VALUE,
+            evidence = BrowserEvidence(emptySet(), emptySet()), freshness = FreshnessState.CONFIRMED,
+            storedCounter = Int.MAX_VALUE, derive = { "a$it" }, matches = { _, _ -> true }, path = { "p$it" },
+        )
+        assertEquals(4, tail.size)
+        assertEquals(Int.MAX_VALUE, tail.last().index)
+    }
+
+    @Test
+    fun m3InitialWindowIsBoundedAndKeepsTheCounterVisible() {
+        assertEquals(0, browserInitialStart(0))
+        assertEquals(0, browserInitialStart(3))
+        val start = browserInitialStart(Int.MAX_VALUE)
+        val end = browserInitialEnd(Int.MAX_VALUE)
+        assertEquals(BROWSER_MAX_DERIVE.toLong(), end.toLong() - start.toLong() + 1)
+        val big = 100_000
+        assertTrue(browserInitialStart(big) <= big && big <= browserInitialEnd(big))
+        assertEquals(BROWSER_MAX_DERIVE.toLong(), browserInitialEnd(big).toLong() - browserInitialStart(big).toLong() + 1)
+        assertNull(browserPreviousPageStart(0))
+        assertEquals(0, browserPreviousPageStart(5))
+        assertEquals(180, browserPreviousPageStart(200))
+    }
+
+    @Test
+    fun m1DowngradeLowersOnlyFreshRows() {
+        val list = rows(BrowserEvidence(setOf("a1"), emptySet()), FreshnessState.CONFIRMED)
+        val down = browserDowngradeFresh(list)
+        assertEquals(BrowserVerdict.USED, down[1].verdict)
+        assertTrue(down.none { it.verdict == BrowserVerdict.FRESH })
+        assertEquals(BrowserVerdict.NOT_CONFIRMED, down[0].verdict)
+        assertTrue(down.all { browserRowActionable(it) })
+    }
+
+    @Test
+    fun l1ReservedAddressIsNotReportedAsSyncedHistory() {
+        val reserved = BrowserEvidence(emptySet(), emptySet(), reservedAddresses = setOf("a3"))
+        val row = rows(reserved, FreshnessState.CONFIRMED)[3]
+        assertEquals(BrowserVerdict.USED, row.verdict)
+        assertTrue(row.heldByOtherScreen)
+        assertNull(row.usedReason)
+        val both = rows(BrowserEvidence(setOf("a3"), emptySet(), reservedAddresses = setOf("a3")), FreshnessState.CONFIRMED)[3]
+        assertEquals(FreshnessReason.HISTORY, both.usedReason)
+        assertFalse(both.heldByOtherScreen)
+        val standalone = browserStandaloneRow("1abc", BrowserEvidence(emptySet(), emptySet(), reservedAddresses = setOf("1abc")), FreshnessState.CONFIRMED)
+        assertTrue(standalone.heldByOtherScreen)
+        assertEquals(BrowserVerdict.USED, standalone.verdict)
+    }
 }

@@ -18,6 +18,7 @@ import com.samourai.sentinel.ui.collectionDetails.send.RecentlyPaidOwnAddresses
 import com.samourai.sentinel.ui.collectionDetails.send.addressOfScript
 import com.samourai.sentinel.ui.collectionDetails.send.currentFreshnessState
 import com.samourai.sentinel.ui.collectionDetails.send.lastGoodSyncOf
+import com.samourai.sentinel.ui.collectionDetails.send.worseFreshness
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,6 +38,8 @@ internal data class BrowserScreen(
     val lastGoodSync: Long,
     val loading: Boolean,
     val canLoadMore: Boolean,
+    /** True when earlier indices exist before the first loaded row. */
+    val canLoadEarlier: Boolean = false,
     /** Set when the local reads failed; rows already shown stay. */
     val readFailed: Boolean = false,
 )
@@ -65,16 +68,25 @@ internal class ReceiveAddressBrowserViewModel : ViewModel() {
     private var pubs: List<PubKeyModel> = emptyList()
     private var selected = 0
     private var rows: List<BrowserRow> = emptyList()
+    private var loadedStart = 0
     private var loadedEnd = -1
     private var evidence: BrowserEvidence? = null
     private var freshness = FreshnessState.NOT_SYNCED
     private var lastGoodSync = 0L
     private var generation = 0
     private var job: Job? = null
+    private var loading = false
+    private var pendingRefresh = false
+    private var started = false
     private var evidenceKeys: List<String> = emptyList()
     private var holderIds: List<String> = emptyList()
 
+    /** True once [start] ran; a recreated screen keeps the loaded pages. */
+    val isStarted: Boolean get() = started
+
     fun start(collectionId: String, preferredPubKey: String?) {
+        if (started) return
+        started = true
         this.collectionId = collectionId
         val found = collectionRepository.findById(collectionId)
         collection = found
@@ -90,8 +102,21 @@ internal class ReceiveAddressBrowserViewModel : ViewModel() {
         reload()
     }
 
-    /** Re-reads the collection, the local evidence and the rows already loaded. */
+    /**
+     * Re-reads local evidence after a sync-state change or a resume. A
+     * change that arrives while a load is running is not dropped: it is
+     * remembered and re-checked as soon as that load finishes.
+     */
     fun refresh() {
+        if (!started) return
+        if (loading) {
+            pendingRefresh = true
+            return
+        }
+        refreshNow()
+    }
+
+    private fun refreshNow() {
         val id = collectionId ?: return
         collectionRepository.findById(id)?.let { collection = it }
         val testnet = SentinelState.isTestNet()
@@ -102,21 +127,77 @@ internal class ReceiveAddressBrowserViewModel : ViewModel() {
     }
 
     fun loadMore() {
+        if (loading) return
         val pub = pubs.getOrNull(selected) ?: return
+        if (pub.type == AddressTypes.ADDRESS) return
         val nextEnd = browserNextPageEnd(loadedEnd) ?: return
-        val gen = generation
         val from = loadedEnd + 1
+        page(pub, from, nextEnd, before = false)
+    }
+
+    /** Loads the page of indices just before the first loaded row. */
+    fun loadEarlier() {
+        if (loading) return
+        val pub = pubs.getOrNull(selected) ?: return
+        if (pub.type == AddressTypes.ADDRESS) return
+        val previousStart = browserPreviousPageStart(loadedStart) ?: return
+        page(pub, previousStart, loadedStart - 1, before = true)
+    }
+
+    /**
+     * Derives one page and appends it after, or prepends it before, the
+     * rows already shown. Only one load runs at a time. Freshness is read
+     * before and after derivation, and if it is not confirmed, every
+     * Fresh row already shown is lowered to Not confirmed.
+     */
+    private fun page(pub: PubKeyModel, from: Int, to: Int, before: Boolean) {
+        val gen = generation
+        loading = true
+        publish(loading = true)
         job = viewModelScope.launch(Dispatchers.Default) {
-            val current = evidence ?: return@launch
-            val state = freshnessOfKeys()
-            val more = deriveRows(pub, from, nextEnd, current, state)
-            withContext(Dispatchers.Main) {
-                if (gen != generation) return@withContext
-                rows = rows + more
-                loadedEnd = nextEnd
-                freshness = state
-                publish(loading = false)
+            try {
+                val current = evidence
+                if (current == null) {
+                    withContext(Dispatchers.Main) {
+                        if (gen != generation) return@withContext
+                        finish(readFailed = false)
+                    }
+                    return@launch
+                }
+                val stateBefore = freshnessOfKeys()
+                val derived = deriveRows(pub, from, to, current, stateBefore)
+                val state = worseFreshness(stateBefore, freshnessOfKeys())
+                val more = if (state == stateBefore) derived else deriveRows(pub, from, to, current, state)
+                withContext(Dispatchers.Main) {
+                    if (gen != generation) return@withContext
+                    val kept = if (state == FreshnessState.CONFIRMED) rows else browserDowngradeFresh(rows)
+                    rows = if (before) more + kept else kept + more
+                    if (before) loadedStart = from else loadedEnd = to
+                    freshness = state
+                    finish(readFailed = false)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // No address or key material in the log, only the failure kind.
+                Timber.w("Receive address browser page failed: %s", e.javaClass.simpleName)
+                withContext(Dispatchers.Main) {
+                    if (gen != generation) return@withContext
+                    rows = browserDowngradeFresh(rows)
+                    freshness = FreshnessState.FAILED
+                    finish(readFailed = true)
+                }
             }
+        }
+    }
+
+    /** Marks the current load finished and runs a refresh that arrived meanwhile. */
+    private fun finish(readFailed: Boolean) {
+        loading = false
+        publish(loading = false, readFailed = readFailed)
+        if (pendingRefresh) {
+            pendingRefresh = false
+            refreshNow()
         }
     }
 
@@ -127,19 +208,28 @@ internal class ReceiveAddressBrowserViewModel : ViewModel() {
         val target = if (keepLoaded && loadedEnd >= 0) loadedEnd else null
         if (!keepLoaded) {
             rows = emptyList()
+            loadedStart = 0
             loadedEnd = -1
         }
-        publish(loading = pub != null)
+        loading = pub != null && collection != null
+        publish(loading = loading)
         if (pub == null) return
         val coll = collection ?: return
         job = viewModelScope.launch(Dispatchers.Default) {
             try {
                 val loaded = loadEvidence(coll, pub)
-                val end = target ?: if (pub.type == AddressTypes.ADDRESS) 0 else browserInitialEnd(counterOf(pub))
-                val fresh = if (pub.type == AddressTypes.ADDRESS) {
+                val counter = counterOf(pub)
+                val standalone = pub.type == AddressTypes.ADDRESS
+                val end = target ?: if (standalone) 0 else browserInitialEnd(counter)
+                val start = when {
+                    standalone -> 0
+                    target != null -> loadedStart
+                    else -> browserInitialStart(counter)
+                }
+                val fresh = if (standalone) {
                     listOf(browserStandaloneRow(pub.pubKey, loaded.first, loaded.second))
                 } else {
-                    deriveRows(pub, 0, end, loaded.first, loaded.second)
+                    deriveSpan(pub, start, end, loaded.first, loaded.second)
                 }
                 withContext(Dispatchers.Main) {
                     if (gen != generation) return@withContext
@@ -147,8 +237,9 @@ internal class ReceiveAddressBrowserViewModel : ViewModel() {
                     freshness = loaded.second
                     lastGoodSync = lastGoodSyncOf(evidenceKeys)
                     rows = fresh
+                    loadedStart = start
                     loadedEnd = end
-                    publish(loading = false)
+                    finish(readFailed = false)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -157,8 +248,9 @@ internal class ReceiveAddressBrowserViewModel : ViewModel() {
                 Timber.w("Receive address browser read failed: %s", e.javaClass.simpleName)
                 withContext(Dispatchers.Main) {
                     if (gen != generation) return@withContext
+                    rows = browserDowngradeFresh(rows)
                     freshness = FreshnessState.FAILED
-                    publish(loading = false, readFailed = true)
+                    finish(readFailed = true)
                 }
             }
         }
@@ -232,6 +324,25 @@ internal class ReceiveAddressBrowserViewModel : ViewModel() {
         storedCounter = counterOf(pub),
     )
 
+    /** Derives [from]..[to] in batches of at most [BROWSER_MAX_DERIVE] indices. */
+    private fun deriveSpan(
+        pub: PubKeyModel,
+        from: Int,
+        to: Int,
+        evidence: BrowserEvidence,
+        state: FreshnessState,
+    ): List<BrowserRow> {
+        val out = ArrayList<BrowserRow>()
+        var start = from.toLong()
+        val end = to.toLong()
+        while (start <= end) {
+            val stop = minOf(end, start + BROWSER_MAX_DERIVE - 1)
+            out += deriveRows(pub, start.toInt(), stop.toInt(), evidence, state)
+            start = stop + 1
+        }
+        return out
+    }
+
     private fun publish(loading: Boolean, readFailed: Boolean = false) {
         val pub = pubs.getOrNull(selected)
         _screen.value = BrowserScreen(
@@ -245,6 +356,8 @@ internal class ReceiveAddressBrowserViewModel : ViewModel() {
             loading = loading,
             canLoadMore = pub != null && pub.type != AddressTypes.ADDRESS &&
                 loadedEnd >= 0 && browserNextPageEnd(loadedEnd) != null && !loading,
+            canLoadEarlier = pub != null && pub.type != AddressTypes.ADDRESS &&
+                loadedEnd >= 0 && browserPreviousPageStart(loadedStart) != null && !loading,
             readFailed = readFailed,
         )
     }

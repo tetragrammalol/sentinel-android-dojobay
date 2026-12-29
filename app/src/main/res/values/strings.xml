@@ -943,6 +943,8 @@
     <string name="receive_browser_below_counter">Below the stored receive index</string>
     <string name="receive_browser_label">Label: %1$s</string>
     <string name="receive_browser_load_more">Load more addresses</string>
+    <string name="receive_browser_load_earlier">Load earlier addresses</string>
+    <string name="receive_browser_used_reserved">Held by another screen</string>
     <string name="receive_browser_no_pub">This collection has no key that can receive on this network.</string>
     <string name="receive_browser_advisory">Sentinel couldn\'t confirm which addresses are unused yet: %1$s. Addresses below stay visible, and you can still copy or share them.</string>
     <string name="receive_browser_reason_syncing">%1$s is syncing now</string>

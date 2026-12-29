@@ -27,7 +27,9 @@ import com.samourai.sentinel.ui.collectionDetails.send.FreshnessReason
 import com.samourai.sentinel.ui.collectionDetails.send.FreshnessState
 import com.samourai.sentinel.ui.utils.ZebraStripedAddress
 import com.samourai.sentinel.ui.views.confirm
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import org.koin.java.KoinJavaComponent.inject
@@ -51,7 +53,7 @@ class ReceiveAddressBrowserActivity : SentinelActivity() {
         InboundCollectionRefreshCoordinator::class.java,
     )
     private val adapter = BrowserAdapter()
-    private var started = false
+
 
     override fun onCreateAdmitted(savedInstanceState: Bundle?) {
         binding = ActivityReceiveAddressBrowserBinding.inflate(layoutInflater)
@@ -72,23 +74,30 @@ class ReceiveAddressBrowserActivity : SentinelActivity() {
         binding.browserList.adapter = adapter
 
         viewModel.screen.observe(this) { render(it) }
-        viewModel.start(collectionId, intent?.getStringExtra(EXTRA_PUB))
-        started = true
+        // The view model survives recreation (font scale, locale), so a
+        // recreated screen keeps its selected key and loaded pages.
+        if (!viewModel.isStarted) {
+            viewModel.start(collectionId, intent?.getStringExtra(EXTRA_PUB))
+        }
 
         // Re-read local evidence when a sync round changes state. This
         // only reads; it never starts a sync.
+        // A change during a load is remembered by the view model and
+        // re-checked when that load finishes.
         SyncStateBus.syncState.observe(this) {
-            if (started && viewModel.screen.value?.loading == false) viewModel.refresh()
+            if (viewModel.isStarted) viewModel.refresh()
         }
         lifecycleScope.launch {
-            inbound.states.collect {
-                if (started && viewModel.screen.value?.loading == false) viewModel.refresh()
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                inbound.states.collect {
+                    if (viewModel.isStarted) viewModel.refresh()
+                }
             }
         }
     }
 
     override fun onAdmittedResume() {
-        if (started && viewModel.screen.value?.loading == false) viewModel.refresh()
+        if (viewModel.isStarted) viewModel.refresh()
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
@@ -125,7 +134,7 @@ class ReceiveAddressBrowserActivity : SentinelActivity() {
 
         binding.browserEmpty.visibility = if (screen.pubs.isEmpty()) View.VISIBLE else View.GONE
         binding.browserProgress.visibility = if (screen.loading && screen.rows.isEmpty()) View.VISIBLE else View.GONE
-        adapter.submit(screen.rows, screen.canLoadMore)
+        adapter.submit(screen.rows, screen.canLoadMore, screen.canLoadEarlier)
     }
 
     private fun advisoryText(screen: BrowserScreen): String? {
@@ -185,32 +194,45 @@ class ReceiveAddressBrowserActivity : SentinelActivity() {
     private inner class BrowserAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         private var rows: List<BrowserRow> = emptyList()
         private var more = false
+        private var earlier = false
 
-        fun submit(rows: List<BrowserRow>, more: Boolean) {
+        fun submit(rows: List<BrowserRow>, more: Boolean, earlier: Boolean) {
             this.rows = rows
             this.more = more
+            this.earlier = earlier
             notifyDataSetChanged()
         }
 
-        override fun getItemCount(): Int = rows.size + if (more) 1 else 0
+        private val offset: Int get() = if (earlier) 1 else 0
 
-        override fun getItemViewType(position: Int): Int = if (position < rows.size) 0 else 1
+        override fun getItemCount(): Int = rows.size + offset + if (more) 1 else 0
+
+        override fun getItemViewType(position: Int): Int = when {
+            earlier && position == 0 -> 2
+            position - offset < rows.size -> 0
+            else -> 1
+        }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
             val inflater = LayoutInflater.from(parent.context)
-            return if (viewType == 0) {
-                RowHolder(inflater.inflate(R.layout.item_receive_address_browser, parent, false))
-            } else {
-                MoreHolder(inflater.inflate(R.layout.item_receive_address_browser_more, parent, false))
+            return when (viewType) {
+                0 -> RowHolder(inflater.inflate(R.layout.item_receive_address_browser, parent, false))
+                2 -> MoreHolder(inflater.inflate(R.layout.item_receive_address_browser_more, parent, false)).also {
+                    (it.itemView as TextView).setText(R.string.receive_browser_load_earlier)
+                }
+                else -> MoreHolder(inflater.inflate(R.layout.item_receive_address_browser_more, parent, false))
             }
         }
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             if (holder is MoreHolder) {
-                holder.itemView.setOnClickListener { viewModel.loadMore() }
+                val loadEarlier = earlier && position == 0
+                holder.itemView.setOnClickListener {
+                    if (loadEarlier) viewModel.loadEarlier() else viewModel.loadMore()
+                }
                 return
             }
-            val row = rows[position]
+            val row = rows[position - offset]
             (holder as RowHolder).bind(row)
         }
     }
@@ -246,6 +268,7 @@ class ReceiveAddressBrowserActivity : SentinelActivity() {
 
             val parts = ArrayList<String>()
             row.label?.takeIf { it.isNotBlank() }?.let { parts += getString(R.string.receive_browser_label, it) }
+            if (row.heldByOtherScreen) parts += getString(R.string.receive_browser_used_reserved)
             when (row.usedReason) {
                 FreshnessReason.HISTORY -> parts += getString(R.string.receive_browser_used_history)
                 FreshnessReason.LABEL -> parts += getString(R.string.receive_browser_used_label)

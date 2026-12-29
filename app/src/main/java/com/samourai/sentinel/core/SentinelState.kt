@@ -14,6 +14,7 @@ import com.samourai.sentinel.tor.EnumTorState
 import com.samourai.sentinel.tor.SentinelTorManager
 import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.utils.Preferences
+import com.samourai.sentinel.ui.collectionDetails.send.SendDraftStore
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.util.dataBaseScope
 import kotlinx.coroutines.launch
@@ -113,6 +114,7 @@ class SentinelState {
             val derived = NetworkClassifier.aggregate(xpubVotes(collections)) ?: return
             val derivedTestnet = (derived == DerivedNetwork.TESTNET)
             if (derivedTestnet != (prefsUtil.testnet == true)) {
+                SendDraftStore.wipeAndReset()
                 prefsUtil.testnet = derivedTestnet
             }
             // #42: reconcile label rows to the derived network. Runs on

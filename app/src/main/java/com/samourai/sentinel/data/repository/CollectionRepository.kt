@@ -1,5 +1,6 @@
 package com.samourai.sentinel.data.repository
 
+import com.samourai.sentinel.ui.collectionDetails.send.SendDraftStore
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import com.samourai.sentinel.core.access.AccessFactory
@@ -423,6 +424,7 @@ class CollectionRepository {
             pubKeyCollections.remove(item)
             if (item != null) registrationPaths.remove(item.id)
         }
+        SendDraftStore.clearForCollection(id)
         dropFailedPathRegistrations()
         sync()
     }
@@ -436,6 +438,7 @@ class CollectionRepository {
             this.pubKeyCollections.clear()
             registrationPaths.clear()
         }
+        SendDraftStore.wipeAndReset()
         dropFailedPathRegistrations()
         // An intentional reset must be allowed to persist even if a prior read failed.
         isPayloadUsable = true

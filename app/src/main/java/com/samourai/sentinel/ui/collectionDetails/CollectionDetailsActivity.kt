@@ -46,6 +46,10 @@ class CollectionDetailsActivity : SentinelActivity(), TransactionsFragment.OnTab
     private val SWAPS_REFUND = 2147483642L
     private val SWAPS_ASB = 2147483641L
 
+    companion object {
+        const val EXTRA_OPEN_SEND = "open_send"
+    }
+
     override fun onCreateAdmitted(savedInstanceState: Bundle?) {
         binding = ActivityCollectionDetailsBinding.inflate(layoutInflater)
         val view = binding.root
@@ -151,10 +155,11 @@ class CollectionDetailsActivity : SentinelActivity(), TransactionsFragment.OnTab
 
         })
 
+        val initialTab = if (intent.getBooleanExtra(EXTRA_OPEN_SEND, false) && !collectionOnlyHasSingleAddresses()) 2 else 1
         binding.fragmentHostContainerPager.visibility = View.INVISIBLE
         lifecycleScope.launch {
             delay(1)
-            binding.fragmentHostContainerPager.setCurrentItem(1, false)
+            binding.fragmentHostContainerPager.setCurrentItem(initialTab, false)
             binding.fragmentHostContainerPager.visibility = View.VISIBLE
         }
 

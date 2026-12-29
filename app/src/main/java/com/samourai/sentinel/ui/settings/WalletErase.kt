@@ -9,6 +9,7 @@ import com.samourai.sentinel.ui.dojo.gapprobe.FoundBeyondStore
 import com.samourai.sentinel.ui.dojo.gapprobe.FoundReadHealth
 import com.samourai.sentinel.data.db.LegacySentinelDat
 import com.samourai.sentinel.data.db.appWalletPayloads
+import com.samourai.sentinel.ui.collectionDetails.send.SendDraftStore
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import timber.log.Timber
 import java.io.File
@@ -61,6 +62,7 @@ internal fun eraseWalletData(
     } catch (e: Exception) {
         Timber.e(e, "Erase: could not delete the PayNym cache")
     }
+    SendDraftStore.wipeAndReset()
     eraseStoredRows()
     clearDojo()
     KeyRegistrationBurst.discardFailedPaths()

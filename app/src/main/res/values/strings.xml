@@ -932,4 +932,17 @@
     <string name="send_computing" translatable="false">Calculating…</string>
     <!-- #706: the same note from the Compose tap until the review opens. -->
     <string name="send_composing_tap" translatable="false">Composing…</string>
-    </resources>
+    
+    <!-- #763: cached draft transaction -->
+    <string name="send_draft_clear">Clear</string>
+    <string name="send_draft_cleared">Draft cleared.</string>
+    <string name="send_draft_undo">Undo</string>
+    <string name="send_draft_other_collection">Unfinished payment in %1$s.</string>
+    <string name="send_draft_open">Open</string>
+    <string name="send_draft_discard_cd">Discard unfinished payment</string>
+    <string name="send_draft_dismiss">Dismiss</string>
+    <string name="send_draft_coins_some_unavailable">Some coins you chose are no longer available.</string>
+    <string name="send_draft_coins_all_unavailable">Some coins you chose are no longer available. This payment may already have been sent.</string>
+    <string name="send_draft_payment_swapped">%1$s was used while you were away, so Sentinel switched it to a fresh address.</string>
+    <string name="send_draft_destination_swapped">Destination was used while you were away, so Sentinel switched it to a fresh address.</string>
+</resources>

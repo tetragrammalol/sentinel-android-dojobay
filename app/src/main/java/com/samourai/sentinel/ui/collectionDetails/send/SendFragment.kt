@@ -47,7 +47,12 @@ import com.samourai.sentinel.data.repository.collapsedNormalPerVb
 import com.samourai.sentinel.databinding.FragmentBroadcastTxBinding
 import com.samourai.sentinel.databinding.FragmentSpendBinding
 import com.samourai.sentinel.send.SuggestedFee
+import android.os.Handler
+import android.os.Looper
+import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.ui.SentinelActivity
+import com.samourai.sentinel.ui.collectionDetails.CollectionDetailsActivity
+import com.samourai.sentinel.ui.isHostSessionLocked
 import com.samourai.sentinel.ui.broadcast.BroadcastTx
 import com.samourai.sentinel.ui.utils.AndroidUtil
 import com.samourai.sentinel.ui.utils.PermissionResult
@@ -115,6 +120,17 @@ class SendFragment : Fragment() {
     private val decimalFormat = DecimalFormat("##.00")
     // #77: the typed fee rate (and freshness note) on the fee selector.
     private var customFeeControl: CustomFeeControl? = null
+    private val collectionRepository: CollectionRepository by inject(CollectionRepository::class.java)
+    private var draftLockGeneration: Long = SendDraftStore.currentGeneration()
+    private var clearUndoDraft: SendDraft? = null
+    private var clearUndoGeneration: Long = -1L
+    private var draftRestoredForView: Boolean = false
+    private var restoringDraftUi: Boolean = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val clearUndoHideRunnable = Runnable { hideClearUndoBar() }
+    private val draftWipeListener = SendDraftStore.WipeListener { reason, gen ->
+        onDraftStoreWiped(reason, gen)
+    }
     private var qrCodeString: String? = null
     private val decimalFormatBTC = DecimalFormat("#")
     private var _fragmentSpendBinding: FragmentSpendBinding? = null
@@ -171,7 +187,17 @@ class SendFragment : Fragment() {
         return view
     }
 
+    override fun onPause() {
+        saveDraftIfNeeded()
+        super.onPause()
+    }
+
     override fun onDestroyView() {
+        saveDraftIfNeeded()
+        mainHandler.removeCallbacks(clearUndoHideRunnable)
+        SendDraftStore.unregisterWipeListener(draftWipeListener)
+        clearUndoDraft = null
+        draftRestoredForView = false
         cancelQr()
         reviewPending = false
         activity?.window?.releaseHideUntrustedOverlays(this)
@@ -184,6 +210,12 @@ class SendFragment : Fragment() {
         // tap before the activity covers us is ignored, and a tap after
         // Back is a new broadcast.
         broadcastScreen.tryClose()
+        if (SendDraftStore.currentGeneration() != draftLockGeneration) {
+            draftLockGeneration = SendDraftStore.currentGeneration()
+            emptyFormForWipe()
+        } else {
+            refreshOtherCollectionBanner()
+        }
         if (indexPubSelector != -1 && indexPubSelector != 0)
             setBalance(mCollection!!.pubs[indexPubSelector-1])
         else
@@ -310,6 +342,9 @@ class SendFragment : Fragment() {
 
 
         setUpFee()
+        disableSendTextViewStateSaving()
+        setUpDraftUi()
+        restoreOrShowDraftOnOpen()
 
         fragmentSpendBinding.fragmentBroadcastTx.broadCastTransactionBtn.setOnClickListener {
             // #385: same latch as COMPOSE. startActivity does not cover
@@ -334,6 +369,9 @@ class SendFragment : Fragment() {
         viewModel.psbtLive.observe(viewLifecycleOwner) {
             // #671: the PSBT hex card is gone from the review sheet -
             // Copy/Export read this same reviewed snapshot.
+            if (!it.isNullOrBlank()) {
+                viewModel.markPsbtExportedOrShared()
+            }
             generateQRCode(it)
             qrCodeString = it
         }
@@ -466,6 +504,7 @@ class SendFragment : Fragment() {
         setUpBatchSend()
 
         fragmentSpendBinding.fragmentBroadcastTx.psbtCopyBtn.setOnClickListener {
+            viewModel.markPsbtExportedOrShared()
             val psbt = viewModel.psbtLive.value
             if (psbt?.length == 0) {
                 return@setOnClickListener
@@ -643,6 +682,10 @@ class SendFragment : Fragment() {
         }
 
         fragmentSpendBinding.sendAppBar.setOnMenuItemClickListener { menu ->
+            if (menu.itemId == R.id.action_clear_draft) {
+                clearFormWithUndo()
+                return@setOnMenuItemClickListener true
+            }
             if (menu.itemId == R.id.action_scan_qr) {
                 if (!AndroidUtil.isPermissionGranted(
                         Manifest.permission.CAMERA,
@@ -706,6 +749,7 @@ class SendFragment : Fragment() {
 
 
     private fun sharePsbtAsText() {
+        viewModel.markPsbtExportedOrShared()
         val psbtString = viewModel.psbtLive.value
         val sendIntent: Intent = Intent().apply {
             action = Intent.ACTION_SEND
@@ -738,6 +782,7 @@ class SendFragment : Fragment() {
      * (missing snapshot, FileProvider, no share target) is a message.
      */
     private fun shareReviewedPsbt() {
+        viewModel.markPsbtExportedOrShared()
         val host = context ?: return
         val psbtFile = PsbtShareFiles.create(host.cacheDir)
         val outcome = PsbtFileExport.write(
@@ -1188,19 +1233,26 @@ class SendFragment : Fragment() {
 
     private fun watchAddressAndAmount() {
         fragmentSpendBinding.fiatEditTextLayout.hint = exchangeRateRepository.getRateLive().value?.currency
+        fragmentSpendBinding.destinationLabelEditText.addTextChangedListener {
+            if (!restoringDraftUi) updateClearMenuVisibility()
+        }
         fragmentSpendBinding.fiatEditText.addTextChangedListener {
+            if (restoringDraftUi) return@addTextChangedListener
             val text = cappedEditableText(it)
             onFiatValueChange(text)
+            updateClearMenuVisibility()
         }
         fragmentSpendBinding.btcEditText.addTextChangedListener {
+            if (restoringDraftUi) return@addTextChangedListener
             val text = cappedEditableText(it)
             onBtcValueChanged(text)
+            updateClearMenuVisibility()
         }
         fragmentSpendBinding.btcAddress.addTextChangedListener {
             // #713 leg-7: the zebra re-stripe replays the field's own
             // text as a second change - neither watcher may react to
             // it: no label drop, no re-filing, no toast.
-            if (stripingToField) return@addTextChangedListener
+            if (stripingToField || restoringDraftUi) return@addTextChangedListener
             // #644: any change to the To field drops the label with
             // it - a label never survives onto a different address.
             // Runs before the replay guard so a programmatic
@@ -1226,6 +1278,7 @@ class SendFragment : Fragment() {
             } else {
                 viewModel.setDestinationAddress("")
             }
+            updateClearMenuVisibility()
         }
 
         // #713 leg-7: the To field itself stripes - the address about
@@ -2670,6 +2723,7 @@ class SendFragment : Fragment() {
             compose.batchSectionContainer.visibility = if (batchMode) View.VISIBLE else View.GONE
         }
         updateComposeBottomSpace()
+        updateClearMenuVisibility()
         if (!batchMode) return
 
         compose.batchAddPaymentBtn.isEnabled = state.canAddPayment
@@ -2721,6 +2775,11 @@ class SendFragment : Fragment() {
                     val amtEdit = v.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowAmount)
                     val lblEdit = v.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowLabel)
                     val fiatEdit = v.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowFiat)
+                    // #763: never let Android save Send text fields into saved instance state.
+                    aEdit.isSaveEnabled = false
+                    amtEdit.isSaveEnabled = false
+                    lblEdit.isSaveEnabled = false
+                    fiatEdit.isSaveEnabled = false
                     aEdit.addTextChangedListener(object : android.text.TextWatcher {
                         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
                         override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -3240,6 +3299,401 @@ class SendFragment : Fragment() {
         } catch (_: Exception) {
             null
         }
+    }
+
+
+    // =========================================================================
+    // #763: Cached draft transaction lifecycle, restore, Clear + Undo, banners
+    // =========================================================================
+
+    private fun disableSendTextViewStateSaving() {
+        fragmentSpendBinding.btcAddress.isSaveEnabled = false
+        fragmentSpendBinding.destinationLabelEditText.isSaveEnabled = false
+        fragmentSpendBinding.btcEditText.isSaveEnabled = false
+        fragmentSpendBinding.fiatEditText.isSaveEnabled = false
+        fragmentSpendBinding.fragmentComposeTx.pubKeySelector.isSaveEnabled = false
+        fragmentSpendBinding.fragmentComposeTx.feeSelector.customFeeInput.isSaveEnabled = false
+    }
+
+    private fun setUpDraftUi() {
+        draftLockGeneration = SendDraftStore.currentGeneration()
+        SendDraftStore.registerWipeListener(draftWipeListener)
+
+        fragmentSpendBinding.draftOtherCollectionOpenBtn.setOnClickListener {
+            openOtherCollectionDraft()
+        }
+        fragmentSpendBinding.draftOtherCollectionDiscardBtn.setOnClickListener {
+            discardOtherCollectionDraft()
+        }
+        fragmentSpendBinding.draftRestoreDismissBtn.setOnClickListener {
+            viewModel.dismissDraftRestoreSummary()
+        }
+        fragmentSpendBinding.draftClearedUndoBtn.setOnClickListener {
+            undoClearForm()
+        }
+
+        viewModel.draftRestoreChanges.observe(viewLifecycleOwner) { changes ->
+            renderDraftRestoreSummary(changes)
+        }
+        viewModel.pinnedOutpoints.observe(viewLifecycleOwner) {
+            updateClearMenuVisibility()
+        }
+        viewModel.batchState.observe(viewLifecycleOwner) {
+            updateClearMenuVisibility()
+        }
+        updateClearMenuVisibility()
+    }
+
+    private fun currentFeeChoice(): DraftFeeChoice {
+        val custom = customFeeControl
+        if (custom?.active == true) {
+            val raw = custom.currentRawText()
+            val check = CustomFee.check(raw, feeHigh, wholeOnly = false)
+            val rate = (check as? CustomFee.Check.Ok)?.satPerVb
+            return DraftFeeChoice.Custom(rawText = raw, satPerVb = rate)
+        }
+        if (!userChoseFeeRate) {
+            return DraftFeeChoice.Preset(DraftFeePreset.NORMAL)
+        }
+        val rate = sliderRate()
+        val preset = when {
+            kotlin.math.abs(rate - feeLow.toFloat()) < 0.05f -> DraftFeePreset.LOW
+            kotlin.math.abs(rate - feeMed.toFloat()) < 0.05f -> DraftFeePreset.NORMAL
+            kotlin.math.abs(rate - feeHigh.toFloat()) < 0.05f -> DraftFeePreset.HIGH
+            else -> null
+        }
+        return if (preset != null) DraftFeeChoice.Preset(preset) else DraftFeeChoice.SliderRate(rate)
+    }
+
+    private fun buildCurrentDraft(): SendDraft? {
+        val col = mCollection ?: return null
+        val singleLabel = if (_fragmentSpendBinding != null) {
+            fragmentSpendBinding.destinationLabelEditText.text?.toString().orEmpty()
+        } else {
+            ""
+        }
+        return viewModel.captureDraft(
+            sourceCollectionId = col.id,
+            sourceCollectionName = col.collectionLabel,
+            singleLabel = singleLabel,
+            feeChoice = currentFeeChoice(),
+        )
+    }
+
+    private fun saveDraftIfNeeded() {
+        if (_fragmentSpendBinding == null) return
+        if (isHostSessionLocked()) return
+        if (SendDraftStore.currentGeneration() != draftLockGeneration) {
+            // A lock or broadcast wiped the draft; never re-save on teardown.
+            return
+        }
+        val draft = buildCurrentDraft() ?: return
+        if (draft.hasMeaningfulContent()) {
+            SendDraftStore.save(draft, draftLockGeneration)
+        } else {
+            // Leaving an empty form in the draft's own collection clears it if
+            // the user manually emptied every field; leaving an empty form in
+            // another collection keeps that other collection's draft intact.
+            val existing = SendDraftStore.current()
+            if (existing != null && existing.sourceCollectionId == draft.sourceCollectionId) {
+                SendDraftStore.clearForCollection(draft.sourceCollectionId)
+            }
+        }
+    }
+
+    private fun restoreOrShowDraftOnOpen() {
+        val col = mCollection ?: return
+        val draft = SendDraftStore.current()
+        if (draft == null) {
+            fragmentSpendBinding.draftOtherCollectionBar.visibility = GONE
+            updateDraftBannerContainerVisibility()
+            return
+        }
+        if (draft.sourceCollectionId == col.id) {
+            fragmentSpendBinding.draftOtherCollectionBar.visibility = GONE
+            if (!draftRestoredForView) {
+                draftRestoredForView = true
+                applyDraftToUiAndViewModel(draft)
+            }
+        } else {
+            showOtherCollectionBanner(draft)
+        }
+        updateDraftBannerContainerVisibility()
+    }
+
+    private fun refreshOtherCollectionBanner() {
+        if (_fragmentSpendBinding == null) return
+        val col = mCollection ?: return
+        val draft = SendDraftStore.current()
+        if (draft != null && draft.sourceCollectionId != col.id) {
+            showOtherCollectionBanner(draft)
+        } else {
+            fragmentSpendBinding.draftOtherCollectionBar.visibility = GONE
+        }
+        updateDraftBannerContainerVisibility()
+    }
+
+    private fun showOtherCollectionBanner(draft: SendDraft) {
+        fragmentSpendBinding.draftOtherCollectionText.text =
+            getString(R.string.send_draft_other_collection, draft.sourceCollectionName)
+        fragmentSpendBinding.draftOtherCollectionBar.visibility = VISIBLE
+    }
+
+    private fun openOtherCollectionDraft() {
+        val draft = SendDraftStore.current() ?: return
+        val target = try {
+            collectionRepository.findById(draft.sourceCollectionId)
+        } catch (_: Exception) {
+            null
+        }
+        if (target == null) {
+            SendDraftStore.clearForCollection(draft.sourceCollectionId)
+            refreshOtherCollectionBanner()
+            return
+        }
+        val ctx = context ?: return
+        val intent = Intent(ctx, CollectionDetailsActivity::class.java).apply {
+            putExtra("collection", target.id)
+            putExtra(CollectionDetailsActivity.EXTRA_OPEN_SEND, true)
+        }
+        startActivity(intent)
+        activity?.finish()
+    }
+
+    private fun discardOtherCollectionDraft() {
+        SendDraftStore.clear()
+        fragmentSpendBinding.draftOtherCollectionBar.visibility = GONE
+        updateDraftBannerContainerVisibility()
+    }
+
+    private fun applyDraftToUiAndViewModel(draft: SendDraft) {
+        val col = mCollection ?: return
+        // 1. Select the draft's From account first (setPublicKey resets VM state).
+        val matchingPub = col.pubs.firstOrNull {
+            draft.fromPubKey.isNotEmpty() && it.pubKey == draft.fromPubKey && isPubkeyAddressOrPremix(it)
+        } ?: col.pubs.firstOrNull {
+            draft.fromPubLabel.isNotEmpty() && it.label == draft.fromPubLabel && isPubkeyAddressOrPremix(it)
+        }
+        if (matchingPub != null) {
+            fragmentSpendBinding.fragmentComposeTx.pubKeySelector.setText(matchingPub.label, false)
+            viewModel.setPublicKey(matchingPub, viewLifecycleOwner, col)
+            setBalance(matchingPub)
+        }
+
+        // 2. Restore fee choice before compose runs.
+        applyDraftFeeChoice(draft.feeChoice)
+
+        // 3. Replay payment intent through ViewModel validation.
+        viewModel.restoreDraft(draft)
+
+        // 4. Populate single-mode UI fields without re-triggering text watchers.
+        if (!draft.isBatchMode) {
+            val payment = draft.payments.firstOrNull()
+            restoringDraftUi = true
+            try {
+                val addr = payment?.address.orEmpty()
+                address = addr
+                fragmentSpendBinding.btcAddress.setText(addr)
+                fragmentSpendBinding.destinationLabelEditText.setText(payment?.label.orEmpty())
+                val street = prefsUtil.streetMode == true
+                val sats = payment?.amountSats
+                if (payment != null && !payment.isMax && sats != null && sats > 0L) {
+                    val btcStr = if (street) "••••••" else MonetaryUtil.getInstance().getBTCDecimalFormat(sats)
+                    fragmentSpendBinding.btcEditText.setText(btcStr)
+                    if (prefsUtil.fiatDisabled != true && rate.rate > 0) {
+                        val fiatText = if (street) "••••••" else String.format(java.util.Locale.US, "%.2f", (sats.toDouble() / 1e8) * rate.rate)
+                        fragmentSpendBinding.fiatEditText.setText(fiatText)
+                    } else {
+                        fragmentSpendBinding.fiatEditText.setText("")
+                    }
+                } else {
+                    fragmentSpendBinding.btcEditText.setText("")
+                    fragmentSpendBinding.fiatEditText.setText("")
+                }
+            } finally {
+                restoringDraftUi = false
+            }
+        }
+        updateClearMenuVisibility()
+    }
+
+    private fun applyDraftFeeChoice(choice: DraftFeeChoice) {
+        val slider = fragmentSpendBinding.fragmentComposeTx.feeSelector.feeSlider
+        val multiplier = FEE_SLIDER_MULTIPLIER
+        when (choice) {
+            is DraftFeeChoice.Preset -> {
+                customFeeControl?.resetToSlider()
+                val targetSatPerVb = when (choice.preset) {
+                    DraftFeePreset.LOW -> feeLow
+                    DraftFeePreset.NORMAL -> feeMed
+                    DraftFeePreset.HIGH -> feeHigh
+                }
+                userChoseFeeRate = (choice.preset != DraftFeePreset.NORMAL)
+                val targetVal = ((targetSatPerVb * multiplier) - multiplier + 1).toFloat()
+                    .coerceIn(slider.valueFrom, slider.valueTo)
+                slider.value = targetVal
+                val rateVal = sliderRate()
+                fragmentSpendBinding.fragmentComposeTx.feeSelector.selectedFeeRate.text =
+                    "${decimalFormat.format(rateVal)} sat/vB"
+                setFeeLabels()
+                showEstimatedBlocks(CustomFee.estimatedBlocks(rateVal, feeLow, feeMed, feeHigh))
+                viewModel.setFee(rateVal * 1000f)
+            }
+            is DraftFeeChoice.SliderRate -> {
+                val targetVal = (choice.satPerVb * multiplier - multiplier).toFloat()
+                if (targetVal in slider.valueFrom..slider.valueTo) {
+                    customFeeControl?.resetToSlider()
+                    userChoseFeeRate = true
+                    slider.value = targetVal
+                    val rateVal = sliderRate()
+                    fragmentSpendBinding.fragmentComposeTx.feeSelector.selectedFeeRate.text =
+                        "${decimalFormat.format(rateVal)} sat/vB"
+                    setFeeLabels()
+                    showEstimatedBlocks(CustomFee.estimatedBlocks(rateVal, feeLow, feeMed, feeHigh))
+                    viewModel.setFee(rateVal * 1000f)
+                } else {
+                    userChoseFeeRate = true
+                    customFeeControl?.restoreCustomRate(decimalFormat.format(choice.satPerVb))
+                }
+            }
+            is DraftFeeChoice.Custom -> {
+                userChoseFeeRate = true
+                customFeeControl?.restoreCustomRate(choice.rawText)
+            }
+        }
+    }
+
+    private fun clearFormWithUndo() {
+        val snapshot = buildCurrentDraft()
+        if (snapshot != null && snapshot.hasClearableContent()) {
+            clearUndoDraft = snapshot
+            clearUndoGeneration = draftLockGeneration
+        } else {
+            clearUndoDraft = null
+            clearUndoGeneration = -1L
+        }
+        mCollection?.let { SendDraftStore.clearForCollection(it.id) }
+        resetFormUiAndViewModel()
+        if (clearUndoDraft != null) {
+            fragmentSpendBinding.draftClearedUndoBar.visibility = VISIBLE
+            updateDraftBannerContainerVisibility()
+            mainHandler.removeCallbacks(clearUndoHideRunnable)
+            mainHandler.postDelayed(clearUndoHideRunnable, 5_000L)
+        }
+    }
+
+    private fun undoClearForm() {
+        mainHandler.removeCallbacks(clearUndoHideRunnable)
+        val undo = clearUndoDraft
+        val gen = clearUndoGeneration
+        clearUndoDraft = null
+        clearUndoGeneration = -1L
+        fragmentSpendBinding.draftClearedUndoBar.visibility = GONE
+        updateDraftBannerContainerVisibility()
+        if (undo == null) return
+        if (gen != SendDraftStore.currentGeneration() || isHostSessionLocked()) return
+        applyDraftToUiAndViewModel(undo)
+        if (undo.hasMeaningfulContent()) {
+            SendDraftStore.save(undo, draftLockGeneration)
+        }
+    }
+
+    private fun hideClearUndoBar() {
+        clearUndoDraft = null
+        clearUndoGeneration = -1L
+        if (_fragmentSpendBinding != null) {
+            fragmentSpendBinding.draftClearedUndoBar.visibility = GONE
+            updateDraftBannerContainerVisibility()
+        }
+    }
+
+    private fun onDraftStoreWiped(reason: SendDraftStore.WipeReason, gen: Long) {
+        val action = {
+            draftLockGeneration = gen
+            mainHandler.removeCallbacks(clearUndoHideRunnable)
+            clearUndoDraft = null
+            clearUndoGeneration = -1L
+            if (_fragmentSpendBinding != null) {
+                emptyFormForWipe()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            mainHandler.post(action)
+        }
+    }
+
+    private fun emptyFormForWipe() {
+        if (_fragmentSpendBinding == null) return
+        val unsigned = fragmentSpendBinding.fragmentBroadcastTx.unsignedTxView
+        if (unsignedScreen.isOpen || unsigned.visibility == VISIBLE) {
+            closeUnsignedScreen()
+        }
+        resetFormUiAndViewModel()
+        fragmentSpendBinding.draftOtherCollectionBar.visibility = GONE
+        fragmentSpendBinding.draftRestoreSummaryBar.visibility = GONE
+        fragmentSpendBinding.draftClearedUndoBar.visibility = GONE
+        updateDraftBannerContainerVisibility()
+    }
+
+    private fun resetFormUiAndViewModel() {
+        viewModel.clearComposeForm()
+        restoringDraftUi = true
+        try {
+            address = ""
+            fragmentSpendBinding.btcAddress.setText("")
+            fragmentSpendBinding.destinationLabelEditText.setText("")
+            fragmentSpendBinding.btcEditText.setText("")
+            fragmentSpendBinding.fiatEditText.setText("")
+        } finally {
+            restoringDraftUi = false
+        }
+        applyDraftFeeChoice(DraftFeeChoice.Preset(DraftFeePreset.NORMAL))
+        updateClearMenuVisibility()
+    }
+
+    private fun renderDraftRestoreSummary(changes: List<DraftRestoreChange>) {
+        if (_fragmentSpendBinding == null) return
+        if (changes.isEmpty()) {
+            fragmentSpendBinding.draftRestoreSummaryBar.visibility = GONE
+            updateDraftBannerContainerVisibility()
+            return
+        }
+        val lines = changes.map { change ->
+            when (change) {
+                DraftRestoreChange.SomeCoinsUnavailable ->
+                    getString(R.string.send_draft_coins_some_unavailable)
+                DraftRestoreChange.AllCoinsUnavailable ->
+                    getString(R.string.send_draft_coins_all_unavailable)
+                is DraftRestoreChange.PaymentAddressSwapped ->
+                    getString(R.string.send_draft_payment_swapped, change.displayName)
+                DraftRestoreChange.SingleDestinationSwapped ->
+                    getString(R.string.send_draft_destination_swapped)
+            }
+        }
+        fragmentSpendBinding.draftRestoreSummaryText.text = lines.joinToString("\n")
+        fragmentSpendBinding.draftRestoreSummaryBar.visibility = VISIBLE
+        updateDraftBannerContainerVisibility()
+    }
+
+    private fun updateDraftBannerContainerVisibility() {
+        if (_fragmentSpendBinding == null) return
+        val anyVisible =
+            fragmentSpendBinding.draftOtherCollectionBar.visibility == VISIBLE ||
+                fragmentSpendBinding.draftRestoreSummaryBar.visibility == VISIBLE ||
+                fragmentSpendBinding.draftClearedUndoBar.visibility == VISIBLE
+        fragmentSpendBinding.draftBannerContainer.visibility = if (anyVisible) VISIBLE else GONE
+    }
+
+    private fun updateClearMenuVisibility() {
+        if (_fragmentSpendBinding == null) return
+        val clearItem = fragmentSpendBinding.sendAppBar.menu.findItem(R.id.action_clear_draft) ?: return
+        val hasContent = buildCurrentDraft()?.hasClearableContent() == true ||
+            !fragmentSpendBinding.btcAddress.text.isNullOrBlank() ||
+            !fragmentSpendBinding.btcEditText.text.isNullOrBlank() ||
+            !fragmentSpendBinding.destinationLabelEditText.text.isNullOrBlank()
+        clearItem.isVisible = hasContent
     }
 
     companion object {

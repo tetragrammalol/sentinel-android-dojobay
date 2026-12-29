@@ -50,6 +50,7 @@ import com.samourai.sentinel.ui.home.HomeActivity
 import com.samourai.sentinel.ui.utils.AndroidUtil
 import com.samourai.sentinel.ui.utils.PairingWordsAsset
 import com.samourai.sentinel.ui.utils.PermissionResult
+import com.samourai.sentinel.ui.collectionDetails.send.SendDraftStore
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.utils.enablePasteAction
 import com.samourai.sentinel.ui.utils.enableRevealToggle
@@ -1108,7 +1109,8 @@ class ImportBackUpActivity : SentinelActivity() {
                                                 networkDojoObjection.orEmpty()
                                 // #279: same registration tally as the
                                 // SENTINEL arm.
-                                val xpubNote = xpubImport?.let { (ok, bad) ->
+                                SendDraftStore.wipeAndReset()
+                    val xpubNote = xpubImport?.let { (ok, bad) ->
                                     xpubRegistrationNote(ok, bad)
                                 } ?: ""
                                 val note = xpubNote +

@@ -41,6 +41,130 @@
                 style="@style/Widget.MaterialComponents.Toolbar.Primary"
                 android:backgroundTint="@color/mpm_black"
                 />
+
+            <!-- #763: quiet top strip for other-collection draft, restore summary, and Clear Undo -->
+            <LinearLayout
+                android:id="@+id/draftBannerContainer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@color/mpm_black"
+                android:orientation="vertical"
+                android:paddingStart="16dp"
+                android:paddingEnd="12dp"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:id="@+id/draftOtherCollectionBar"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="6dp"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/draftOtherCollectionText"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:textColor="@color/txt_grey"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/draftOtherCollectionOpenBtn"
+                        style="@style/Widget.MaterialComponents.Button.TextButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:minWidth="0dp"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:text="@string/send_draft_open"
+                        android:textAllCaps="false"
+                        android:textColor="@color/v3_accent"
+                        android:textSize="13sp" />
+
+                    <ImageButton
+                        android:id="@+id/draftOtherCollectionDiscardBtn"
+                        android:layout_width="36dp"
+                        android:layout_height="36dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="@string/send_draft_discard_cd"
+                        android:src="@drawable/ic_close_black_24dp"
+                        app:tint="@color/txt_grey" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/draftRestoreSummaryBar"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="6dp"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/draftRestoreSummaryText"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:textColor="@color/md_amber_500"
+                        android:textSize="12sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/draftRestoreDismissBtn"
+                        style="@style/Widget.MaterialComponents.Button.TextButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:minWidth="0dp"
+                        android:paddingStart="8dp"
+                        android:paddingEnd="8dp"
+                        android:text="@string/send_draft_dismiss"
+                        android:textAllCaps="false"
+                        android:textColor="@color/txt_grey"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/draftClearedUndoBar"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="6dp"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/draftClearedUndoText"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/send_draft_cleared"
+                        android:textColor="@color/txt_grey"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/draftClearedUndoBtn"
+                        style="@style/Widget.MaterialComponents.Button.TextButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:minWidth="0dp"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:text="@string/send_draft_undo"
+                        android:textAllCaps="false"
+                        android:textColor="@color/v3_accent"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:background="@color/disabled_grey" />
+            </LinearLayout>
+
             <!-- #712: 16dp horizontal - the appcompat toolbar's action-menu
                  content inset, so the To field's paste icon sits in the same
                  right-hand column as the toolbar's scan icon. Vertical rhythm
@@ -74,6 +198,7 @@
                          so the zebra stripe reads as bars. -->
                     <com.google.android.material.textfield.TextInputEditText
                         android:id="@+id/btcAddress"
+                        android:saveEnabled="false"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:fontFamily="@font/roboto_mono"
@@ -237,6 +362,7 @@
 
                     <com.google.android.material.textfield.TextInputEditText
                         android:id="@+id/destinationLabelEditText"
+                        android:saveEnabled="false"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:ellipsize="end"
@@ -270,6 +396,7 @@
 
                         <com.google.android.material.textfield.TextInputEditText
                             android:id="@+id/btcEditText"
+                            android:saveEnabled="false"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:imeOptions="flagNoPersonalizedLearning"
@@ -292,6 +419,7 @@
 
                         <com.google.android.material.textfield.TextInputEditText
                             android:id="@+id/fiatEditText"
+                            android:saveEnabled="false"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:imeOptions="flagNoPersonalizedLearning"

@@ -53,6 +53,16 @@ class SendViewModel : ViewModel() {
     /** #612: whole sats, never a Double. */
     private var amountSats: Long = 0L
     private var enteredAmountSats: Long = 0L
+    /** #763: remembered pre-Max amount in single-payment mode. */
+    private var preMaxAmountSats: Long? = null
+    /** #763: true once PSBT was exported, shared, copied or shown as QR. */
+    private var psbtExportedOrShared: Boolean = false
+    private val _draftRestoreChanges = MutableLiveData<List<DraftRestoreChange>>(emptyList())
+    internal val draftRestoreChanges: LiveData<List<DraftRestoreChange>> = _draftRestoreChanges
+    private var pendingDraftPinnedOutpoints: Set<String>? = null
+    private var pendingDraftFoldedFeeSats: Long? = null
+    private var pendingSingleOwnOldAddress: String? = null
+    private val pendingBatchOwnOldAddresses = HashMap<Long, Pair<String, String>>()
 
     /**
      * #612: set by tapping the available total, cleared by any edit of the
@@ -991,6 +1001,7 @@ class SendViewModel : ViewModel() {
         invalidateReviewedSnapshot()
         clearSmallChangeAcceptance()
         enteredAmountSats = sats
+        preMaxAmountSats = sats.takeIf { it > 0L }
         spendAll = false
         _spendAllSentSats.value = null
         prepareSpend()
@@ -1014,11 +1025,19 @@ class SendViewModel : ViewModel() {
     fun setSpendAll(displayedSats: Long) {
         invalidateReviewedSnapshot()
         clearSmallChangeAcceptance()
+        if (!spendAll) {
+            preMaxAmountSats = enteredAmountSats.takeIf { it > 0L }
+        }
         enteredAmountSats = displayedSats
         spendAll = true
         _spendAllSentSats.value = null
         prepareSpend()
     }
+
+    internal fun preMaxAmountSats(): Long? = preMaxAmountSats
+    internal fun enteredAmountSats(): Long = enteredAmountSats
+    internal fun markPsbtExportedOrShared() { psbtExportedOrShared = true }
+    internal fun dismissDraftRestoreSummary() { _draftRestoreChanges.value = emptyList() }
 
     internal fun isSpendAll(): Boolean = spendAll
 
@@ -1084,6 +1103,7 @@ class SendViewModel : ViewModel() {
         utxos.clear()
         utxos.addAll(visible)
         _utxoPool.value = visible
+        revalidatePendingDraftCoins()
         // #566: resume and every coin-set write come through here.
         // Close the review only when a reviewed input itself is gone
         // or frozen. A rebuild of the composer is not that.
@@ -1999,6 +2019,11 @@ class SendViewModel : ViewModel() {
                             )
                         }
                         warmOwnOutputScan(found.address)
+                        val oldRestoredAddr = pendingSingleOwnOldAddress
+                        pendingSingleOwnOldAddress = null
+                        if (oldRestoredAddr != null && oldRestoredAddr != found.address) {
+                            appendDraftRestoreChange(DraftRestoreChange.SingleDestinationSwapped)
+                        }
                         _destinationNotice.value = R.string.send_destination_fresh_confirmed
                     }
                     walk is FreshWalk.Found -> {
@@ -2547,7 +2572,7 @@ class SendViewModel : ViewModel() {
         val maxCeiling = transactionComposer.getComposedMaxFeeCeilingNoChangeSats() ?: Long.MAX_VALUE
         val changeType = transactionComposer.getComposedChangeAddressType()
         val offerChange = folded ?: change
-        val offer = SmallChange.evaluate(
+        val rawOffer = SmallChange.evaluate(
             changeSats = offerChange,
             changeType = changeType,
             feeRateSatPerVb = SmallChange.satPerVbFromPerKb(FeeUtil.getInstance().suggestedFee.defaultPerKB.toLong()),
@@ -2558,6 +2583,18 @@ class SendViewModel : ViewModel() {
             hasMaxPayment = hasMax,
             accepted = folded != null && acceptedFoldedFeeSats != null,
         )
+        val pendingFold = pendingDraftFoldedFeeSats
+        val offer = if (pendingFold != null) {
+            pendingDraftFoldedFeeSats = null
+            if (rawOffer != null && rawOffer.foldedFeeSats == pendingFold) {
+                rawOffer
+            } else {
+                acceptedFoldedFeeSats = null
+                rawOffer?.copy(accepted = false)
+            }
+        } else {
+            rawOffer
+        }
         _smallChangeOffer.postValue(offer)
     }
 
@@ -2573,6 +2610,13 @@ class SendViewModel : ViewModel() {
             hasMaxPayment = false,
             accepted = false,
         )
+        val pendingFold = pendingDraftFoldedFeeSats
+        if (pendingFold != null) {
+            pendingDraftFoldedFeeSats = null
+            if (offer == null || offer.foldedFeeSats != pendingFold) {
+                acceptedFoldedFeeSats = null
+            }
+        }
         _smallChangeOffer.postValue(offer)
         _balanceCheck.postValue(
             BatchBalanceCheck(
@@ -3167,6 +3211,10 @@ class SendViewModel : ViewModel() {
                             )
                         }
                         _batchState.value = nextState
+                        val oldBatchEntry = pendingBatchOwnOldAddresses.remove(rowId)
+                        if (oldBatchEntry != null && oldBatchEntry.first != walk.address) {
+                            appendDraftRestoreChange(DraftRestoreChange.PaymentAddressSwapped(oldBatchEntry.second))
+                        }
                         prepareSpend()
                     }
                     is FreshWalk.Exhausted -> {
@@ -3188,6 +3236,293 @@ class SendViewModel : ViewModel() {
         _batchState.value = current.copy(
             rows = current.rows.map { if (it.id == rowId) transform(it) else it }
         )
+    }
+
+    // =========================================================================
+    // #763: Session draft capture, restore with revalidation, and quick clear
+    // =========================================================================
+
+    private fun appendDraftRestoreChange(change: DraftRestoreChange) {
+        val current = _draftRestoreChanges.value.orEmpty()
+        if (change !in current) {
+            _draftRestoreChanges.value = current + change
+        }
+    }
+
+    private fun revalidatePendingDraftCoins() {
+        val pinned = pendingDraftPinnedOutpoints ?: return
+        pendingDraftPinnedOutpoints = null
+        when (DraftCoinRevalidation.evaluate(pinned, utxos) { UtxoMetaUtil.has(it) }) {
+            DraftCoinRevalidation.Outcome.NONE_PINNED -> Unit
+            DraftCoinRevalidation.Outcome.ALL_AVAILABLE -> {
+                _pinnedOutpoints.value = pinned
+            }
+            DraftCoinRevalidation.Outcome.SOME_UNAVAILABLE -> {
+                _pinnedOutpoints.value = emptySet()
+                appendDraftRestoreChange(DraftRestoreChange.SomeCoinsUnavailable)
+            }
+            DraftCoinRevalidation.Outcome.ALL_UNAVAILABLE -> {
+                _pinnedOutpoints.value = emptySet()
+                appendDraftRestoreChange(DraftRestoreChange.AllCoinsUnavailable)
+            }
+        }
+    }
+
+    internal fun captureDraft(
+        sourceCollectionId: String,
+        sourceCollectionName: String,
+        singleLabel: String,
+        feeChoice: DraftFeeChoice,
+    ): SendDraft {
+        val fromKey = currentSourcePubKey?.pubKey.orEmpty()
+        val fromLabel = currentSourcePubKey?.label.orEmpty()
+        val pinned = _pinnedOutpoints.value ?: emptySet()
+        return if (isBatchMode()) {
+            val rows = _batchState.value?.rows.orEmpty()
+            val payments = rows.map { r ->
+                val ownTarget = if (r.ownCollectionId != null && r.ownPubKey != null) {
+                    DraftOwnTarget(
+                        collectionId = r.ownCollectionId,
+                        collectionName = r.ownCollectionName,
+                        pubKey = r.ownPubKey,
+                        lastAddress = r.address.ifBlank { null },
+                    )
+                } else {
+                    null
+                }
+                DraftPayment(
+                    address = r.address,
+                    amountSats = r.amountSats,
+                    isMax = r.isMax,
+                    label = r.label,
+                    entrySource = r.entrySource,
+                    ownTarget = ownTarget,
+                    keptUsedAddress = r.keptUsedAddress,
+                    keptViaReentry = r.keptViaReentry,
+                )
+            }
+            SendDraft(
+                sourceCollectionId = sourceCollectionId,
+                sourceCollectionName = sourceCollectionName,
+                fromPubKey = fromKey,
+                fromPubLabel = fromLabel,
+                isBatchMode = true,
+                payments = payments,
+                feeChoice = feeChoice,
+                pinnedOutpoints = pinned,
+                acceptedFoldedFeeSats = acceptedFoldedFeeSats,
+                psbtExportedOrShared = psbtExportedOrShared,
+            )
+        } else {
+            val own = destination as? Destination.Own
+            val ownTarget = own?.let {
+                val colName = try {
+                    collectionRepository.findById(it.collectionId)?.collectionLabel
+                } catch (_: Exception) {
+                    null
+                }
+                DraftOwnTarget(
+                    collectionId = it.collectionId,
+                    collectionName = colName,
+                    pubKey = it.pubKey,
+                    lastAddress = it.freshAddress.ifBlank { null },
+                )
+            }
+            val singlePayment = DraftPayment(
+                address = address,
+                amountSats = if (spendAll) preMaxAmountSats else enteredAmountSats.takeIf { it > 0L },
+                isMax = spendAll,
+                label = singleLabel,
+                entrySource = if (own != null) BatchEntrySource.PICKED else BatchEntrySource.TYPED,
+                ownTarget = ownTarget,
+                keptUsedAddress = keptUsedAddress,
+            )
+            SendDraft(
+                sourceCollectionId = sourceCollectionId,
+                sourceCollectionName = sourceCollectionName,
+                fromPubKey = fromKey,
+                fromPubLabel = fromLabel,
+                isBatchMode = false,
+                payments = listOf(singlePayment),
+                feeChoice = feeChoice,
+                pinnedOutpoints = pinned,
+                acceptedFoldedFeeSats = acceptedFoldedFeeSats,
+                psbtExportedOrShared = psbtExportedOrShared,
+            )
+        }
+    }
+
+    /**
+     * #763: restore a session draft by replaying intent through normal validation.
+     * Always invalidates any reviewed snapshot first.
+     */
+    internal fun restoreDraft(draft: SendDraft) {
+        invalidateReviewedSnapshot()
+        job?.cancel()
+        ownDestinationJob?.cancel()
+        ownOutputWarmJob?.cancel()
+        ownOutputWarmJob = null
+        ownOutputWarmAddress = null
+        batchRowCheckJobs.values.forEach { it.cancel() }
+        batchRowCheckJobs.clear()
+        pendingSingleOwnOldAddress = null
+        pendingBatchOwnOldAddresses.clear()
+        _draftRestoreChanges.value = emptyList()
+        _reusedAddress.value = null
+        _autoSwapAdvisory.value = null
+        clearOwnFreshness()
+
+        psbtExportedOrShared = draft.psbtExportedOrShared
+        acceptedFoldedFeeSats = draft.acceptedFoldedFeeSats
+        pendingDraftFoldedFeeSats = draft.acceptedFoldedFeeSats
+
+        if (draft.pinnedOutpoints.isNotEmpty()) {
+            pendingDraftPinnedOutpoints = draft.pinnedOutpoints
+            if (lastRawUtxos.isNotEmpty()) {
+                revalidatePendingDraftCoins()
+            }
+        } else {
+            pendingDraftPinnedOutpoints = null
+            _pinnedOutpoints.value = emptySet()
+        }
+
+        if (draft.isBatchMode) {
+            address = ""
+            destination = Destination.External("")
+            enteredAmountSats = 0L
+            amountSats = 0L
+            preMaxAmountSats = null
+            spendAll = false
+            _spendAllSentSats.value = null
+            keptUsedAddress = null
+
+            val fromId = currentSourceCollectionId
+            val rows = draft.payments.mapIndexed { idx, p ->
+                val rowId = (idx + 1).toLong()
+                BatchPaymentRow(
+                    id = rowId,
+                    address = p.address,
+                    amountSats = p.amountSats,
+                    label = p.label,
+                    isMax = p.isMax,
+                    entrySource = p.entrySource,
+                    ownCollectionId = p.ownTarget?.collectionId,
+                    ownCollectionName = p.ownTarget?.collectionName,
+                    ownPubKey = p.ownTarget?.pubKey,
+                    sameCollectionAsFrom = (fromId != null && fromId == p.ownTarget?.collectionId),
+                    keptUsedAddress = p.keptUsedAddress,
+                    keptViaReentry = p.keptViaReentry,
+                )
+            }
+            _batchState.value = BatchSendState(
+                rows = rows,
+                nextRowId = (rows.size + 1).toLong(),
+            )
+            draft.payments.forEachIndexed { idx, p ->
+                val row = rows[idx]
+                val ownTarget = p.ownTarget
+                if (ownTarget != null && p.keptUsedAddress == null) {
+                    val col = try { collectionRepository.findById(ownTarget.collectionId) } catch (_: Exception) { null }
+                    val pub = col?.pubs?.firstOrNull { it.pubKey == ownTarget.pubKey }
+                    if (pub != null) {
+                        if (!ownTarget.lastAddress.isNullOrBlank()) {
+                            pendingBatchOwnOldAddresses[row.id] = ownTarget.lastAddress to row.displayName(idx + 1)
+                        }
+                        setBatchRowOwnDestination(row.id, ownTarget.collectionId, pub)
+                    } else if (p.address.isNotBlank()) {
+                        inspectBatchRowAddressAsync(row.id, p.address)
+                    }
+                } else if (p.address.isNotBlank()) {
+                    inspectBatchRowAddressAsync(row.id, p.address)
+                }
+            }
+            prepareSpend()
+        } else {
+            _batchState.value = BatchSendState()
+            _batchValidation.value = null
+            _batchMaxComputedSats.value = null
+            _batchStaleAdvisory.value = null
+
+            val payment = draft.payments.firstOrNull() ?: DraftPayment()
+            keptUsedAddress = payment.keptUsedAddress
+            preMaxAmountSats = payment.amountSats
+            spendAll = payment.isMax
+            _spendAllSentSats.value = null
+            enteredAmountSats = payment.amountSats ?: 0L
+            amountSats = enteredAmountSats
+
+            val ownTarget = payment.ownTarget
+            if (ownTarget != null && payment.keptUsedAddress == null) {
+                val col = try { collectionRepository.findById(ownTarget.collectionId) } catch (_: Exception) { null }
+                val pub = col?.pubs?.firstOrNull { it.pubKey == ownTarget.pubKey }
+                if (pub != null) {
+                    pendingSingleOwnOldAddress = ownTarget.lastAddress?.takeIf { it.isNotBlank() }
+                    setOwnDestination(ownTarget.collectionId, pub)
+                } else {
+                    setDestinationAddress(payment.address)
+                }
+            } else {
+                setDestinationAddress(payment.address)
+            }
+            // Restore Max & small-change acceptance after setDestinationAddress cleared acceptance.
+            if (payment.isMax) {
+                spendAll = true
+            }
+            acceptedFoldedFeeSats = draft.acceptedFoldedFeeSats
+            pendingDraftFoldedFeeSats = draft.acceptedFoldedFeeSats
+            prepareSpend()
+        }
+    }
+
+    /**
+     * #763: immediately clear the compose form, release all own-address
+     * reservations, drop any small-change fold or coin pins, and
+     * invalidate any reviewed snapshot.
+     */
+    internal fun clearComposeForm() {
+        invalidateReviewedSnapshot()
+        job?.cancel()
+        ownDestinationJob?.cancel()
+        recomposeJob?.cancel()
+        ownOutputWarmJob?.cancel()
+        ownOutputWarmJob = null
+        ownOutputWarmAddress = null
+        batchRowCheckJobs.values.forEach { it.cancel() }
+        batchRowCheckJobs.clear()
+
+        address = ""
+        destination = Destination.External("")
+        enteredAmountSats = 0L
+        amountSats = 0L
+        preMaxAmountSats = null
+        spendAll = false
+        _spendAllSentSats.value = null
+        keptUsedAddress = null
+        psbtExportedOrShared = false
+        destinationLabelDraft = null
+        _reusedAddress.value = null
+        _autoSwapAdvisory.value = null
+        clearOwnFreshness()
+
+        pendingDraftPinnedOutpoints = null
+        _pinnedOutpoints.value = emptySet()
+        _pinnedTotal.value = null
+
+        acceptedFoldedFeeSats = null
+        pendingDraftFoldedFeeSats = null
+        _smallChangeOffer.value = null
+        _balanceCheck.value = null
+
+        _batchState.value = BatchSendState()
+        _batchValidation.value = null
+        _batchMaxComputedSats.value = null
+        _batchStaleAdvisory.value = null
+
+        pendingSingleOwnOldAddress = null
+        pendingBatchOwnOldAddresses.clear()
+        _draftRestoreChanges.value = emptyList()
+
+        prepareSpend()
     }
 
     private fun prepareBatchSpend(): Boolean {

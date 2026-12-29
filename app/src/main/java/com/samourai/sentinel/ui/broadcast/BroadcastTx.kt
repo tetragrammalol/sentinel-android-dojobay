@@ -30,6 +30,7 @@ import com.samourai.sentinel.data.repository.LabelRepository
 import com.samourai.sentinel.databinding.LayoutBroadcastBottomSheetBinding
 import com.samourai.sentinel.ui.SentinelActivity
 import com.samourai.sentinel.ui.collectionDetails.send.PendingDestinationLabel
+import com.samourai.sentinel.ui.collectionDetails.send.SendDraftStore
 import com.samourai.sentinel.ui.utils.AndroidUtil
 import com.samourai.sentinel.ui.utils.PermissionResult
 import com.samourai.sentinel.ui.utils.permissionResultOf
@@ -231,6 +232,8 @@ class BroadcastTx : SentinelActivity() {
                         PendingDestinationLabel.commitOnBroadcast(
                             outputScripts, dataBaseScope, labelRepository,
                         )
+                        // #763: a broadcast from Sentinel clears the cached Send draft.
+                        SendDraftStore.clearOnBroadcast()
                         val bottomSheet = SuccessfulBottomSheet.newInstance("Broadcast Successful", hash)
                         bottomSheet.show(supportFragmentManager, bottomSheet.tag)
                         binding.hexTextView.text = ""

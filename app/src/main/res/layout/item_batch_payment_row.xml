@@ -72,6 +72,7 @@
 
         <com.google.android.material.textfield.TextInputEditText
             android:id="@+id/batchRowAddress"
+            android:saveEnabled="false"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:fontFamily="@font/roboto_mono"
@@ -105,6 +106,7 @@
 
             <com.google.android.material.textfield.TextInputEditText
                 android:id="@+id/batchRowAmount"
+                android:saveEnabled="false"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:imeOptions="flagNoPersonalizedLearning"
@@ -123,6 +125,7 @@
 
             <com.google.android.material.textfield.TextInputEditText
                 android:id="@+id/batchRowFiat"
+                android:saveEnabled="false"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:imeOptions="flagNoPersonalizedLearning"
@@ -162,6 +165,7 @@
 
         <com.google.android.material.textfield.TextInputEditText
             android:id="@+id/batchRowLabel"
+            android:saveEnabled="false"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:ellipsize="end"

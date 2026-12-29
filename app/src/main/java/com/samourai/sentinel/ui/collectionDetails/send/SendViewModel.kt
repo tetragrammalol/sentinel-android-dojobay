@@ -1117,6 +1117,102 @@ class SendViewModel : ViewModel() {
      * would then crash. Nothing is published in that case.
      */
     fun makeTx(): Boolean {
+        val request = beginSnapshot(asynchronous = false) ?: return false
+        return publishSnapshot(request, encodeSnapshot(request.live, request.params))
+    }
+
+    internal enum class SnapshotResult {
+        BUILT,
+        REFUSED,
+        STALE,
+    }
+
+    private class SnapshotRequest(
+        val live: PSBT?,
+        val params: NetworkParameters?,
+        val address: String,
+        val destination: Destination,
+        val label: PendingDestinationLabel.Entry?,
+        val offer: Lazy<ReviewedOffer?>,
+    ) {
+        var inputPoolChanged = false
+        var inputPool: List<Utxo> = emptyList()
+        var inputBlocked: (Utxo) -> Boolean = { UtxoMetaUtil.has(it) }
+    }
+
+    private class EncodedSnapshot(
+        val raw: ByteArray? = null,
+        val copy: ByteArray? = null,
+        val outpoints: Set<String> = emptySet(),
+        val hex: String = "",
+        val error: PsbtSnapshotError? = null,
+    )
+
+    /**
+     * #685: a review whose bytes are being read off the main thread.
+     * It is dropped by everything that drops a published review.
+     * Rebuilding the composer for an unrelated coin or a resume does
+     * not drop a review (#566), even though it bumps [spendGeneration].
+     */
+    private var pendingSnapshot: SnapshotRequest? = null
+
+    /**
+     * #685: take the same snapshot as [makeTx], reading and encoding
+     * the PSBT captured now on [Dispatchers.Default]. Only the main
+     * thread publishes it, and only while this request is still current.
+     */
+    internal suspend fun makeTxAsync(): SnapshotResult {
+        val request = beginSnapshot(asynchronous = true) ?: return SnapshotResult.REFUSED
+        pendingSnapshot = request
+        try {
+            val encoded = withContext(Dispatchers.Default) {
+                encodeSnapshot(request.live, request.params)
+            }
+            return withContext(Dispatchers.Main.immediate) {
+                if (pendingSnapshot !== request) {
+                    SnapshotResult.STALE
+                } else if (address != request.address || destination != request.destination) {
+                    pendingSnapshot = null
+                    SnapshotResult.STALE
+                } else if (SentinelState.getNetworkParam() != request.params) {
+                    pendingSnapshot = null
+                    snapshotError = PsbtSnapshotError.UNUSABLE
+                    SnapshotResult.REFUSED
+                } else {
+                    pendingSnapshot = null
+                    if (request.inputPoolChanged && encoded.error == null) {
+                        val resolution = CoinSelection.resolve(
+                            encoded.outpoints,
+                            request.inputPool,
+                            request.inputBlocked,
+                        )
+                        val missing = resolution is CoinSelection.Resolution.Missing &&
+                            !isSyncInFlight(SyncStateBus.syncState.value ?: SyncState.Idle)
+                        if (missing || resolution is CoinSelection.Resolution.Blocked) {
+                            clearReviewedPsbt()
+                            _freshReview.value = R.string.send_review_inputs_changed
+                            return@withContext SnapshotResult.STALE
+                        }
+                    }
+                    if (publishSnapshot(request, encoded)) {
+                        if (reviewedPsbt == null) SnapshotResult.STALE else SnapshotResult.BUILT
+                    } else {
+                        SnapshotResult.REFUSED
+                    }
+                }
+            }
+        } finally {
+            if (pendingSnapshot === request) pendingSnapshot = null
+        }
+    }
+
+    /** #685: the screen went away before its snapshot was published. */
+    internal fun cancelPendingSnapshot() {
+        pendingSnapshot = null
+    }
+
+    private fun beginSnapshot(asynchronous: Boolean): SnapshotRequest? {
+        pendingSnapshot = null
         snapshotError = null
         // #729: a new compose replaces whatever label the last review
         // armed; the draft is single-use either way.
@@ -1125,10 +1221,26 @@ class SendViewModel : ViewModel() {
         destinationLabelDraft = null
         if (job?.isActive == true || _validSpend.value != true) {
             snapshotError = PsbtSnapshotError.REBUILD_IN_FLIGHT
-            return false
+            return null
         }
         val params = SentinelState.getNetworkParam()
         val live = transactionComposer.getPSBT()
+        // #729: the label rides only if it is for the very address this
+        // review pays; it is written when a broadcast pays it.
+        val pendingLabel = labelDraft?.takeIf { it.address == address }
+        val request = SnapshotRequest(
+            live = live,
+            params = params,
+            address = address,
+            destination = destination,
+            label = pendingLabel,
+            offer = lazy { reviewedOffer() },
+        )
+        if (asynchronous) request.offer.value
+        return request
+    }
+
+    private fun encodeSnapshot(live: PSBT?, params: NetworkParameters?): EncodedSnapshot {
         val raw = try {
             live?.toBytes()
         } catch (e: CancellationException) {
@@ -1138,8 +1250,7 @@ class SendViewModel : ViewModel() {
             null
         }
         if (params == null || PsbtFileExport.refusal(raw, params) != null || raw == null) {
-            snapshotError = PsbtSnapshotError.UNUSABLE
-            return false
+            return EncodedSnapshot(error = PsbtSnapshotError.UNUSABLE)
         }
         val parsed = try {
             PSBT.fromBytes(raw, params)
@@ -1147,13 +1258,11 @@ class SendViewModel : ViewModel() {
             throw e
         } catch (t: Exception) {
             Timber.e(t, "PSBT bytes did not parse")
-            snapshotError = PsbtSnapshotError.UNUSABLE
-            return false
+            return EncodedSnapshot(error = PsbtSnapshotError.UNUSABLE)
         }
         val inputs = parsed.transaction?.inputs.orEmpty()
         if (!parsed.isParseOK || inputs.isEmpty()) {
-            snapshotError = PsbtSnapshotError.UNUSABLE
-            return false
+            return EncodedSnapshot(error = PsbtSnapshotError.UNUSABLE)
         }
         // Same "txid:vout" key the coin picker stores, taken from the
         // parsed bytes so a later edit of the live PSBT cannot move them.
@@ -1166,17 +1275,31 @@ class SendViewModel : ViewModel() {
             throw e
         } catch (t: Exception) {
             Timber.e(t, "PSBT inputs were not usable")
-            snapshotError = PsbtSnapshotError.UNUSABLE
-            return false
+            return EncodedSnapshot(error = PsbtSnapshotError.UNUSABLE)
         }
         if (outpoints.size != inputs.size) {
-            snapshotError = PsbtSnapshotError.UNUSABLE
+            return EncodedSnapshot(error = PsbtSnapshotError.UNUSABLE)
+        }
+        return EncodedSnapshot(
+            raw = raw,
+            copy = raw.copyOf(),
+            outpoints = outpoints,
+            hex = Hex.toHexString(raw),
+        )
+    }
+
+    private fun publishSnapshot(
+        request: SnapshotRequest,
+        encoded: EncodedSnapshot,
+    ): Boolean {
+        val raw = encoded.raw
+        val copy = encoded.copy
+        if (encoded.error != null || raw == null || copy == null) {
+            snapshotError = encoded.error ?: PsbtSnapshotError.UNUSABLE
             return false
         }
-        // #729: the label rides only if it is for the very address this
-        // review pays; it is written when a broadcast pays it.
-        val pendingLabel = labelDraft?.takeIf { it.address == address }
-        reviewedPsbt = ReviewedPsbt(raw.copyOf(), outpoints, address, pendingLabel, reviewedOffer())
+        val pendingLabel = request.label
+        reviewedPsbt = ReviewedPsbt(copy, encoded.outpoints, request.address, pendingLabel, request.offer.value)
         // #873: a composed PSBT ends the pre-compose swap advisory.
         _autoSwapAdvisory.value = null
         // #730: the review's offer state starts from the phase the
@@ -1186,7 +1309,7 @@ class SendViewModel : ViewModel() {
         lastOfferSequence = null
         onInboundStates(inbound.states.value)
         if (pendingLabel != null) PendingDestinationLabel.arm(this, pendingLabel)
-        _psbt.value = Hex.toHexString(raw)
+        _psbt.value = encoded.hex
         return true
     }
 
@@ -1532,6 +1655,7 @@ class SendViewModel : ViewModel() {
      * Each share file in [shareCacheDir] is deleted with it.
      */
     fun clearReviewedPsbt() {
+        pendingSnapshot = null
         // #729: a closed review leaves no label behind.
         PendingDestinationLabel.disarm(this)
         reviewedPsbt = null
@@ -1551,7 +1675,7 @@ class SendViewModel : ViewModel() {
      * nothing reviewed can be exported after the form moved.
      */
     private fun invalidateReviewedSnapshot() {
-        if (reviewedPsbt == null) return
+        if (reviewedPsbt == null && pendingSnapshot == null) return
         clearReviewedPsbt()
         _freshReview.value = R.string.send_review_edited
     }
@@ -1575,6 +1699,11 @@ class SendViewModel : ViewModel() {
         raw: List<Utxo>,
         isBlocked: (Utxo) -> Boolean,
     ): Int? {
+        pendingSnapshot?.let {
+            it.inputPoolChanged = true
+            it.inputPool = raw
+            it.inputBlocked = isBlocked
+        }
         val reviewed = reviewedPsbt ?: return null
         val resolution = CoinSelection.resolve(reviewed.outpoints, raw, isBlocked)
         if (resolution is CoinSelection.Resolution.Missing) {
@@ -2001,7 +2130,18 @@ class SendViewModel : ViewModel() {
             job?.join()
             withContext(Dispatchers.Main) {
                 if (reviewedPsbt !== snapshot) return@withContext
-                val composed = _validSpend.value == true && makeTx()
+                val result = if (_validSpend.value == true) {
+                    makeTxAsync()
+                } else {
+                    SnapshotResult.REFUSED
+                }
+                // The review closed, or the user edited the form, while
+                // the new snapshot was read. Do not restore an old form.
+                if (result == SnapshotResult.STALE) return@withContext
+                if (result == SnapshotResult.REFUSED && reviewedPsbt !== snapshot) {
+                    return@withContext
+                }
+                val composed = result == SnapshotResult.BUILT
                 if (!composed) {
                     // makeTx refuses before replacing the snapshot, so
                     // the reviewed bytes are still the ones the user
@@ -2129,7 +2269,7 @@ class SendViewModel : ViewModel() {
                     // address replaces the used one in To, with a short
                     // advisory. A composed PSBT is never touched: the review
                     // keeps its own non-blocking warning.
-                    found != null && found.address != record.address && reviewedPsbt == null &&
+                    found != null && found.address != record.address && reviewedPsbt == null && pendingSnapshot == null &&
                         found.address !in OwnAddressReservations.heldByOthers(ownAddressClaim) ->
                         autoSwapUsedOwnDestination(record, found, label)
                     else -> _destinationFreshness.value =
@@ -2149,7 +2289,7 @@ class SendViewModel : ViewModel() {
      * [prepareSpend] re-reads the form against the new destination.
      */
     private fun autoSwapUsedOwnDestination(record: OwnWalkRecord, found: FreshWalk.Found, label: String) {
-        if (reviewedPsbt != null) return
+        if (reviewedPsbt != null || pendingSnapshot != null) return
         destination = Destination.Own(record.collectionId, record.pub.pubKey, found.address, true)
         address = found.address
         destinationWalkedIndex = found.index

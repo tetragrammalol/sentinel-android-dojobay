@@ -65,14 +65,17 @@ class ScreenLatchTest {
         // back into a second unguarded transform.
         assertEquals(1, occurrences(send, "composeBtn.setOnClickListener"))
         assertTrue(send.contains("if (!unsignedScreen.tryOpen()) return@setOnClickListener"))
-        assertTrue(send.contains("if (!viewModel.makeTx())"))
+        assertTrue(send.contains("viewModel.makeTxAsync()"))
+        assertTrue(send.contains("SendViewModel.SnapshotResult.REFUSED ->"))
         // Closes: the compose that produced no PSBT, Back while the
         // review is still being built (#706), a QR that failed to build, and the open review.
-        assertEquals(4, occurrences(send, "unsignedScreen.tryClose()"))
+        // #685: also released when the view goes away before its snapshot is ready.
+        assertEquals(5, occurrences(send, "unsignedScreen.tryClose()"))
         assertTrue(send.contains("private fun closeUnsignedScreen()"))
         // Toolbar close, system Back, and a reviewed input that was
         // spent or frozen. Not the definition, which is `closeUnsignedScreen() {`.
-        assertEquals(3, occurrences(send, "closeUnsignedScreen()\n"))
+        // #685: plus a stale or failed background snapshot, which returns to the form.
+        assertEquals(5, occurrences(send, "closeUnsignedScreen()\n"))
         assertTrue(send.contains("TransitionManager.endTransitions(sceneRoot)"))
 
         assertTrue(send.contains("if (!broadcastScreen.tryOpen()) return@setOnClickListener"))

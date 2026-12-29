@@ -66,7 +66,8 @@ class PsbtFileExportSourceTest {
 
         val make = vm.substringAfter("fun makeTx(): Boolean {").substringBefore("fun getPsbtBytes()")
         assertTrue(make.contains("transactionComposer.getPSBT()"))
-        assertTrue(make.contains("_psbt.value = Hex.toHexString(raw)"))
+        assertTrue(make.contains("hex = Hex.toHexString(raw)"))
+        assertTrue(make.contains("_psbt.value = encoded.hex"))
         assertTrue(make.contains("PsbtFileExport.refusal"))
         assertTrue(make.contains("job?.isActive == true"))
         assertFalse(make.contains("postValue"))

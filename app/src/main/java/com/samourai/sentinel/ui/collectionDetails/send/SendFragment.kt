@@ -29,6 +29,7 @@ import androidx.core.content.FileProvider
 import androidx.core.widget.addTextChangedListener
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewModelScope
 import androidx.transition.TransitionManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -140,6 +141,9 @@ class SendFragment : Fragment() {
     private var reviewPending = false
     private var diagramLanded = false
     private var qrLanded = false
+    private var snapshotPending = false
+    private var snapshotAttempt = 0
+    private var snapshotJob: Job? = null
     private val exportMenu = ScreenLatch()
 
     // #350: the shared scan-gate state, the #247/#248 shape - payload and
@@ -172,6 +176,15 @@ class SendFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        if (snapshotPending) {
+            snapshotPending = false
+            snapshotAttempt++
+            snapshotJob?.cancel()
+            snapshotJob = null
+            viewModel.cancelPendingSnapshot()
+            viewModel.endComposeTap()
+            unsignedScreen.tryClose()
+        }
         cancelQr()
         reviewPending = false
         activity?.window?.releaseHideUntrustedOverlays(this)
@@ -567,27 +580,53 @@ class SendFragment : Fragment() {
         viewModel.setDestinationLabel(
             fragmentSpendBinding.destinationLabelEditText.text?.toString().orEmpty()
         )
-        if (!viewModel.makeTx()) {
-            unsignedScreen.tryClose()
-            when (viewModel.takeSnapshotError()) {
-                SendViewModel.PsbtSnapshotError.REBUILD_IN_FLIGHT ->
-                    // #702: a round in flight is the likelier reason
-                    // a rebuild is owed - say that, not "rebuilding".
-                    if (SyncRoundSignal.isRoundInFlight) {
-                        toast(R.string.send_syncing_input_note)
-                    } else {
-                        toast(R.string.send_psbt_rebuilding)
-                    }
-                SendViewModel.PsbtSnapshotError.UNUSABLE ->
-                    toast(R.string.send_psbt_unusable)
-                null -> Unit
+        // #685: capture the current transaction now and read it in the
+        // background. A cancelled tap must not close a later tap's review.
+        val attempt = ++snapshotAttempt
+        snapshotPending = true
+        val launched = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Main.immediate) {
+            val result = try {
+                viewModel.makeTxAsync()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (attempt == snapshotAttempt && _fragmentSpendBinding != null) {
+                    snapshotPending = false
+                    if (reviewPending) closeUnsignedScreen()
+                }
+                throw e
             }
-            // #685: no review opens - the bar comes down here.
-            reviewPending = false
-            viewModel.endComposeTap()
-            return
+            if (attempt != snapshotAttempt || _fragmentSpendBinding == null) return@launch
+            snapshotPending = false
+            snapshotJob = null
+            when (result) {
+                SendViewModel.SnapshotResult.BUILT ->
+                    if (reviewPending) viewModel.buildTxDiagram()
+                SendViewModel.SnapshotResult.STALE ->
+                    if (reviewPending) closeUnsignedScreen()
+                SendViewModel.SnapshotResult.REFUSED -> {
+                    if (!reviewPending) return@launch
+                    unsignedScreen.tryClose()
+                    when (viewModel.takeSnapshotError()) {
+                        SendViewModel.PsbtSnapshotError.REBUILD_IN_FLIGHT ->
+                            // #702: a round in flight is the likelier reason
+                            // a rebuild is owed - say that, not "rebuilding".
+                            if (SyncRoundSignal.isRoundInFlight) {
+                                toast(R.string.send_syncing_input_note)
+                            } else {
+                                toast(R.string.send_psbt_rebuilding)
+                            }
+                        SendViewModel.PsbtSnapshotError.UNUSABLE ->
+                            toast(R.string.send_psbt_unusable)
+                        null -> Unit
+                    }
+                    // #685: no review opens - the bar comes down here.
+                    reviewPending = false
+                    viewModel.endComposeTap()
+                }
+            }
         }
-        viewModel.buildTxDiagram()
+        if (snapshotPending && attempt == snapshotAttempt) snapshotJob = launched
     }
 
     /**
@@ -1104,6 +1143,13 @@ class SendFragment : Fragment() {
         // compose - nothing is on screen to transform away from.
         if (reviewPending) {
             reviewPending = false
+            if (snapshotPending) {
+                snapshotPending = false
+                snapshotAttempt++
+                snapshotJob?.cancel()
+                snapshotJob = null
+                viewModel.cancelPendingSnapshot()
+            }
             cancelQr()
             viewModel.endComposeTap()
             viewModel.clearReviewedPsbt()
@@ -2120,9 +2166,11 @@ class SendFragment : Fragment() {
      * paint a PSBT other than the one the review holds.
      */
     private var qrJob: Job? = null
+    private var qrGeneration = 0
 
     /** #706/#785: cancel the QR build and reset the whole QR card. */
     private fun cancelQr() {
+        qrGeneration++
         qrJob?.cancel()
         qrJob = null
         val sheet = _fragmentSpendBinding?.fragmentBroadcastTx ?: return
@@ -2143,13 +2191,17 @@ class SendFragment : Fragment() {
      * address or txid and cannot be matched to the chain, so the
      * line stays honest in every mode.
      */
-    private fun showPsbtFingerprint(binding: FragmentSpendBinding, bytes: ByteArray?) {
+    private fun showPsbtFingerprint(
+        binding: FragmentSpendBinding,
+        bytes: ByteArray?,
+        prepared: String? = null,
+    ) {
         val line = binding.fragmentBroadcastTx.psbtFingerprintLine
         if (bytes == null) {
             clearPsbtFingerprintLine()
             return
         }
-        val text = psbtFingerprint(bytes) ?: ""
+        val text = prepared ?: psbtFingerprint(bytes) ?: ""
         line.text = text
         // TalkBack says what the line is, then the value - the bare
         // text would read as six stray hex characters.
@@ -2220,6 +2272,7 @@ class SendFragment : Fragment() {
         // that closes or cancels a review lands here too.
         clearPsbtFingerprintLine()
         if (uri.isEmpty()) return
+        val generation = qrGeneration
         qrJob = viewModel.viewModelScope.launch(Dispatchers.Default) {
             // #706: the decode runs here; the frame encode is off the
             // main thread inside URQRView.
@@ -2239,11 +2292,14 @@ class SendFragment : Fragment() {
                     null
                 }
             }
+            // #685: prepare the view's text and fingerprint off the main thread.
+            val prepared = ur?.let { com.invertedx.hummingbird.URQRView.prepareContent(it) }
+            val fingerprint = if (ur != null) psbtFingerprint(bytes) ?: "" else ""
             withContext(Dispatchers.Main) {
                 val binding = _fragmentSpendBinding ?: return@withContext
                 // A review that moved on while this build ran is not ours
                 // to draw.
-                if (!isReviewedPsbt(bytes)) return@withContext
+                if (generation != qrGeneration || !isReviewedPsbt(bytes)) return@withContext
                 if (ur == null) {
                     Timber.e("QR: the reviewed PSBT did not decode")
                     failReview()
@@ -2252,21 +2308,21 @@ class SendFragment : Fragment() {
                 // #711: the fingerprint of the bytes this QR encodes
                 // - the same verified snapshot the review exports.
                 // Paint only once the QR itself is going to draw.
-                showPsbtFingerprint(binding, bytes)
+                showPsbtFingerprint(binding, bytes, fingerprint)
                 val qr = binding.fragmentBroadcastTx.psbtQRCode
                 // The review opens once the frames of THIS snapshot land.
                 qr.setOnFramesReadyListener {
-                    if (reviewPending && isReviewedPsbt(bytes)) {
+                    if (generation == qrGeneration && reviewPending && isReviewedPsbt(bytes)) {
                         qrLanded = true
                         openReviewWhenReady()
                     }
                 }
                 qr.setOnFramesFailedListener { failure ->
-                    onQrFrameFailure(bytes, failure)
+                    if (generation == qrGeneration) onQrFrameFailure(bytes, failure)
                 }
                 qr.maxFragmentLength = 40
                 qr.fps = 5
-                qr.setContent(ur)
+                qr.setContent(ur, prepared!!)
             }
         }
     }

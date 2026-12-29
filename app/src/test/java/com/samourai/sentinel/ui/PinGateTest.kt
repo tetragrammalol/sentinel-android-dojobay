@@ -45,7 +45,8 @@ class PinGateTest {
         assertTrue(offenders.joinToString("\n"), offenders.isEmpty())
         assertTrue(pairedFlagCount("app/src/main/java/com/samourai/sentinel/ui/EntryActivity.kt") >= 1)
         assertTrue(pairedFlagCount("app/src/main/java/com/samourai/sentinel/ui/SentinelActivity.kt") >= 1)
-        assertTrue(pairedFlagCount("app/src/main/java/com/samourai/sentinel/ui/settings/NetworkActivity.kt") >= 1)
+        // #223: the confirmed switch, with its relaunch flags, moved to NetworkSwitchFlow.kt.
+        assertTrue(pairedFlagCount("app/src/main/java/com/samourai/sentinel/ui/settings/NetworkSwitchFlow.kt") >= 1)
         assertTrue(pairedFlagCount("app/src/main/java/com/samourai/sentinel/ui/settings/SettingsActivity.kt") >= 1)
         assertTrue(pairedFlagCount("app/src/main/java/com/samourai/sentinel/ui/settings/ImportBackUpActivity.kt") >= 2)
         assertTrue(pairedFlagCount("app/src/main/java/com/samourai/sentinel/ui/settings/MainSettingsFragment.kt") >= 1)

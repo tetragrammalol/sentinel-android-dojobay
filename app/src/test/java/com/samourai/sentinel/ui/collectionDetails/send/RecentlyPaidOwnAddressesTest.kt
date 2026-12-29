@@ -254,16 +254,18 @@ class RecentlyPaidOwnAddressesTest {
             wipeIoEnd > wipeIo && wipeLaunch > wipeIoEnd && wipeResets[1] in (wipeIoEnd + 1) until wipeLaunch,
         )
 
+        // #223: the confirmed switch moved to NetworkSwitchFlow.kt, shared
+        // with the Dojo setup sheet's failure page.
         val switch = functionBody(
-            source("com/samourai/sentinel/ui/settings/NetworkActivity.kt"),
-            "performNetworkSwitch",
+            source("com/samourai/sentinel/ui/settings/NetworkSwitchFlow.kt"),
+            "applyConfirmedNetworkSwitch",
         )
         assertTrue("performNetworkSwitch calls reset()", "RecentlyPaidOwnAddresses.reset()" in switch)
 
         val allowed = setOf(
             "com/samourai/sentinel/ui/collectionDetails/send/RecentlyPaidOwnAddresses.kt",
             "com/samourai/sentinel/ui/settings/MainSettingsFragment.kt",
-            "com/samourai/sentinel/ui/settings/NetworkActivity.kt",
+            "com/samourai/sentinel/ui/settings/NetworkSwitchFlow.kt",
         )
         val offenders = root().walkTopDown()
             .filter { it.isFile && it.extension == "kt" }

@@ -2372,28 +2372,151 @@ class SendFragment : Fragment() {
     }
 
     private fun isReducedMotion(): Boolean = try {
-        val scale = android.provider.Settings.Global.getFloat(
-            requireContext().contentResolver,
+        val resolver = requireContext().contentResolver
+        val animator = android.provider.Settings.Global.getFloat(
+            resolver,
             android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
             1f,
         )
-        scale == 0f
+        val transition = android.provider.Settings.Global.getFloat(
+            resolver,
+            android.provider.Settings.Global.TRANSITION_ANIMATION_SCALE,
+            1f,
+        )
+        animator == 0f || transition == 0f
     } catch (_: Exception) {
         false
     }
 
-    private fun playBatchTransition(durationMs: Long) {
-        val root = _fragmentSpendBinding?.fragmentComposeTx?.composeTxRoot ?: return
-        val reduced = isReducedMotion()
-        val transition = if (reduced) {
-            androidx.transition.Fade().apply { duration = 100L }
-        } else {
-            androidx.transition.AutoTransition().apply {
-                duration = durationMs
-                interpolator = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
+    private val batchMotionEase = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
+    private val batchMotionAnimators = mutableListOf<android.animation.ValueAnimator>()
+    private var batchMotionGeneration = 0
+    private var renderedBatchRowIds: List<Long> = emptyList()
+    private var pendingBatchKeyboardRowId: Long? = null
+    private var lockedBatchScrollY: Int? = null
+
+    /** Stop running motion where it is, so the next change continues from the current positions. */
+    private fun stopBatchMotionInPlace() {
+        batchMotionGeneration++
+        val running = batchMotionAnimators.toList()
+        batchMotionAnimators.clear()
+        running.forEach { it.cancel() }
+    }
+
+    private fun lockBatchScroll() {
+        val scroll = _fragmentSpendBinding?.fragmentComposeTx?.composeTxRoot ?: return
+        lockedBatchScrollY = scroll.scrollY
+    }
+
+    private fun restoreBatchScroll() {
+        val scroll = _fragmentSpendBinding?.fragmentComposeTx?.composeTxRoot ?: return
+        val y = lockedBatchScrollY ?: return
+        if (scroll.scrollY != y) scroll.scrollTo(0, y)
+    }
+
+    private fun animateHeight(
+        view: View,
+        from: Int,
+        to: Int,
+        fromAlpha: Float,
+        toAlpha: Float,
+        durationMs: Long,
+        onEnd: (() -> Unit)? = null,
+    ) {
+        val generation = batchMotionGeneration
+        view.layoutParams = view.layoutParams.apply { height = from }
+        view.alpha = fromAlpha
+        val anim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            interpolator = batchMotionEase
+            addUpdateListener {
+                val t = it.animatedFraction
+                view.layoutParams = view.layoutParams.apply {
+                    height = (from + (to - from) * t).toInt().coerceAtLeast(0)
+                }
+                view.alpha = fromAlpha + (toAlpha - fromAlpha) * t
+                restoreBatchScroll()
             }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                private var cancelled = false
+                override fun onAnimationCancel(animation: android.animation.Animator) {
+                    cancelled = true
+                }
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    batchMotionAnimators.remove(animation as? android.animation.ValueAnimator)
+                    if (cancelled || generation != batchMotionGeneration) return
+                    if (to > 0) {
+                        view.layoutParams = view.layoutParams.apply {
+                            height = ViewGroup.LayoutParams.WRAP_CONTENT
+                        }
+                        view.alpha = 1f
+                    }
+                    restoreBatchScroll()
+                    onEnd?.invoke()
+                }
+            })
         }
-        androidx.transition.TransitionManager.beginDelayedTransition(root, transition)
+        batchMotionAnimators += anim
+        anim.start()
+    }
+
+    private fun measuredWrapHeight(view: View): Int {
+        val parentWidth = (view.parent as? View)?.width?.takeIf { it > 0 }
+            ?: view.width.takeIf { it > 0 }
+            ?: resources.displayMetrics.widthPixels
+        view.measure(
+            View.MeasureSpec.makeMeasureSpec(parentWidth, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        return view.measuredHeight.coerceAtLeast(1)
+    }
+
+    private fun expandBatchView(view: View, durationMs: Long, onEnd: (() -> Unit)? = null) {
+        if (isReducedMotion()) {
+            view.layoutParams = view.layoutParams.apply { height = ViewGroup.LayoutParams.WRAP_CONTENT }
+            view.alpha = 0f
+            view.animate().alpha(1f).setDuration(100L).withEndAction { onEnd?.invoke() }.start()
+            return
+        }
+        val start = if (view.height in 1 until measuredWrapHeight(view)) view.height else 0
+        view.visibility = View.VISIBLE
+        view.post {
+            val target = measuredWrapHeight(view)
+            val from = if (view.height > 0 && view.layoutParams.height != ViewGroup.LayoutParams.WRAP_CONTENT) view.height else start
+            animateHeight(view, from, target, view.alpha.coerceIn(0f, 1f).let { if (from == 0) 0f else it }, 1f, durationMs, onEnd)
+        }
+    }
+
+    private fun collapseBatchView(view: View, durationMs: Long, onEnd: (() -> Unit)? = null) {
+        if (isReducedMotion()) {
+            view.animate().alpha(0f).setDuration(100L).withEndAction {
+                onEnd?.invoke()
+                view.alpha = 1f
+                view.layoutParams = view.layoutParams.apply { height = ViewGroup.LayoutParams.WRAP_CONTENT }
+            }.start()
+            return
+        }
+        val start = view.height.coerceAtLeast(1)
+        animateHeight(view, start, 0, view.alpha, 0f, durationMs, onEnd)
+    }
+
+    private fun showKeyboardAfterMotion(rowId: Long, delayMs: Long) {
+        val generation = batchMotionGeneration
+        val host = _fragmentSpendBinding?.root ?: return
+        host.postDelayed({
+            if (generation != batchMotionGeneration || _fragmentSpendBinding == null) return@postDelayed
+            val container = fragmentSpendBinding.fragmentComposeTx.batchPaymentsList
+            for (i in 0 until container.childCount) {
+                val child = container.getChildAt(i)
+                if (child.tag as? Long != rowId) continue
+                val edit = child.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowAddress)
+                edit.requestFocus()
+                val imm = requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+                imm?.showSoftInput(edit, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                restoreBatchScroll()
+                break
+            }
+        }, delayMs)
     }
 
     private fun renderBatchSendState(state: BatchSendState) {
@@ -2401,13 +2524,60 @@ class SendFragment : Fragment() {
         val compose = binding.fragmentComposeTx
         val batchMode = state.isBatchMode
 
-        if (batchMode != lastRenderedBatchMode) {
-            playBatchTransition(if (batchMode) 350L else 250L)
+        val modeChanged = batchMode != lastRenderedBatchMode
+        val reduced = isReducedMotion()
+        if (modeChanged) {
+            stopBatchMotionInPlace()
+            lockBatchScroll()
+            if (batchMode) {
+                // Entering batch: Payment 1 stays, Payment 2 expands below it over 350 ms.
+                val addressArea = binding.addressAreaContainer
+                if (reduced) {
+                    addressArea.visibility = View.GONE
+                    compose.batchSectionContainer.visibility = View.VISIBLE
+                    compose.batchSectionContainer.alpha = 0f
+                    compose.batchSectionContainer.animate().alpha(1f).setDuration(100L).start()
+                } else {
+                    collapseBatchView(addressArea, 350L) {
+                        addressArea.visibility = View.GONE
+                        addressArea.alpha = 1f
+                        addressArea.layoutParams = addressArea.layoutParams.apply {
+                            height = ViewGroup.LayoutParams.WRAP_CONTENT
+                        }
+                    }
+                    compose.batchSectionContainer.visibility = View.VISIBLE
+                }
+            } else {
+                // Returning to one payment reverses the 350 ms transition by collapsing the batch rows.
+                val section = compose.batchSectionContainer
+                val restoreSingle = {
+                    section.visibility = View.GONE
+                    section.alpha = 1f
+                    section.layoutParams = section.layoutParams.apply { height = ViewGroup.LayoutParams.WRAP_CONTENT }
+                    binding.addressAreaContainer.visibility = View.VISIBLE
+                    binding.addressAreaContainer.alpha = 1f
+                    renderedBatchRowIds = emptyList()
+                    restoreBatchScroll()
+                }
+                if (section.visibility == View.VISIBLE) {
+                    collapseBatchView(section, 350L, restoreSingle)
+                    if (reduced) {
+                        binding.addressAreaContainer.visibility = View.VISIBLE
+                        binding.addressAreaContainer.alpha = 0f
+                        binding.addressAreaContainer.animate().alpha(1f).setDuration(100L).start()
+                    } else {
+                        binding.addressAreaContainer.visibility = View.VISIBLE
+                        expandBatchView(binding.addressAreaContainer, 350L)
+                    }
+                } else {
+                    restoreSingle()
+                }
+            }
             lastRenderedBatchMode = batchMode
+        } else {
+            binding.addressAreaContainer.visibility = if (batchMode) View.GONE else View.VISIBLE
+            compose.batchSectionContainer.visibility = if (batchMode) View.VISIBLE else View.GONE
         }
-
-        binding.addressAreaContainer.visibility = if (batchMode) View.GONE else View.VISIBLE
-        compose.batchSectionContainer.visibility = if (batchMode) View.VISIBLE else View.GONE
         if (!batchMode) return
 
         compose.batchAddPaymentBtn.isEnabled = state.canAddPayment
@@ -2424,11 +2594,25 @@ class SendFragment : Fragment() {
                 existingById[id] = child
             }
             val wantedIds = state.rows.map { it.id }.toSet()
+            val previousIds = renderedBatchRowIds
+            val addedIds = state.rows.map { it.id }.filter { it !in previousIds }
+            val removedIds = previousIds.filter { it !in wantedIds }
+            val structural = addedIds.isNotEmpty() || removedIds.isNotEmpty()
+            if (structural && !modeChanged) {
+                stopBatchMotionInPlace()
+                lockBatchScroll()
+            }
             for (i in container.childCount - 1 downTo 0) {
                 val child = container.getChildAt(i)
                 val id = child.tag as? Long
                 if (id == null || id !in wantedIds) {
-                    container.removeViewAt(i)
+                    if (id != null && id in removedIds && !modeChanged && child.height > 0) {
+                        collapseBatchView(child, 250L) {
+                            (child.parent as? ViewGroup)?.removeView(child)
+                        }
+                    } else {
+                        container.removeViewAt(i)
+                    }
                 }
             }
 
@@ -2443,6 +2627,7 @@ class SendFragment : Fragment() {
                     val aEdit = v.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowAddress)
                     val amtEdit = v.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowAmount)
                     val lblEdit = v.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowLabel)
+                    val fiatEdit = v.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowFiat)
                     aEdit.addTextChangedListener(object : android.text.TextWatcher {
                         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
                         override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -2481,6 +2666,21 @@ class SendFragment : Fragment() {
                             }
                         }
                     }
+                    fiatEdit.addTextChangedListener(object : android.text.TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                        override fun afterTextChanged(s: android.text.Editable?) {
+                            if (renderingBatchRows || !fiatEdit.hasFocus()) return
+                            val rid = v.tag as? Long ?: return
+                            val text = s?.toString()?.trim().orEmpty()
+                            if (text == "••••••") return
+                            val parsed = parseBatchFiatToSatsOrNull(text)
+                            val cur = viewModel.batchState.value?.rows?.firstOrNull { it.id == rid }
+                            if (cur != null && (parsed != cur.amountSats || cur.isMax)) {
+                                viewModel.setBatchRowAmount(rid, parsed)
+                            }
+                        }
+                    })
                     lblEdit.addTextChangedListener(object : android.text.TextWatcher {
                         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
                         override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -2496,7 +2696,23 @@ class SendFragment : Fragment() {
                     })
                 }
                 if (itemView.parent == null) {
+                    val isNewRow = row.id in addedIds
+                    val expandNewBeforeAttach = isNewRow && !(modeChanged && idx == 0)
+                    if (expandNewBeforeAttach && !isReducedMotion()) {
+                        itemView.layoutParams = itemView.layoutParams.apply { height = 0 }
+                        itemView.alpha = 0f
+                    }
                     container.addView(itemView, idx.coerceAtMost(container.childCount))
+                    val expandNew = isNewRow && !(modeChanged && idx == 0)
+                    if (expandNew) {
+                        // A new row expands over 350 ms. Undo restores a removed row over 250 ms.
+                        val undoRestore = !modeChanged && (
+                            row.address.isNotBlank() || row.amountSats != null || row.label.isNotBlank() || row.isMax
+                        )
+                        val ms = if (undoRestore) 250L else 350L
+                        expandBatchView(itemView, ms)
+                        if (row.address.isBlank()) pendingBatchKeyboardRowId = row.id
+                    }
                 } else {
                     val curIdx = container.indexOfChild(itemView)
                     if (curIdx != idx) {
@@ -2513,6 +2729,8 @@ class SendFragment : Fragment() {
                 val addrEdit = itemView.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowAddress)
                 val ownInfo = itemView.findViewById<TextView>(R.id.batchRowOwnInfo)
                 val amountEdit = itemView.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowAmount)
+                val fiatLayout = itemView.findViewById<com.google.android.material.textfield.TextInputLayout>(R.id.batchRowFiatLayout)
+                val fiatEdit = itemView.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowFiat)
                 val maxBtn = itemView.findViewById<com.google.android.material.button.MaterialButton>(R.id.batchRowMaxBtn)
                 val maxNote = itemView.findViewById<TextView>(R.id.batchRowMaxNote)
                 val labelEdit = itemView.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowLabel)
@@ -2542,7 +2760,6 @@ class SendFragment : Fragment() {
                 }
 
                 removeBtn.setOnClickListener {
-                    playBatchTransition(250L)
                     val undo = viewModel.removeBatchPayment(row.id)
                     if (undo != null) {
                         com.google.android.material.snackbar.Snackbar.make(
@@ -2550,7 +2767,6 @@ class SendFragment : Fragment() {
                             getString(R.string.send_batch_removed_snackbar, row.displayName(oneBased)),
                             com.google.android.material.snackbar.Snackbar.LENGTH_LONG,
                         ).setAction(R.string.send_batch_undo) {
-                            playBatchTransition(250L)
                             viewModel.undoRemoveBatchPayment(undo)
                         }.show()
                     }
@@ -2591,6 +2807,29 @@ class SendFragment : Fragment() {
                     if (amountEdit.text?.toString().orEmpty() != formattedAmount) {
                         amountEdit.setText(formattedAmount)
                     }
+                }
+
+                val showFiat = prefsUtil.fiatDisabled != true
+                fiatLayout.visibility = if (showFiat) View.VISIBLE else View.GONE
+                if (showFiat) {
+                    val currency = rate.currency.ifBlank {
+                        exchangeRateRepository.getRateLive().value?.currency.orEmpty()
+                    }
+                    if (currency.isNotBlank()) fiatLayout.hint = currency
+                    val fiatText = when {
+                        street && effectiveSats != null -> "••••••"
+                        effectiveSats != null && rate.rate > 0L ->
+                            java.text.DecimalFormat.getNumberInstance().format(
+                                SatsAmount.satsToFiat(effectiveSats, rate.rate)
+                            )
+                        else -> ""
+                    }
+                    if (!fiatEdit.hasFocus() || row.isMax || street) {
+                        if (fiatEdit.text?.toString().orEmpty() != fiatText) {
+                            fiatEdit.setText(fiatText)
+                        }
+                    }
+                    fiatEdit.isEnabled = !street
                 }
 
                 maxBtn.isSelected = row.isMax
@@ -2673,6 +2912,14 @@ class SendFragment : Fragment() {
         } finally {
             renderingBatchRows = false
         }
+        renderedBatchRowIds = state.rows.map { it.id }
+        val focusId = pendingBatchKeyboardRowId
+        if (focusId != null) {
+            pendingBatchKeyboardRowId = null
+            val delay = if (isReducedMotion()) 100L else 350L
+            showKeyboardAfterMotion(focusId, delay)
+        }
+        compose.batchPaymentsList.post { restoreBatchScroll() }
     }
 
     private fun renderBatchValidation(summary: BatchValidationSummary?) {
@@ -2874,6 +3121,15 @@ class SendFragment : Fragment() {
 
     private fun formatSatsCompact(sats: Long): String =
         NumberFormat.getIntegerInstance(Locale.US).format(sats) + " sats"
+
+    private fun parseBatchFiatToSatsOrNull(text: String): Long? {
+        if (text.isEmpty() || rate.rate <= 0L) return null
+        val format = java.text.NumberFormat.getNumberInstance()
+        val symbols = (format as java.text.DecimalFormat).decimalFormatSymbols
+        val plain = SatsAmount.normalizeFiat(text, symbols) ?: return null
+        if (plain.isEmpty()) return null
+        return SatsAmount.fiatToSats(plain, rate.rate)?.takeIf { it > 0L }
+    }
 
     private fun parseBtcToSatsOrNull(text: String): Long? {
         if (text.isEmpty()) return null

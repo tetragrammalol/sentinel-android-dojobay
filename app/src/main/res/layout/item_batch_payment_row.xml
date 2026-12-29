@@ -113,6 +113,24 @@
                 android:textSize="14sp" />
         </com.google.android.material.textfield.TextInputLayout>
 
+        <com.google.android.material.textfield.TextInputLayout
+            android:id="@+id/batchRowFiatLayout"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
+            android:hint="USD">
+
+            <com.google.android.material.textfield.TextInputEditText
+                android:id="@+id/batchRowFiat"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:imeOptions="flagNoPersonalizedLearning"
+                android:inputType="numberDecimal"
+                android:maxLength="32"
+                android:textSize="14sp" />
+        </com.google.android.material.textfield.TextInputLayout>
+
         <com.google.android.material.button.MaterialButton
             android:id="@+id/batchRowMaxBtn"
             style="@style/Widget.MaterialComponents.Button.OutlinedButton"

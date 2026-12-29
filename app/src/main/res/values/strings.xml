@@ -929,4 +929,30 @@
     <string name="send_computing" translatable="false">Calculating…</string>
     <!-- #706: the same note from the Compose tap until the review opens. -->
     <string name="send_composing_tap" translatable="false">Composing…</string>
-    </resources>
+    <!-- #649: receive address browser -->
+    <string name="receive_browser_title">Receive addresses</string>
+    <string name="receive_browser_menu">Receive addresses</string>
+    <string name="receive_browser_counter">Stored receive index: %1$d</string>
+    <string name="receive_browser_used">Used</string>
+    <string name="receive_browser_fresh">Fresh</string>
+    <string name="receive_browser_not_confirmed">Not confirmed</string>
+    <string name="receive_browser_unavailable">Unavailable</string>
+    <string name="receive_browser_used_history">Seen in synced history</string>
+    <string name="receive_browser_used_label">Marked as handed out by an address label</string>
+    <string name="receive_browser_used_recent">Paid by a recent broadcast</string>
+    <string name="receive_browser_below_counter">Below the stored receive index</string>
+    <string name="receive_browser_label">Label: %1$s</string>
+    <string name="receive_browser_load_more">Load more addresses</string>
+    <string name="receive_browser_no_pub">This collection has no key that can receive on this network.</string>
+    <string name="receive_browser_advisory">Sentinel couldn\'t confirm which addresses are unused yet: %1$s. Addresses below stay visible, and you can still copy or share them.</string>
+    <string name="receive_browser_reason_syncing">%1$s is syncing now</string>
+    <string name="receive_browser_reason_failed">the last sync of %1$s failed</string>
+    <string name="receive_browser_reason_incomplete">the last sync of %1$s did not read all of its history</string>
+    <string name="receive_browser_reason_not_synced">%1$s has not synced since the app started</string>
+    <string name="receive_browser_reason_changed">%1$s synced again and an address may have been used since</string>
+    <string name="receive_browser_read_failed">Sentinel couldn\'t read the synced history for this collection</string>
+    <string name="receive_browser_copied">Address copied to clipboard</string>
+    <string name="receive_browser_options">Address options</string>
+    <string name="receive_browser_copy">Copy address</string>
+    <string name="receive_browser_share">Share address</string>
+</resources>

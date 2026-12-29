@@ -976,6 +976,174 @@ class MultiOutputComposeTest {
         assertEquals(0, unknown[1].size)
     }
 
+    // ---- #722 step 3: change and output-shuffle rules ----
+
+    private fun changeTypeOf(done: Composed, from: Wallet): String {
+        for (type in listOf("P2PKH", "P2SH", "P2WPKH")) {
+            val script = scriptFromXpub(from, chain = 1, index = CHANGE_INDEX, changeType = type)
+            if (done.tx.outputs.any { it.scriptBytes.contentEquals(script) }) return type
+        }
+        return "none"
+    }
+
+    @Test
+    fun changeAlwaysUsesTheSendingCollectionsOwnAddressType() {
+        val params = SentinelState.getNetworkParam()!!
+        val bip44 = Wallet(params, purpose = 44)
+        val bip49 = Wallet(params, purpose = 49)
+        val bip84 = Wallet(params, purpose = 84)
+        val pool = { from: Wallet -> listOf(from.funded(2_000_000L, 0)) }
+        // Every payee type, alone and mixed in a batch.
+        val mixes = listOf(
+            listOf(P2PKH), listOf(P2SH), listOf(P2WPKH), listOf(P2WSH), listOf(P2TR),
+            listOf(P2PKH, P2SH, P2TR), listOf(P2TR, P2WSH, P2PKH, P2SH),
+        )
+        for ((from, own) in listOf(bip44 to "P2PKH", bip49 to "P2SH", bip84 to "P2WPKH")) {
+            for (mix in mixes) {
+                val payments = mix.mapIndexed { i, a -> pay(a, 20_000L + i) }
+                val done = composeBatch(composer(from), payments, pool(from))
+                assertEquals("$own collection paying $mix", payments.size + 1, done.tx.outputs.size)
+                assertEquals("$own collection paying $mix", own, changeTypeOf(done, from))
+            }
+        }
+    }
+
+    @Test
+    fun aSinglePostmixPaymentStillSendsChangeInThePaymentType() {
+        val pool = listOf(postmix.funded(1_000_000L, 0))
+        for ((address, own) in listOf(P2PKH to "P2PKH", P2SH to "P2SH", P2WPKH to "P2WPKH", P2TR to "P2WPKH")) {
+            val done = composeBatch(composer(postmix), listOf(pay(address, 50_000L)), pool)
+            assertEquals(address, own, changeTypeOf(done, postmix))
+        }
+    }
+
+    @Test
+    fun changeIsRederivableFromTheAccountKeyAfterTheShuffle() {
+        val params = SentinelState.getNetworkParam()!!
+        val bip49 = Wallet(params, purpose = 49).also { it.pub.fingerPrint = it.masterFingerprint }
+        val payments = listOf(pay(bip49.receiveAddress(2), 30_000L), pay(P2TR, 40_000L), pay(P2PKH, 50_000L))
+        val positions = HashSet<Int>()
+        repeat(40) {
+            val done = composeBatch(composer(bip49), payments, listOf(bip49.funded(1_000_000L, 0)))
+            // Find the one output that carries a derivation, then re-derive
+            // the key from the account xpub at the path written there.
+            val labelled = done.outputMaps.indices.filter { derivationEntries(done.outputMaps[it]).isNotEmpty() }
+            assertEquals(1, labelled.size)
+            val pos = labelled.single()
+            positions.add(pos)
+            val entry = derivationEntries(done.outputMaps[pos]).single()
+            val path = parseBip32Derivation(entry.value)
+            assertEquals(1, path.chain)
+            assertEquals(CHANGE_INDEX, path.index)
+            assertEquals(49, path.purpose)
+            assertArrayEquals(Hex.decode(bip49.masterFingerprint), path.fingerprint)
+            val rederived = scriptFromXpub(bip49, chain = path.chain, index = path.index, changeType = "P2SH")
+            assertArrayEquals("change script re-derived at the written path", rederived, done.tx.outputs[pos].scriptBytes)
+            assertArrayEquals(pubFromXpub(bip49, path.chain, path.index), entry.keyData)
+            // The own receive address payment is not the change.
+            val ownScript = scriptOf(bip49.receiveAddress(2))
+            assertFalse(ownScript.contentEquals(rederived))
+        }
+        assertTrue("change landed in more than one position", positions.size > 1)
+    }
+
+    @Test
+    fun aPaymentToOurOwnChangeAddressIsRefusedRatherThanMarkedChange() {
+        val params = SentinelState.getNetworkParam()!!
+        val hd = HD_Account(params, wallet.zpub, "", 0)
+        val ownChange = SegwitAddress(hd.getChain(1).getAddressAt(CHANGE_INDEX).ecKey.pubKey, params).bech32AsString
+        val pool = listOf(wallet.funded(1_000_000L, 0))
+        assertEquals(
+            "refused ChangeIsDestinationException: Change address is the destination",
+            batch(listOf(pay(P2TR, 30_000L), pay(ownChange, 40_000L)), pool)
+        )
+    }
+
+    @Test
+    fun aBatchIsCappedAtTenOutputsCountingChange() {
+        val pool = listOf(wallet.funded(5_000_000L, 0))
+        val tooMany = "refused ComposeException: A transaction can have at most 10 outputs, counting change"
+        fun pays(n: Int) = (0 until n).map { pay(wallet.receiveAddress(10 + it), 20_000L + it) }
+
+        // Nine payments plus change: ten outputs, allowed.
+        val nine = composeBatch(composer(), pays(9), pool)
+        assertEquals(10, nine.tx.outputs.size)
+        // Ten payments plus change: eleven outputs, refused.
+        assertEquals(tooMany, batch(pays(10), pool))
+        // Eleven payments: refused whatever the change.
+        assertEquals(tooMany, batch(pays(11), pool))
+        assertEquals(tooMany, batch(pays(10) + listOf(payRest(wallet.receiveAddress(40))), pool))
+
+        // Ten payments with no change: ten outputs, allowed. A spend-all
+        // tenth payment, and an exact fill.
+        val tenRest = composeBatch(composer(), pays(9) + listOf(payRest(wallet.receiveAddress(40))), pool)
+        assertEquals(10, tenRest.tx.outputs.size)
+        assertTrue(tenRest.tx.outputs.none { it.scriptBytes.contentEquals(wallet.changeScript) })
+        // #797: one P2WPKH input, ten P2WPKH outputs, no change: 79 + 310 = 389 vB
+        val exactPool = listOf(wallet.funded(pays(10).sumOf { it.amountSats } + 389L, 0))
+        val exact = composeBatch(composer(), pays(10), exactPool)
+        assertEquals(10, exact.tx.outputs.size)
+        assertEquals(389L, exact.fee)
+        // One sat more leaves change, which would be the eleventh output.
+        assertEquals(tooMany, batch(pays(10), listOf(wallet.funded(pays(10).sumOf { it.amountSats } + 100_000L, 0))))
+    }
+
+    @Test
+    fun aPostmixBatchRefusesLegacyAndNestedPayees() {
+        val pool = listOf(postmix.funded(2_000_000L, 0))
+        val refused =
+            "refused ComposeException: A Postmix batch cannot pay a legacy (1...) or nested SegWit (3...) address"
+        assertEquals(refused, batch(listOf(pay(P2WPKH, 30_000L), pay(P2PKH, 40_000L)), pool, from = postmix))
+        assertEquals(refused, batch(listOf(pay(P2SH, 30_000L), pay(P2TR, 40_000L)), pool, from = postmix))
+        assertEquals(refused, batch(listOf(pay(P2WPKH, 30_000L), payRest(P2SH)), pool, from = postmix))
+        // A single Postmix payment to a legacy or nested address is unchanged.
+        for (address in listOf(P2PKH, P2SH)) {
+            val done = composeBatch(composer(postmix), listOf(pay(address, 50_000L)), pool)
+            assertEquals(2, done.tx.outputs.size)
+        }
+        // A Postmix batch of native SegWit and Taproot payees is allowed,
+        // and its change is native SegWit.
+        val ok = composeBatch(
+            composer(postmix),
+            listOf(pay(P2WPKH, 30_000L), pay(P2TR, 40_000L), pay(P2WSH, 50_000L)),
+            pool
+        )
+        assertEquals(4, ok.tx.outputs.size)
+        assertEquals("P2WPKH", changeTypeOf(ok, postmix))
+        // Other collections are not affected by the Postmix rule.
+        val deposit = composeBatch(composer(), listOf(pay(P2PKH, 30_000L), pay(P2SH, 40_000L)), listOf(wallet.funded(2_000_000L, 0)))
+        assertEquals(3, deposit.tx.outputs.size)
+    }
+
+    @Test
+    fun aSendMaxPaymentInABatchTakesTheSelectedCoinsMinusTheOtherPaymentsAndTheFee() {
+        // Pinned coins: the max payee gets exactly the selected total minus
+        // the fixed payments minus the no-change fee.
+        val pinned = listOf(wallet.funded(300_000L, 0), wallet.funded(150_000L, 1))
+        val composer = composer()
+        val done = composeBatch(
+            composer,
+            listOf(pay(P2TR, 100_000L), pay(P2SH, 50_000L), payRest(P2WPKH)),
+            pinned,
+            explicit = true
+        )
+        // #797: two P2WPKH inputs 148, outputs 43 + 32 + 31, no change
+        assertEquals(254L, done.fee)
+        assertEquals(3, done.tx.outputs.size)
+        assertEquals(450_000L - 150_000L - 254L, valueTo(done, P2WPKH))
+        assertEquals(100_000L, valueTo(done, P2TR))
+        assertEquals(50_000L, valueTo(done, P2SH))
+        // Nothing left over for the max payee beyond dust is refused clearly.
+        assertEquals(
+            "refused ComposeException: Amount after fee is dust",
+            batch(listOf(pay(P2TR, 449_500L), payRest(P2WPKH)), pinned, explicit = true)
+        )
+        assertEquals(
+            "refused ComposeException: Only one payment can spend the rest",
+            batch(listOf(payRest(P2TR), pay(P2SH, 1_000L), payRest(P2WPKH)), pinned, explicit = true)
+        )
+    }
+
     // ---- helpers ----
 
     private fun scriptOf(address: String): ByteArray = TransactionComposer.outputScriptFor(address)

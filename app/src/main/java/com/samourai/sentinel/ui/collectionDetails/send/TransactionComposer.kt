@@ -331,6 +331,24 @@ class TransactionComposer {
             // standard output.
             val paymentScripts = payments.map { outputScriptFor(it.address) }
             checkPayments(payments, paymentScripts, fixedTotal, bDust.toLong())
+            // #722: a batch can never fit in MAX_BATCH_OUTPUTS outputs once
+            // it has more payments than that, whatever the change. A batch
+            // of exactly that many payments is checked once change is known.
+            if (payments.size > MAX_BATCH_OUTPUTS) {
+                throw tooManyOutputs()
+            }
+            // #722 / #775: interim safety net. A Postmix batch that pays a
+            // P2PKH or P2SH address can send its change back as that type,
+            // and Dojo only watches the Postmix key as native SegWit, so
+            // that change would not be tracked. A single Postmix payment
+            // keeps its existing behaviour.
+            if (accountIdx1 == POSTMIX_ACCOUNT_INDEX && payments.size > 1 &&
+                payments.any { isLegacyOrNested(it.address) }
+            ) {
+                throw ComposeException(
+                    "A Postmix batch cannot pay a legacy (1...) or nested SegWit (3...) address"
+                )
+            }
             val changeAddressForFee = getNextChangeAddress(accountIdx1, changeTypeForPayments(payments))
             val changeScriptForFee = changeAddressForFee?.takeIf { it.isNotEmpty() }
                 ?.let { outputScriptFor(it) }
@@ -516,6 +534,10 @@ class TransactionComposer {
             }
             if (change < bDust.toLong() && change != 0L) {
                 throw ComposeException("Change is dust 2")
+            }
+            // #722: at most MAX_BATCH_OUTPUTS outputs, counting change.
+            if (payments.size + (if (change > 0L) 1 else 0) > MAX_BATCH_OUTPUTS) {
+                throw tooManyOutputs()
             }
             val changeAddress = changeAddressForFee
                 ?: throw ComposeException("Change address is invalid");
@@ -932,10 +954,10 @@ class TransactionComposer {
                 var changeAddress = ""
                 changeECKey = address?.ecKey
                 val segwitAddress = SegwitAddress(ecKey?.pubKey, SentinelState.getNetworkParam())
-                if (accountIdx == 2147483646L && toAddrType == "P2SH") {
+                if (accountIdx == POSTMIX_ACCOUNT_INDEX && toAddrType == "P2SH") {
                     changeAddress = segwitAddress.address.toString()
                 }
-                else if (accountIdx == 2147483646L && toAddrType == "P2PKH") {
+                else if (accountIdx == POSTMIX_ACCOUNT_INDEX && toAddrType == "P2PKH") {
                     changeAddress = address!!.address.toString()
                 }
                 else {
@@ -1039,6 +1061,23 @@ class TransactionComposer {
                 }
             }
         }
+
+        /**
+         * #722: the most outputs one batch may have, counting change.
+         * Hardware signers list about this many outputs on their summary.
+         */
+        internal const val MAX_BATCH_OUTPUTS = 10
+
+        /** The hardened account index of the Postmix account. */
+        internal const val POSTMIX_ACCOUNT_INDEX = 2147483646L
+
+        private fun tooManyOutputs(): ComposeException = ComposeException(
+            "A transaction can have at most $MAX_BATCH_OUTPUTS outputs, counting change"
+        )
+
+        /** True for a P2PKH (1...) or P2SH (3...) address. */
+        internal fun isLegacyOrNested(address: String): Boolean =
+            paymentScriptType(address).let { it == "P2PKH" || it == "P2SH" }
 
         /** 21 million BTC in sats. */
         internal const val MAX_MONEY_SATS = 2_100_000_000_000_000L

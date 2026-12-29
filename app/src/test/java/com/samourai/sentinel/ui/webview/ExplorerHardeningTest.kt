@@ -15,9 +15,9 @@ class ExplorerHardeningTest {
 
     private val web = source("app/src/main/java/com/samourai/sentinel/ui/webview/ExplorerWebViewActivity.kt")
 
+    /** The body of load(), up to and including its first loadUrl call. */
     private fun load(): String = web.substringAfter("private fun load() {")
-        .substringBefore("binding.webView.loadUrl(url)")
-        .let { if (it.contains("pageView.loadUrl(url)")) it.substringBefore("pageView.loadUrl(url)") else it }
+        .substringBefore("pageView.loadUrl(url)") + "pageView.loadUrl(url)"
 
     @Test
     fun `content and file access are off before the first load`() {
@@ -27,7 +27,7 @@ class ExplorerHardeningTest {
         val first = load.indexOf("loadUrl(")
         assertTrue("allowFileAccess is not turned off in load()", file >= 0)
         assertTrue("allowContentAccess is not turned off in load()", content >= 0)
-        assertTrue(first > file && first > content)
+        assertTrue("the first load comes after the flags", first >= 0 && first > file && first > content)
         assertFalse(web.contains("allowFileAccess = true"))
         assertFalse(web.contains("allowContentAccess = true"))
     }

@@ -228,8 +228,8 @@ class ExplorerOnionGateTest {
             "app/src/main/java/com/samourai/sentinel/ui/webview/ExplorerWebViewActivity.kt",
             "src/main/java/com/samourai/sentinel/ui/webview/ExplorerWebViewActivity.kt",
         )
-        val client = web.substringAfter("binding.webView.webViewClient = object : WebViewClient()")
-            .substringBefore("binding.webView.webChromeClient")
+        val client = web.substringAfter("pageView.webViewClient = object : WebViewClient()")
+            .substringBefore("pageView.webChromeClient")
         assertTrue(client.contains("shouldOverrideUrlLoading"))
         assertTrue(client.contains("shouldInterceptRequest"))
         assertTrue(client.contains("followupFor(request)"))

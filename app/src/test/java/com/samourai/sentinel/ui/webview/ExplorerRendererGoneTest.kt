@@ -8,8 +8,12 @@ import android.webkit.WebView
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
 import com.samourai.sentinel.R
+import com.samourai.sentinel.api.ApiService
 import com.samourai.sentinel.core.access.AccessFactory
+import com.samourai.sentinel.data.db.SentinelCollectionStore
+import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.test.LiveActivities
+import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.dojo.PayNymPage
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import org.junit.After
@@ -55,6 +59,10 @@ class ExplorerRendererGoneTest {
                     single { access }
                     single { PrefsUtil(app) }
                     single { ExplorerRepository() }
+                    single { CollectionRepository() }
+                    single { SentinelCollectionStore() }
+                    single { DojoUtility() }
+                    single { ApiService() }
                 }
             )
         }
@@ -128,10 +136,13 @@ class ExplorerRendererGoneTest {
     }
 
     @Test
-    fun `the client returns true from onRenderProcessGone`() {
-        val a = openExplorer()
-        val client = shadowOf(a.web()).webViewClient
-        val method = client.javaClass.methods.firstOrNull { it.name == "onRenderProcessGone" }
-        assertTrue("onRenderProcessGone is not overridden", method != null && method.declaringClass != android.webkit.WebViewClient::class.java)
+    fun `the client overrides onRenderProcessGone and returns true`() {
+        val web = sequenceOf(
+            java.io.File("app/src/main/java/com/samourai/sentinel/ui/webview/ExplorerWebViewActivity.kt"),
+            java.io.File("src/main/java/com/samourai/sentinel/ui/webview/ExplorerWebViewActivity.kt"),
+        ).first { it.isFile }.readText()
+        val handler = web.substringAfter("override fun onRenderProcessGone(").substringBefore("\n            }")
+        assertTrue(web.contains("override fun onRenderProcessGone("))
+        assertTrue(handler.contains("return true"))
     }
 }

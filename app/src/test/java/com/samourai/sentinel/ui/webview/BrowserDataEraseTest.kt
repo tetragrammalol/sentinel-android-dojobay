@@ -63,7 +63,7 @@ class BrowserDataEraseTest {
         CookieManager.getInstance().setCookie("http://example.onion", "seen=1")
         prefs.pinEnabled = true
         erase { BrowserData.clearForErase(app, app.noBackupFilesDir) }
-        assertFalse(prefs.pinEnabled)
+        assertTrue(prefs.pinEnabled != true)
         assertNull(CookieManager.getInstance().getCookie("http://example.onion"))
         assertTrue(BrowserData.isClearPending(app.noBackupFilesDir))
     }
@@ -72,7 +72,7 @@ class BrowserDataEraseTest {
     fun `a browser data failure does not stop the wallet erase`() {
         prefs.pinEnabled = true
         erase { throw IllegalStateException("synthetic") }
-        assertFalse(prefs.pinEnabled)
+        assertTrue(prefs.pinEnabled != true)
     }
 
     @Test

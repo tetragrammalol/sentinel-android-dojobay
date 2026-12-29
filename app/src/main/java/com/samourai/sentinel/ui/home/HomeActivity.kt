@@ -143,6 +143,7 @@ class HomeActivity : SentinelActivity() {
         ) { _, _ ->
             supportFragmentManager.clearFragmentResult(REQUEST_KEY_DOJO_SETUP)
             onDojoSetupFinished()
+            renderNoDojoCard()
         }
 
         binding.toolbarIcon.setOnClickListener {
@@ -167,6 +168,33 @@ class HomeActivity : SentinelActivity() {
         // (onDojoSetupFinished) or on the first resume after a
         // finished setup (restores), gated on notificationPromptDone.
         setUp()
+
+        // #223: the "No Dojo connected" card follows sheet changes, so it
+        // comes back when the setup sheet or a first-run choice closes.
+        supportFragmentManager.registerFragmentLifecycleCallbacks(
+            object : androidx.fragment.app.FragmentManager.FragmentLifecycleCallbacks() {
+                override fun onFragmentViewDestroyed(
+                    fm: androidx.fragment.app.FragmentManager,
+                    f: androidx.fragment.app.Fragment,
+                ) {
+                    if (f is DojoConfigureBottomSheet || f is ConfirmBottomSheet) {
+                        binding.root.post { renderNoDojoCard() }
+                    }
+                }
+
+                override fun onFragmentStarted(
+                    fm: androidx.fragment.app.FragmentManager,
+                    f: androidx.fragment.app.Fragment,
+                ) {
+                    if (f is DojoConfigureBottomSheet || f is ConfirmBottomSheet) {
+                        renderNoDojoCard()
+                    }
+                }
+            },
+            false,
+        )
+        binding.noDojoCardConnect.setOnClickListener { showDojoSetUpBottomSheet() }
+        renderNoDojoCard()
 
         setUpCollectionList()
 
@@ -558,6 +586,7 @@ class HomeActivity : SentinelActivity() {
 
     override fun onAdmittedResume() {
         super.onAdmittedResume()
+        renderNoDojoCard()
         // #787: the lock cleared the rows. Put the in-memory list back
         // once the session is open again. It was not written empty.
         if (walletSurfaceOpen()) {
@@ -710,6 +739,47 @@ class HomeActivity : SentinelActivity() {
             showDojoSetUpBottomSheet()
         }
     }
+
+    /**
+     * #223: shows or hides the quiet "No Dojo connected" card. It is not
+     * a dialog and blocks nothing. Shown only while no Dojo is paired,
+     * after setup has started, and never while the first-run choice, the
+     * network choice or the Dojo setup sheet is up, or while the session
+     * is locked.
+     */
+    private fun renderNoDojoCard() {
+        if (isFinishing || isDestroyed) return
+        val fm = supportFragmentManager
+        val firstRunPending = prefsUtil.firstRun == true &&
+            AppUtil.getInstance(applicationContext).isSideLoaded
+        val show = noDojoCardVisible(
+            dojoPaired = !prefsUtil.apiEndPoint.isNullOrEmpty(),
+            setupStarted = !firstRunPending,
+            setupSheetShowing = fm.findFragmentByTag(TAG_FIRST_RUN_RESTORE_SHEET) != null ||
+                fm.findFragmentByTag(TAG_FIRST_RUN_NETWORK_SHEET) != null ||
+                fm.findFragmentByTag(TAG_DOJO_SETUP) != null,
+            sessionUnlocked = sessionIsUnlocked() && walletSurfaceOpen(),
+        )
+        binding.noDojoCard.visibility = if (show) View.VISIBLE else View.GONE
+        // The card sits under the app bar, over the top of the list and
+        // the welcome text; pad them so nothing is covered.
+        val card = binding.noDojoCard
+        val applyPad = {
+            val pad = if (show) card.height + card.marginTopPx() else 0
+            binding.swipeRefreshCollection.setPadding(
+                binding.swipeRefreshCollection.paddingLeft, pad,
+                binding.swipeRefreshCollection.paddingRight, binding.swipeRefreshCollection.paddingBottom,
+            )
+            binding.welcomeMessage.setPadding(
+                binding.welcomeMessage.paddingLeft, pad,
+                binding.welcomeMessage.paddingRight, binding.welcomeMessage.paddingBottom,
+            )
+        }
+        if (show && card.height == 0) card.post { applyPad() } else applyPad()
+    }
+
+    private fun View.marginTopPx(): Int =
+        (layoutParams as? ViewGroup.MarginLayoutParams)?.topMargin ?: 0
 
     private fun showDojoSetUpBottomSheet() {
         // #220: the restored sheet is already in the FragmentManager.
@@ -1211,3 +1281,15 @@ class HomeActivity : SentinelActivity() {
         const val REQUEST_KEY_DOJO_SETUP = "home_dojo_setup_result"
     }
 }
+
+/**
+ * #223: whether Home shows the "No Dojo connected" card. [setupSheetShowing]
+ * covers the first-run restore choice, the first-run network choice and the
+ * Dojo setup sheet itself.
+ */
+internal fun noDojoCardVisible(
+    dojoPaired: Boolean,
+    setupStarted: Boolean,
+    setupSheetShowing: Boolean,
+    sessionUnlocked: Boolean,
+): Boolean = !dojoPaired && setupStarted && !setupSheetShowing && sessionUnlocked

@@ -618,6 +618,16 @@
       newer strings (see dojo_pairing_confirm_* above).
     -->
     <string name="dojo_pairing_failed" translatable="false">Pairing failed. Nothing was paired and no wallet data was sent</string>
+    <!-- #223: the setup sheet's failure page and the Home card shown while no Dojo is paired. -->
+    <string name="dojo_setup_failed_title" translatable="false">Couldn\'t connect to this Dojo</string>
+    <string name="dojo_setup_failed_body" translatable="false">Nothing was paired and no wallet data was sent.</string>
+    <string name="dojo_setup_failed_reason_tor" translatable="false">Tor isn\'t connected.</string>
+    <string name="dojo_setup_failed_reason_no_answer" translatable="false">The Dojo didn\'t answer.</string>
+    <string name="dojo_setup_failed_reason_refused" translatable="false">The Dojo refused the pairing.</string>
+    <string name="dojo_setup_try_again" translatable="false">Try again</string>
+    <string name="dojo_setup_change_network" translatable="false">Change network</string>
+    <string name="dojo_setup_not_now" translatable="false">Not now</string>
+    <string name="home_connect_a_dojo" translatable="false">Connect a Dojo</string>
 
     <!--
       #256: pre-pair dialog row labels and post-pair receipt copy. The

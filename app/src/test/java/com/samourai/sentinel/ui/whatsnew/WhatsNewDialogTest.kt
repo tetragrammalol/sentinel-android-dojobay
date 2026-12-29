@@ -328,6 +328,9 @@ class WhatsNewDialogTest {
                         if (entriesList.childCount != 6) {
                             failures += "${label}: expected six entries, got ${entriesList.childCount}"
                         }
+                        if (scroll.height <= 0 || scroll.width <= 0) {
+                            failures += label + ": entries scroll area has no size: " + describe(root)
+                        }
                         if (scroll.parent !== root) {
                             failures += "${label}: entries are not in the dialog root"
                         }

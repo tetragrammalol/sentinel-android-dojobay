@@ -104,6 +104,8 @@ internal object WhatsNew {
             if (recordAtFirstRun(installedVersion, seen, installKindOf(context), hasAppData(context))) {
                 store.remember(installedVersion)
             }
+        } catch (e: java.util.concurrent.CancellationException) {
+            throw e
         } catch (e: RuntimeException) {
             Timber.w("What's new could not record the first run: %s", e.javaClass.simpleName)
         }
@@ -124,10 +126,17 @@ internal object WhatsNew {
             java.io.File(db.path + "-journal"),
             com.samourai.sentinel.data.db.DatabaseKeyStore.keyFile(context),
             java.io.File(data, "app_wallet/" + com.samourai.sentinel.data.db.LegacySentinelDat.FILE_NAME),
+            java.io.File(data, "app_wallet/" + com.samourai.sentinel.data.db.LegacySentinelDat.FILE_NAME + ".bak"),
             java.io.File(files, com.samourai.sentinel.ui.tasks.TaskStore.FILE_NAME),
             java.io.File(context.noBackupFilesDir, com.samourai.sentinel.core.access.DojoTokenStore.FILE_NAME),
-        ) + com.samourai.sentinel.data.db.appWalletPayloads(files).map { it.file }
-        return existing.any { it.exists() && it.length() > 0L }
+        ) + com.samourai.sentinel.data.db.appWalletPayloads(files).flatMap { record ->
+            listOf(record.file, java.io.File(record.file.path + ".bak"))
+        }
+        val wallet = java.io.File(files, "app_wallet")
+        // The protection marker is evidence of a previous setup even if it is empty.
+        if (java.io.File(wallet, com.samourai.sentinel.data.db.PayloadRecord.PROTECTED_MARKER).exists()) return true
+        val backups = wallet.listFiles()?.filter { it.name.endsWith(".payload.bak") }.orEmpty()
+        return (existing + backups).any { it.exists() && it.length() > 0L }
     }
 
     fun catalog(context: Context): WhatsNewCatalog {

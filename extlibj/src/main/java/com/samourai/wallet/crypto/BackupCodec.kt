@@ -39,6 +39,10 @@ object BackupCodec {
     private val SALTED_PREFIX = "Salted__".toByteArray(Charsets.US_ASCII)
     private val random = SecureRandom()
 
+    /** Test-only hook to observe password characters and simulate derivation failures. */
+    @Volatile
+    private var beforeDeriveForTest: ((CharArray) -> Unit)? = null
+
     fun backupAad(
         format: Int,
         version: Int,
@@ -88,15 +92,18 @@ object BackupCodec {
         val salt = ByteArray(16)
         random.nextBytes(salt)
         val passwordChars = password.toCharArray()
-        val key = Argon2Kdf.derive(
-            passwordChars,
-            salt,
-            Argon2Kdf.BACKUP_MEMORY_KIB,
-            Argon2Kdf.BACKUP_ITERATIONS,
-            Argon2Kdf.BACKUP_PARALLELISM,
-            AesGcm.KEY_LEN
-        )
+        var derivedKey: ByteArray? = null
         try {
+            beforeDeriveForTest?.invoke(passwordChars)
+            val key = Argon2Kdf.derive(
+                passwordChars,
+                salt,
+                Argon2Kdf.BACKUP_MEMORY_KIB,
+                Argon2Kdf.BACKUP_ITERATIONS,
+                Argon2Kdf.BACKUP_PARALLELISM,
+                AesGcm.KEY_LEN
+            )
+            derivedKey = key
             val aad = backupAad(
                 format = FORMAT_AES_GCM,
                 version = appVersionCode,
@@ -126,7 +133,7 @@ object BackupCodec {
                 .toString()
         } finally {
             passwordChars.fill('\u0000')
-            key.fill(0)
+            derivedKey?.fill(0)
         }
     }
 
@@ -276,15 +283,18 @@ object BackupCodec {
     private fun decryptCurrent(json: JSONObject, format: Int, password: String): String {
         val params = parseCurrentEnvelope(json, format, json.optString("payload"))
         val passwordChars = password.toCharArray()
-        val key = Argon2Kdf.derive(
-            passwordChars,
-            params.salt,
-            params.memoryKiB,
-            params.iterations,
-            params.parallelism,
-            AesGcm.KEY_LEN
-        )
+        var derivedKey: ByteArray? = null
         try {
+            beforeDeriveForTest?.invoke(passwordChars)
+            val key = Argon2Kdf.derive(
+                passwordChars,
+                params.salt,
+                params.memoryKiB,
+                params.iterations,
+                params.parallelism,
+                AesGcm.KEY_LEN
+            )
+            derivedKey = key
             val aad = if (params.format == FORMAT_AES_GCM) {
                 backupAad(
                     format = params.format,
@@ -304,7 +314,7 @@ object BackupCodec {
             throw BackupDecryptException("Authentication check failed", e)
         } finally {
             passwordChars.fill('\u0000')
-            key.fill(0)
+            derivedKey?.fill(0)
         }
     }
 

@@ -677,10 +677,11 @@ class PinVault(
 
     /**
      * #790: seals an unsealed wrap once the keystore works again, after
-     * [material] has just opened with the PIN. Only the outer layer
-     * changes: salt, KDF parameters and the inner wrap stay as they are,
-     * so no second key derivation runs and the format is unchanged. The
-     * new value is written only after it has been opened again. Any
+     * [material] has just opened with the PIN. Salt, KDF parameters and
+     * the format stay as they are, and the existing KEK is reused, so no
+     * second key derivation runs. A v2 inner wrap is re-encrypted with
+     * sealed=true in its AAD; a v1 inner wrap stays as it is. The new
+     * value is written only after it has been opened again. Any
      * failure leaves the unsealed wrap (still flagged) for the next unlock.
      */
     private fun resealIfUnsealed(material: String, opened: OpenedWrap) {

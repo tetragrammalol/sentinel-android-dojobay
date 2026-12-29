@@ -154,7 +154,8 @@ private const val PREVIEW_MAX_TIME_MILLIS = 253_402_300_799_999L
 private const val PREVIEW_MIN_MEMORY_KIB = 8 * 1024
 private const val PREVIEW_MAX_MEMORY_KIB = 64 * 1024
 private const val PREVIEW_MAX_ITERATIONS = 3
-private const val PREVIEW_MAX_PARALLELISM = 1
+/** Argon2id parallelism values used by shipped and forward backup profiles. */
+private val PREVIEW_ALLOWED_PARALLELISM = setOf(1, 4)
 
 /** App version codes are positive; zero and negative codes are not versions. */
 internal fun previewVersionOrNull(version: Int?): Int? = version?.takeIf { it > 0 }
@@ -173,7 +174,7 @@ internal fun previewIterationsOrNull(iterations: Int?): Int? =
     iterations?.takeIf { it in 1..PREVIEW_MAX_ITERATIONS }
 
 internal fun previewParallelismOrNull(parallelism: Int?): Int? =
-    parallelism?.takeIf { it == PREVIEW_MAX_PARALLELISM || it == 4 }
+    parallelism?.takeIf { it in PREVIEW_ALLOWED_PARALLELISM }
 
 /** "N B" under 1 KiB, "N.N KB" above - Locale.US pins the decimal point. */
 internal fun blobSizeNote(base64Chars: Int): String {

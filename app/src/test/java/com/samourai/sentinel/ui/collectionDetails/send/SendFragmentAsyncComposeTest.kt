@@ -306,4 +306,129 @@ class SendFragmentAsyncComposeTest {
         assertFalse(flag(fragment, "reviewPending"))
         assertArrayEquals(original.toBytes(), vm.getPsbtBytes())
     }
+
+    private fun recreateView(fragment: SendFragment) {
+        val manager = controller!!.get().supportFragmentManager
+        manager.beginTransaction().detach(fragment).commitNow()
+        assertNull(fragment.view)
+        assertFalse((fieldOf(fragment, "unsignedScreen").get(fragment) as ScreenLatch).isOpen)
+        assertFalse(flag(fragment, "reviewPending"))
+        assertFalse(flag(fragment, "snapshotPending"))
+        assertEquals(false, fragment.viewModel.composing.value)
+        manager.beginTransaction().attach(fragment).commitNow()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(fragment.view != null)
+    }
+
+    private fun startWithTap(fragment: SendFragment, original: com.samourai.wallet.psbt.PSBT) {
+        val vm = fragment.viewModel
+        val composer = TransactionComposer()
+        fieldOf(composer, "psbt").set(composer, original)
+        fieldOf(vm, "transactionComposer").set(vm, composer)
+        @Suppress("UNCHECKED_CAST")
+        (fieldOf(vm, "_validSpend").get(vm) as MutableLiveData<Boolean>).value = true
+        vm.diagramLabels = { emptyMap<String, String>() to emptyMap<String, String>() }
+        FragmentSpendBinding.bind(fragment.requireView()).composeBtn.performClick()
+    }
+
+    @Test
+    fun destroyingViewBeforeTheComposeFrameReleasesTheLatch() {
+        val fragment = launchFragment()
+        val original = psbt()
+        startWithTap(fragment, original)
+        assertTrue(flag(fragment, "reviewPending"))
+        assertFalse(flag(fragment, "snapshotPending"))
+
+        recreateView(fragment)
+
+        startWithTap(fragment, original)
+        assertTrue(flag(fragment, "reviewPending"))
+        settleFor(10_000) { !flag(fragment, "reviewPending") }
+        assertFalse(flag(fragment, "reviewPending"))
+        assertEquals(1, fieldOf(fragment, "snapshotAttempt").getInt(fragment))
+        assertArrayEquals(original.toBytes(), fragment.viewModel.getPsbtBytes())
+    }
+
+    @Test
+    fun destroyingViewWhileTheReviewIsBeingBuiltReleasesTheLatch() {
+        val fragment = launchFragment()
+        val original = psbt()
+        val ready = GatedPsbt(original)
+        ready.release.countDown()
+        begin(fragment, ready)
+        val until = System.currentTimeMillis() + 10_000
+        while (flag(fragment, "snapshotPending") && System.currentTimeMillis() < until) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(5)
+        }
+        assertFalse(flag(fragment, "snapshotPending"))
+        assertTrue(flag(fragment, "reviewPending"))
+
+        recreateView(fragment)
+
+        startWithTap(fragment, original)
+        assertTrue(flag(fragment, "reviewPending"))
+        settleFor(10_000) { !flag(fragment, "reviewPending") }
+        assertFalse(flag(fragment, "reviewPending"))
+        assertArrayEquals(original.toBytes(), fragment.viewModel.getPsbtBytes())
+        val sheet = FragmentSpendBinding.bind(fragment.requireView()).fragmentBroadcastTx
+        assertEquals(View.VISIBLE, sheet.unsignedTxView.visibility)
+    }
+
+    @Test
+    fun destroyingViewDuringEncodingReleasesTheLatch() {
+        val fragment = launchFragment()
+        val original = psbt()
+        val gated = GatedPsbt(original)
+        try {
+            begin(fragment, gated)
+            assertTrue(gated.entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(flag(fragment, "snapshotPending"))
+            recreateView(fragment)
+        } finally {
+            gated.release.countDown()
+        }
+        settleFor(300)
+        assertNull(fragment.viewModel.getPsbtBytes())
+
+        startWithTap(fragment, original)
+        settleFor(10_000) { !flag(fragment, "reviewPending") }
+        assertFalse(flag(fragment, "reviewPending"))
+        assertArrayEquals(original.toBytes(), fragment.viewModel.getPsbtBytes())
+    }
+    @Test
+    fun coinControlIsDisabledUntilTheComposeIsCancelled() {
+        val fragment = launchFragment()
+        val original = psbt()
+        val gated = GatedPsbt(original)
+        val vm = fragment.viewModel
+        val composer = TransactionComposer()
+        fieldOf(composer, "psbt").set(composer, gated)
+        fieldOf(vm, "transactionComposer").set(vm, composer)
+        @Suppress("UNCHECKED_CAST")
+        (fieldOf(vm, "_validSpend").get(vm) as MutableLiveData<Boolean>).value = true
+        vm.diagramLabels = { emptyMap<String, String>() to emptyMap<String, String>() }
+        val binding = FragmentSpendBinding.bind(fragment.requireView())
+        val compose = binding.fragmentComposeTx
+        try {
+            assertTrue(compose.coinControlBtn.isEnabled)
+            binding.composeBtn.performClick()
+            assertFalse(compose.coinControlBtn.isEnabled)
+            assertFalse(compose.coinControlRow.isEnabled)
+            settleFor(10_000) { gated.entered.count == 0L }
+            assertTrue(flag(fragment, "snapshotPending"))
+            compose.coinControlBtn.performClick()
+            compose.coinControlRow.performClick()
+            fragment.childFragmentManager.executePendingTransactions()
+            assertNull(fragment.childFragmentManager.findFragmentByTag(CoinPickerBottomSheet.TAG))
+
+            fragment.onBackPressed()
+            assertTrue(compose.coinControlBtn.isEnabled)
+            assertTrue(compose.coinControlRow.isEnabled)
+        } finally {
+            gated.release.countDown()
+        }
+        settleFor(300)
+        assertTrue(compose.coinControlBtn.isEnabled)
+    }
 }

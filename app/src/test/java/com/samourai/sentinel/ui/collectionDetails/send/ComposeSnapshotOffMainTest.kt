@@ -242,18 +242,37 @@ class ComposeSnapshotOffMainTest {
 
     @Test
     fun editsWhileEncodingDropTheStaleSnapshot() {
+        val (composer, coins) = tenCoins()
+        val pin = setOf(CoinSelection.keyOf(coins[0]))
         val edits: List<Pair<String, (SendViewModel) -> Unit>> = listOf(
             "amount" to { vm -> vm.setAmountSats(60_000L) },
             "spend-all" to { vm -> vm.setSpendAll(1_000_000L) },
             "fee" to { vm -> vm.setFee(3000f) },
             "destination" to { vm -> vm.setDestinationAddress(wallet.externalAddress) },
+            "pin coins" to { vm ->
+                assertFalse("refused pin", vm.setPinnedSelection(setOf("missing:0")))
+                assertTrue("refused pin keeps the snapshot", field("pendingSnapshot").get(vm) != null)
+                assertTrue("pin accepted", vm.setPinnedSelection(pin))
+                assertEquals(pin, vm.pinnedOutpoints.value)
+            },
+            "clear pinned coins" to { vm ->
+                assertEquals(pin, vm.pinnedOutpoints.value)
+                vm.clearPinnedSelection()
+                assertEquals(emptySet<String>(), vm.pinnedOutpoints.value)
+            },
         )
-        val (composer, _) = tenCoins()
         val live = composer.getPSBT()!!
+        val failures = mutableListOf<String>()
         for ((name, edit) in edits) {
             composer.plant(live)
             val p = probe(composer)
             val vm = model(composer)
+            @Suppress("UNCHECKED_CAST")
+            (field("utxos").get(vm) as MutableList<Utxo>).addAll(coins)
+            if (name == "clear pinned coins") {
+                @Suppress("UNCHECKED_CAST")
+                (field("_pinnedOutpoints").get(vm) as MutableLiveData<Set<String>>).value = pin
+            }
             val result = start(vm)
             try {
                 waitEntered(p)
@@ -261,11 +280,17 @@ class ComposeSnapshotOffMainTest {
             } finally {
                 p.release.countDown()
             }
-            assertEquals(name, SendViewModel.SnapshotResult.STALE, finish(result))
+            val outcome = finish(result)
+            if (outcome != SendViewModel.SnapshotResult.STALE) {
+                failures.add("$name: $outcome")
+                continue
+            }
             assertNull(name, vm.getPsbtBytes())
             assertEquals(name, "", vm.psbtLive.value)
+            assertTrue(name, vm.reviewedOutpoints().isEmpty())
             assertEquals(name, R.string.send_review_edited, vm.freshReview.value)
         }
+        assertEquals(emptyList<String>(), failures)
     }
 
     @Test

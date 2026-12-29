@@ -139,6 +139,13 @@ class SendFragment : Fragment() {
     // It opens when the diagram has painted and the QR outcome is ready:
     // animated frames, or (#785) the oversized-QR file-export fallback.
     private var reviewPending = false
+        set(value) {
+            field = value
+            val compose = _fragmentSpendBinding?.fragmentComposeTx ?: return
+            compose.coinControlBtn.isEnabled = !value
+            compose.coinControlRow.isEnabled = !value
+            compose.coinControlBtn.alpha = if (value) 0.6f else 1f
+        }
     private var diagramLanded = false
     private var qrLanded = false
     private var snapshotPending = false
@@ -176,12 +183,14 @@ class SendFragment : Fragment() {
     }
 
     override fun onDestroyView() {
-        if (snapshotPending) {
-            snapshotPending = false
-            snapshotAttempt++
-            snapshotJob?.cancel()
-            snapshotJob = null
-            viewModel.cancelPendingSnapshot()
+        if (snapshotPending || reviewPending) {
+            if (snapshotPending) {
+                snapshotPending = false
+                snapshotAttempt++
+                snapshotJob?.cancel()
+                snapshotJob = null
+                viewModel.cancelPendingSnapshot()
+            }
             viewModel.endComposeTap()
             unsignedScreen.tryClose()
         }
@@ -560,9 +569,12 @@ class SendFragment : Fragment() {
      */
     private fun afterBarFrame(work: () -> Unit) {
         val choreographer = Choreographer.getInstance()
+        val owner = viewLifecycleOwner
         choreographer.postFrameCallback {
             choreographer.postFrameCallback {
-                if (_fragmentSpendBinding != null && reviewPending) work()
+                if (_fragmentSpendBinding != null && reviewPending &&
+                    owner.lifecycle.currentState != androidx.lifecycle.Lifecycle.State.DESTROYED
+                ) work()
             }
         }
     }
@@ -592,6 +604,7 @@ class SendFragment : Fragment() {
             } catch (e: Throwable) {
                 if (attempt == snapshotAttempt && _fragmentSpendBinding != null) {
                     snapshotPending = false
+                    snapshotJob = null
                     if (reviewPending) closeUnsignedScreen()
                 }
                 throw e
@@ -982,6 +995,7 @@ class SendFragment : Fragment() {
     private fun setUpCoinControl() {
         val compose = fragmentSpendBinding.fragmentComposeTx
         val openPicker = View.OnClickListener {
+            if (snapshotPending || reviewPending) return@OnClickListener
             if (childFragmentManager.findFragmentByTag(CoinPickerBottomSheet.TAG) == null) {
                 CoinPickerBottomSheet().show(childFragmentManager, CoinPickerBottomSheet.TAG)
             }
@@ -2283,24 +2297,27 @@ class SendFragment : Fragment() {
             } catch (e: Exception) {
                 null
             }
+            // #685: prepare the view's text and fingerprint off the main thread.
+            var preparedText: String? = null
             val ur = bytes?.let {
                 try {
-                    UR.fromBytes(RegistryType.CRYPTO_PSBT.type, it)
+                    val decoded = UR.fromBytes(RegistryType.CRYPTO_PSBT.type, it)
+                    preparedText = com.invertedx.hummingbird.URQRView.prepareContent(decoded)
+                    decoded
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     null
                 }
             }
-            // #685: prepare the view's text and fingerprint off the main thread.
-            val prepared = ur?.let { com.invertedx.hummingbird.URQRView.prepareContent(it) }
+            val prepared = preparedText
             val fingerprint = if (ur != null) psbtFingerprint(bytes) ?: "" else ""
             withContext(Dispatchers.Main) {
                 val binding = _fragmentSpendBinding ?: return@withContext
                 // A review that moved on while this build ran is not ours
                 // to draw.
                 if (generation != qrGeneration || !isReviewedPsbt(bytes)) return@withContext
-                if (ur == null) {
+                if (ur == null || prepared == null) {
                     Timber.e("QR: the reviewed PSBT did not decode")
                     failReview()
                     return@withContext
@@ -2322,7 +2339,14 @@ class SendFragment : Fragment() {
                 }
                 qr.maxFragmentLength = 40
                 qr.fps = 5
-                qr.setContent(ur, prepared!!)
+                try {
+                    qr.setContent(ur, prepared)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.e("QR: the reviewed PSBT could not be drawn")
+                    failReview()
+                }
             }
         }
     }

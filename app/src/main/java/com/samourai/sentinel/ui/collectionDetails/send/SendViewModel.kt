@@ -514,6 +514,7 @@ class SendViewModel : ViewModel() {
         ) {
             return false
         }
+        invalidateReviewedSnapshot()
         _pinnedOutpoints.value = outpoints.toSet()
         prepareSpend()
         return true
@@ -531,6 +532,7 @@ class SendViewModel : ViewModel() {
     /** #190: back to automatic selection. */
     fun clearPinnedSelection() {
         if (_pinnedOutpoints.value.isNullOrEmpty()) return
+        invalidateReviewedSnapshot()
         _pinnedOutpoints.value = emptySet()
         prepareSpend()
     }
@@ -1669,7 +1671,7 @@ class SendViewModel : ViewModel() {
     }
 
     /**
-     * An edit to the amount, the fee or the destination while a
+     * An edit to the amount, the fee, the destination or the coin selection while a
      * reviewed snapshot is held: the snapshot no longer describes what
      * the form says. Drop it and close the review with a say-so, so
      * nothing reviewed can be exported after the form moved.

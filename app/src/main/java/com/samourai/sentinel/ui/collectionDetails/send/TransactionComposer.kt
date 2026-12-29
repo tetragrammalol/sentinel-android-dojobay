@@ -166,6 +166,7 @@ class TransactionComposer {
      * amount was the whole selection) at the value actually sent. Null
      * until a compose succeeds.
      */
+    @Volatile
     private var composedPayments: List<Payment>? = null
 
     fun getComposedPayments(): List<Payment>? = composedPayments
@@ -257,6 +258,10 @@ class TransactionComposer {
         explicitSelection: Boolean = false,
     ): Boolean {
         composeMutex.withLock {
+            // A new compose never leaves the previous result behind,
+            // even when it fails before building a transaction.
+            psbt = null
+            composedPayments = null
             // #635: the null check was dead - the field is declared
             // non-null, so a compose before any setPubKey crashed later
             // at selectPubKeyModel[0]. An empty list is the real "no
@@ -270,7 +275,6 @@ class TransactionComposer {
             balance = 0L
             composedAmountSats = null
             composedFeeSats = null
-            composedPayments = null
             if (payments.isEmpty()) {
                 throw ComposeException("No payments")
             }

@@ -1269,19 +1269,26 @@ class SendViewModel : ViewModel() {
                 val addressLabels = snapshot.pendingLabel
                     ?.let { storedAddressLabels + (it.address to it.label) }
                     ?: storedAddressLabels
+                val batchPayments = snapshot.batchPaymentAddresses?.takeIf { it.size > 1 }
                 val ownOutputs = identifyPaymentCollections(
                     destination, params, collections, activeIsTestnet, pickedCollectionId,
+                    batchPaymentAddresses = batchPayments,
                 ) { ensureActive() }
                 // #729 item 3: the review says when the payment still
                 // goes to a used own address (the user kept it, or it
                 // was never typed through the card). Display only.
-                val reused = try {
-                    reuseVerdictFor(destination, params, ownOutputs, collections, activeIsTestnet)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Timber.e(e, "tx diagram: used own address check failed")
-                    null
+                val reusedOutputs = buildMap {
+                    for (payment in batchPayments ?: listOf(destination)) {
+                        val reused = try {
+                            reuseVerdictFor(payment, params, ownOutputs, collections, activeIsTestnet)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Timber.e(e, "tx diagram: used own address check failed")
+                            null
+                        }
+                        reused?.let { put(ownScriptKey(scriptForAddress(payment, params)), it) }
+                    }
                 }
                 diagramFor(
                     inputs = inputs,
@@ -1296,9 +1303,7 @@ class SendViewModel : ViewModel() {
                     // Whirlpool advisory.
                     destinationFromPicker = pickedCollectionId != null,
                     ownFreshness = ownFreshness,
-                    reusedOutputs = reused
-                        ?.let { mapOf(ownScriptKey(scriptForAddress(destination, params)) to it) }
-                        .orEmpty(),
+                    reusedOutputs = reusedOutputs,
                     batchPaymentAddresses = snapshot.batchPaymentAddresses,
                 )
             } catch (e: CancellationException) {
@@ -1338,11 +1343,13 @@ class SendViewModel : ViewModel() {
         collections: List<PubKeyCollection>,
         activeIsTestnet: Boolean,
         pickedCollectionId: String?,
+        batchPaymentAddresses: List<String>? = null,
         checkCancelled: () -> Unit,
     ): Map<String, List<OwnOutputMatch>> {
         val found = try {
             identifyOwnOutputs(
-                scripts = listOf(scriptForAddress(destination, params)),
+                scripts = (batchPaymentAddresses ?: listOf(destination))
+                    .map { scriptForAddress(it, params) },
                 collections = collections,
                 params = params,
                 activeIsTestnet = activeIsTestnet,

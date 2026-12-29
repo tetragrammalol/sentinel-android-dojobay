@@ -1536,6 +1536,294 @@ class MultiOutputComposeTest {
         assertEquals(null, disagree.getPSBT())
     }
 
+    // ---- review diagram and compose state regressions ----
+
+    private fun ownMatch(label: String, account: Int = 0) =
+        OwnOutputMatch(
+            collectionId = label, collectionLabel = label, pubKey = "pub-$label",
+            chain = 0, index = 0, account = account,
+        )
+
+    private fun reusedAt(address: String, label: String) =
+        ReusedOwnAddress(
+            address = address, collectionId = label, collectionLabel = label,
+            chain = 0, index = 0, reason = ReuseReason.RECEIVED_FUNDS,
+            whirlpool = null, target = null, noSwap = null,
+            freshness = FreshnessState.CONFIRMED, lastGoodSync = 0L,
+        )
+
+    private fun batchDiagram(
+        c: TransactionComposer,
+        own: Map<String, List<OwnOutputMatch>> = emptyMap(),
+        reused: Map<String, ReusedOwnAddress> = emptyMap(),
+        labels: Map<String, String> = emptyMap(),
+        fromPicker: Boolean = false,
+    ): TxDiagram {
+        val decoded = decode(c.getPSBT()?.toBytes() ?: error("composer returned no PSBT"))
+        val payments = c.getComposedPayments()!!.map { it.address }
+        return diagramFor(
+            inputs = listOf(TxDiagramInput("inputs", psbtInputSum(c))),
+            outputs = decoded.tx.outputs.map { TxDiagramOutput(it.scriptBytes, it.value.value) },
+            destinationAddress = payments.first(),
+            params = SentinelState.getNetworkParam()!!,
+            coinLabels = emptyMap(),
+            addressLabels = labels,
+            ownOutputs = own,
+            destinationFromPicker = fromPicker,
+            reusedOutputs = reused,
+            batchPaymentAddresses = payments.takeIf { it.size > 1 },
+        )
+    }
+
+    private fun outputsOf(d: TxDiagram) = d.rows.filter { it.kind != TxDiagramRow.Kind.INPUT }
+
+    @Test
+    fun theDiagramShowsEveryBatchPaymentAndOnlyTheActualChangeAsChange() {
+        val own = wallet.receiveAddress(1)
+        val mixed = postmix.receiveAddress(2)
+        val payments = listOf(P2WPKH, P2TR, own)
+        val c = composer()
+        composeBatch(
+            c,
+            listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L), pay(own, 30_000L)),
+            listOf(wallet.funded(1_000_000L, 0)),
+        )
+        fun key(address: String) = ownScriptKey(scriptOf(address))
+        val d = batchDiagram(
+            c,
+            own = mapOf(
+                key(P2TR) to listOf(ownMatch("Mixed", WhirlpoolAccount.POSTMIX.number)),
+                key(own) to listOf(ownMatch("Savings")),
+                ownScriptKey(wallet.changeScript) to listOf(ownMatch("Change", WhirlpoolAccount.BAD_BANK.number)),
+            ),
+            reused = mapOf(
+                key(P2WPKH) to reusedAt(P2WPKH, "First"),
+                key(own) to reusedAt(own, "Savings"),
+                ownScriptKey(wallet.changeScript) to reusedAt(wallet.changeAddress, "Change"),
+            ),
+            labels = mapOf(own to "My savings", P2TR to "Second payment"),
+        )
+        val rows = outputsOf(d)
+        assertEquals(4, rows.size)
+        for (payment in payments) {
+            val row = rows.single { it.address == payment }
+            assertEquals(payment, TxDiagramRow.Kind.DESTINATION, row.kind)
+        }
+        val change = rows.single { it.kind == TxDiagramRow.Kind.CHANGE }
+        assertEquals(wallet.changeAddress, change.address)
+        assertFalse(change.selfTransfer)
+        assertEquals(emptyList<String>(), change.collections)
+
+        val ownRow = rows.single { it.address == own }
+        assertTrue(ownRow.selfTransfer)
+        assertEquals(listOf("Savings"), ownRow.collections)
+        assertEquals("My savings", ownRow.label)
+        assertEquals(30_000L, ownRow.sats)
+        val taproot = rows.single { it.address == P2TR }
+        assertTrue(taproot.taproot)
+        assertTrue(taproot.selfTransfer)
+        assertEquals(listOf("Mixed"), taproot.collections)
+        assertEquals("Second payment", taproot.label)
+        assertFalse(rows.single { it.address == P2WPKH }.selfTransfer)
+        assertEquals(
+            listOf(WhirlpoolAdvisory(WhirlpoolAccount.POSTMIX, listOf("Mixed"))),
+            d.whirlpoolAdvisories,
+        )
+        assertEquals(
+            rows.mapNotNull { it.address }.filter { it == P2WPKH || it == own },
+            d.reusedAddresses.map { it.address },
+        )
+        assertEquals(120_000L, d.paymentSats)
+        assertFalse(d.spendsEntirely)
+
+        // Several Whirlpool payments keep one advisory per account, and
+        // picking the first destination does not hide another payment's.
+        val c2 = composer()
+        composeBatch(
+            c2,
+            listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L), pay(mixed, 30_000L)),
+            listOf(wallet.funded(1_000_000L, 0)),
+        )
+        val own2 = mapOf(
+            key(P2WPKH) to listOf(ownMatch("A", WhirlpoolAccount.POSTMIX.number)),
+            key(P2TR) to listOf(ownMatch("B", WhirlpoolAccount.POSTMIX.number)),
+            key(mixed) to listOf(ownMatch("C", WhirlpoolAccount.PREMIX.number)),
+        )
+        assertEquals(
+            setOf(
+                WhirlpoolAdvisory(WhirlpoolAccount.POSTMIX, listOf("A", "B")),
+                WhirlpoolAdvisory(WhirlpoolAccount.PREMIX, listOf("C")),
+            ),
+            batchDiagram(c2, own = own2).whirlpoolAdvisories
+                .map { it.copy(collections = it.collections.sorted()) }.toSet(),
+        )
+        assertEquals(
+            setOf(
+                WhirlpoolAdvisory(WhirlpoolAccount.POSTMIX, listOf("B")),
+                WhirlpoolAdvisory(WhirlpoolAccount.PREMIX, listOf("C")),
+            ),
+            batchDiagram(c2, own = own2, fromPicker = true).whirlpoolAdvisories.toSet(),
+        )
+    }
+
+    @Test
+    fun aTwoPaymentBatchWithoutChangeSpendsEntirelyInTheDiagram() {
+        val c = composer()
+        composeBatch(
+            c,
+            listOf(pay(P2WPKH, 50_000L), payRest(P2TR)),
+            listOf(wallet.funded(300_000L, 0)),
+            explicit = true,
+        )
+        val d = batchDiagram(c)
+        assertEquals(
+            listOf(TxDiagramRow.Kind.DESTINATION, TxDiagramRow.Kind.DESTINATION),
+            outputsOf(d).map { it.kind },
+        )
+        assertTrue(d.spendsEntirely)
+        assertEquals(300_000L - c.getComposedFeeSats()!!, d.paymentSats)
+    }
+
+    private fun syntheticDiagram(
+        outputs: List<TxDiagramOutput>,
+        batch: List<String>?,
+        destination: String = P2WPKH,
+    ) = diagramFor(
+        inputs = listOf(TxDiagramInput("inputs", outputs.sumOf { it.sats } + 200L)),
+        outputs = outputs,
+        destinationAddress = destination,
+        params = SentinelState.getNetworkParam()!!,
+        coinLabels = emptyMap(),
+        addressLabels = emptyMap(),
+        batchPaymentAddresses = batch,
+    )
+
+    @Test
+    fun eachBatchPaymentMatchesAtMostOneOutput() {
+        val first = TxDiagramOutput(scriptOf(P2WPKH), 10_000L)
+        val second = TxDiagramOutput(scriptOf(P2TR), 20_000L)
+        val repeated = TxDiagramOutput(scriptOf(P2TR), 30_000L)
+        val batch = listOf(P2WPKH, P2TR)
+
+        val shuffled = syntheticDiagram(listOf(second, first), batch)
+        assertTrue(outputsOf(shuffled).all { it.kind == TxDiagramRow.Kind.DESTINATION })
+        assertTrue(shuffled.spendsEntirely)
+
+        val duplicate = syntheticDiagram(listOf(second, first, repeated), batch)
+        assertEquals(
+            listOf(
+                TxDiagramRow.Kind.DESTINATION,
+                TxDiagramRow.Kind.DESTINATION,
+                TxDiagramRow.Kind.CHANGE,
+            ),
+            outputsOf(duplicate).map { it.kind },
+        )
+        assertEquals(30_000L, duplicate.paymentSats)
+        assertFalse(duplicate.spendsEntirely)
+
+        // No change row, but one listed payment is missing.
+        val missing = syntheticDiagram(listOf(first), batch)
+        assertEquals(listOf(TxDiagramRow.Kind.DESTINATION), outputsOf(missing).map { it.kind })
+        assertEquals(10_000L, missing.paymentSats)
+        assertFalse(missing.spendsEntirely)
+        assertFalse(syntheticDiagram(emptyList(), batch).spendsEntirely)
+    }
+
+    @Test
+    fun aSinglePaymentDiagramKeepsItsClassification() {
+        val first = TxDiagramOutput(scriptOf(P2WPKH), 10_000L)
+        val repeated = TxDiagramOutput(scriptOf(P2WPKH), 20_000L)
+        val change = TxDiagramOutput(wallet.changeScript, 30_000L)
+        for (batch in listOf(null, emptyList(), listOf(P2TR))) {
+            val only = syntheticDiagram(listOf(first), batch)
+            assertEquals(listOf(TxDiagramRow.Kind.DESTINATION), outputsOf(only).map { it.kind })
+            assertEquals(P2WPKH, outputsOf(only).single().address)
+            assertTrue(only.spendsEntirely)
+            assertFalse(only.isBatch)
+
+            val more = syntheticDiagram(listOf(first, repeated, change), batch)
+            assertEquals(
+                listOf(
+                    TxDiagramRow.Kind.DESTINATION,
+                    TxDiagramRow.Kind.CHANGE,
+                    TxDiagramRow.Kind.CHANGE,
+                ),
+                outputsOf(more).map { it.kind },
+            )
+            assertEquals(10_000L, more.paymentSats)
+            assertFalse(more.spendsEntirely)
+        }
+    }
+
+    @Test
+    fun aNewComposeThatFailsClearsThePreviousPsbtAndPayments() {
+        data class Failure(
+            val name: String,
+            val payments: List<TransactionComposer.Payment>,
+            val coin: Long = 1_000_000L,
+            val from: Wallet? = null,
+            val clearAccount: Boolean = false,
+        )
+        val failures = listOf(
+            Failure("empty list", emptyList()),
+            Failure("duplicate destination", listOf(pay(P2WPKH, 10_000L), pay(P2WPKH, 20_000L))),
+            Failure("dust", listOf(pay(P2WPKH, 300L))),
+            Failure("insufficient funds", listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)), coin = 60_000L),
+            Failure("too many outputs", (1..11).map { pay(wallet.receiveAddress(it + 10), 10_000L) }),
+            Failure(
+                "postmix legacy",
+                listOf(pay(P2WPKH, 10_000L), pay(P2PKH, 20_000L)),
+                from = postmix,
+            ),
+            Failure("no account", listOf(pay(P2WPKH, 10_000L)), clearAccount = true),
+        )
+        for (failure in failures) {
+            val from = failure.from ?: wallet
+            val c = composer(from)
+            composeBatch(
+                c,
+                listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)),
+                listOf(from.funded(1_000_000L, 0)),
+            )
+            assertTrue(failure.name, c.getPSBT() != null)
+            assertTrue(failure.name, c.getComposedPayments() != null)
+            if (failure.clearAccount) c.setPubKey(emptyList())
+            val failed = runBlocking {
+                withTimeout(20_000) {
+                    try {
+                        !c.composePayments(
+                            ArrayList(listOf(from.funded(failure.coin, 1).utxo)),
+                            failure.payments,
+                            1000L,
+                        )
+                    } catch (e: TransactionComposer.ComposeException) {
+                        true
+                    } catch (e: TransactionComposer.InsufficientSelectionException) {
+                        true
+                    }
+                }
+            }
+            assertTrue(failure.name + " should fail", failed)
+            assertEquals(failure.name + ": stale PSBT", null, c.getPSBT())
+            assertEquals(failure.name + ": stale payments", null, c.getComposedPayments())
+
+            // A later successful compose publishes a new result again.
+            c.setPubKey(listOf(from.pub))
+            composeBatch(c, listOf(pay(P2WPKH, 20_000L)), listOf(from.funded(500_000L, 2)))
+            assertTrue(failure.name, c.getPSBT() != null)
+            assertEquals(listOf(P2WPKH), c.getComposedPayments()!!.map { it.address })
+        }
+    }
+
+    @Test
+    fun composedPaymentsAreVisibleAcrossThreads() {
+        val field = TransactionComposer::class.java.getDeclaredField("composedPayments")
+        assertTrue(
+            "composedPayments is written on IO and read on Main",
+            java.lang.reflect.Modifier.isVolatile(field.modifiers),
+        )
+    }
+
     // ---- helpers ----
 
     private fun scriptOf(address: String): ByteArray = TransactionComposer.outputScriptFor(address)

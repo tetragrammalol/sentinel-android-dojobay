@@ -10,6 +10,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.koin.core.context.GlobalContext
 import org.koin.core.context.stopKoin
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -21,7 +22,7 @@ class WhatsNewStartupTest {
 
     @After
     fun tearDown() {
-        runCatching { stopKoin() }
+        if (GlobalContext.getOrNull() != null) stopKoin()
     }
 
     @Test

@@ -438,6 +438,61 @@ class WhatsNewHomeGateTest {
         }
     }
 
+    @Test
+    @Config(sdk = [24, 26, 34])
+    fun `interrupted writes and database migrations alone keep an upgrade pending`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        setPackageTimes(app, 1_000L, 5_000L)
+        val files = app.filesDir
+        val data = files.parentFile!!
+        val noBackup = app.noBackupFilesDir
+        val databases = app.getDatabasePath("sentinel_database").parentFile!!
+        val leftovers = listOf(
+            "collections.payload.tmp",
+            "dojo.payload.tmp",
+            "utxo.meta.payload.tmp",
+            "fee.payload.tmp",
+            "found.beyond.payload.tmp",
+        ).map { java.io.File(files, "app_wallet/" + it) } + listOf(
+            java.io.File(data, "app_wallet/sentinel.dat.tmp"),
+            java.io.File(files, "sentinel_room.key.tmp"),
+            java.io.File(files, "tasks.json.bak"),
+            java.io.File(files, "tasks.json.new"),
+            java.io.File(noBackup, "dojo_auth.sealed.bak"),
+            java.io.File(noBackup, "dojo_auth.sealed.new"),
+        ) + listOf(".plaintext", ".plaintext-old", ".encrypting", ".encrypting-failed").flatMap { suffix ->
+            listOf("", "-wal", "-journal").map { java.io.File(databases, "sentinel_database" + suffix + it) }
+        }
+        val unrelated = listOf(
+            java.io.File(files, "other.tmp"),
+            java.io.File(files, "app_wallet/other.payload.tmp"),
+            java.io.File(files, "tasks.json.tmp"),
+            java.io.File(noBackup, "dojo_auth.sealed.tmp"),
+            java.io.File(databases, "other_database.plaintext"),
+            java.io.File(databases, "sentinel_database.encrypting.other"),
+        )
+        try {
+            for (leftover in leftovers) {
+                resetAppData(app)
+                leftover.parentFile!!.mkdirs()
+                leftover.writeText("data")
+                WhatsNew.initialize(app)
+                assertNull(leftover.name, WhatsNewStore(app).seenVersion())
+                assertTrue(leftover.name, leftover.delete())
+            }
+
+            resetAppData(app)
+            unrelated.forEach {
+                it.parentFile!!.mkdirs()
+                it.writeText("data")
+            }
+            WhatsNew.initialize(app)
+            assertEquals(BuildConfig.VERSION_NAME, WhatsNewStore(app).seenVersion())
+        } finally {
+            (leftovers + unrelated).forEach { it.delete() }
+        }
+    }
+
     private fun launchHomeWithPackageTimes(): HomeActivity {
         setAdmitted(true)
         access.updatePin()

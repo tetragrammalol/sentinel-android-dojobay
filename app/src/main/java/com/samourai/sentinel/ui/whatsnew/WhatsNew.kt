@@ -5,8 +5,17 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.fragment.app.DialogFragment
 import androidx.fragment.app.FragmentManager
+import com.samourai.sentinel.core.access.DojoTokenStore
+import com.samourai.sentinel.data.db.DatabaseKeyStore
+import com.samourai.sentinel.data.db.DatabaseMigrator
+import com.samourai.sentinel.data.db.LegacySentinelDat
+import com.samourai.sentinel.data.db.PayloadRecord
+import com.samourai.sentinel.data.db.SentinelRoomDb
+import com.samourai.sentinel.data.db.appWalletPayloads
+import com.samourai.sentinel.ui.tasks.TaskStore
 import com.samourai.sentinel.ui.views.screenshotsBlocked
 import timber.log.Timber
+import java.io.File
 import java.io.IOException
 
 /**
@@ -119,23 +128,30 @@ internal object WhatsNew {
 
         val files = context.filesDir
         val data = files.parentFile ?: files
-        val db = context.getDatabasePath(com.samourai.sentinel.data.db.SentinelRoomDb.DB_NAME)
+        val db = context.getDatabasePath(SentinelRoomDb.DB_NAME)
+        val key = DatabaseKeyStore.keyFile(context)
+        val legacy = File(data, "app_wallet/" + LegacySentinelDat.FILE_NAME)
+        val tasks = File(files, TaskStore.FILE_NAME)
+        val tokens = File(context.noBackupFilesDir, DojoTokenStore.FILE_NAME)
         val existing = listOf(
             db,
-            java.io.File(db.path + "-wal"),
-            java.io.File(db.path + "-journal"),
-            com.samourai.sentinel.data.db.DatabaseKeyStore.keyFile(context),
-            java.io.File(data, "app_wallet/" + com.samourai.sentinel.data.db.LegacySentinelDat.FILE_NAME),
-            java.io.File(data, "app_wallet/" + com.samourai.sentinel.data.db.LegacySentinelDat.FILE_NAME + ".bak"),
-            java.io.File(files, com.samourai.sentinel.ui.tasks.TaskStore.FILE_NAME),
-            java.io.File(context.noBackupFilesDir, com.samourai.sentinel.core.access.DojoTokenStore.FILE_NAME),
-        ) + com.samourai.sentinel.data.db.appWalletPayloads(files).flatMap { record ->
-            listOf(record.file, java.io.File(record.file.path + ".bak"))
-        }
-        val wallet = java.io.File(files, "app_wallet")
+            File(db.path + "-wal"),
+            File(db.path + "-journal"),
+            key,
+            DatabaseKeyStore.tempFile(key),
+            legacy,
+            // Keep detecting a backup beside the legacy wallet as well.
+            File(legacy.path + PayloadRecord.BACKUP_SUFFIX),
+            LegacySentinelDat.tempFile(legacy),
+        ) + listOf(tasks, tokens).flatMap { file ->
+            listOf(file) + TaskStore.ATOMIC_SUFFIXES.map { File(file.path + it) }
+        } + appWalletPayloads(files).flatMap { record ->
+            listOf(record.file, record.backupFile, record.tempFile)
+        } + DatabaseMigrator.copyFiles(db).filterNot { it.name.endsWith("-shm") }
+        val wallet = File(files, "app_wallet")
         // The protection marker is evidence of a previous setup even if it is empty.
-        if (java.io.File(wallet, com.samourai.sentinel.data.db.PayloadRecord.PROTECTED_MARKER).exists()) return true
-        val backups = wallet.listFiles()?.filter { it.name.endsWith(".payload.bak") }.orEmpty()
+        if (File(wallet, PayloadRecord.PROTECTED_MARKER).exists()) return true
+        val backups = wallet.listFiles()?.filter { it.name.endsWith(".payload" + PayloadRecord.BACKUP_SUFFIX) }.orEmpty()
         return (existing + backups).any { it.exists() && it.length() > 0L }
     }
 

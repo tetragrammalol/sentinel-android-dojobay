@@ -28,8 +28,9 @@ internal data class ReceiveNotePaint(
  *   visible payment advisory is not swapped for the generic syncing
  *   note.
  * - An advisory that is already visible is never hidden to wait again.
- * - A settled failure (failed, incomplete, not synced, changed) and the
- *   unavailable message show immediately.
+ * - A failure during a live payment episode, and the unavailable
+ *   message, show immediately. Opening Receive and routine syncs keep
+ *   their 300 ms grace even when they settle as failed or not synced.
  * - While the screen is inactive (stopped, locked or off screen), no
  *   reveal is scheduled. Updates still move the state on, and becoming
  *   active again reconciles with the latest note and the original
@@ -90,7 +91,10 @@ internal class ReceiveNoteTiming(
                 val keepPaymentText = inPaymentEpisode && !note.paymentChecking &&
                     note.state == FreshnessState.SYNCING && paymentText != null
                 val chosen = if (keepPaymentText) paymentText!! else text
-                val failure = note.state != FreshnessState.SYNCING
+                // A failure during a live payment episode shows at once.
+                // Opening Receive and routine syncs keep their 300 ms grace,
+                // including when they settle as not synced or failed.
+                val failure = inPaymentEpisode && note.state != FreshnessState.SYNCING
                 pendingText = chosen
                 if (visible) {
                     shownText = chosen

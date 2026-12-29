@@ -143,8 +143,11 @@ class ReceiveNoteTimingTest {
         }
         val t = ReceiveNoteTiming().also { it.onSelection(selection) }
         assertTrue(t.onNote(paymentWaiting(FreshnessState.FAILED), payment, 0).visible)
-        val routineFail = ReceiveNoteTiming().onNote(routineWaiting(FreshnessState.FAILED), failed, 0)
-        assertTrue(routineFail.visible)
+        // Outside a payment episode, a settled routine state keeps the 300 ms grace.
+        val routineFail = ReceiveNoteTiming().also { it.onSelection(selection) }
+            .onNote(routineWaiting(FreshnessState.NOT_SYNCED), failed, 0)
+        assertFalse(routineFail.visible)
+        assertEquals(300L, routineFail.revealInMs)
         assertTrue(ReceiveNoteTiming().onNote(ReceiveNote.Unavailable, RECEIVE_UNAVAILABLE, 0).visible)
     }
 

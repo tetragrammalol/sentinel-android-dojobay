@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- #722: Batched Send compose screen and per-payment review diagram -->
+    <string name="send_add_payment">+ Add payment</string>
+    <string name="send_batch_payment_n">Payment %1$d</string>
+    <string name="send_batch_scan">Scan</string>
+    <string name="send_batch_remove">Remove</string>
+    <string name="send_batch_max">Max</string>
+    <string name="send_batch_max_note">Max = selected inputs minus other payments minus fee. Only one payment can use Max.</string>
+    <string name="send_batch_outputs_with_change">%1$d outputs (including change)</string>
+    <string name="send_batch_outputs_no_change">%1$d outputs (no change)</string>
+    <string name="send_batch_careful_review">This transaction pays %1$d recipients. Check each address and amount carefully on your hardware signer.</string>
+    <string name="send_batch_ten_needs_max">10 payments only fit when one uses Max with no change. Remove a payment or turn Max back on.</string>
+    <string name="send_batch_removed_snackbar">%1$s removed</string>
+    <string name="send_batch_undo">Undo</string>
+    <string name="send_batch_undo_keep_original">Undo, keep original</string>
+    <string name="send_batch_use_fresh">Use fresh address</string>
+    <string name="send_batch_merge_payments">Merge payments</string>
+    <string name="send_batch_undo_merge">Undo merge</string>
+    <string name="send_batch_swapped_used">Swapped to a fresh address because the previous one was already used. Paste or scan the previous address again to keep it.</string>
+    <string name="send_batch_swapped_duplicate">Swapped to a fresh address because another payment uses this one.</string>
+    <string name="send_batch_kept_undo">Original address kept. Paying a used address again links those payments on chain.</string>
+    <string name="send_batch_kept_reentry">You chose to keep a used address. Paying it again links those payments on chain.</string>
+    <string name="send_batch_external_used">You paid this address before from your collections. Paying it again links those payments on chain.</string>
+    <string name="send_batch_external_used_summary">Payments %1$s go to addresses you paid before.</string>
+    <string name="send_batch_same_collection_from">%1$s (same collection as From)</string>
+    <string name="send_batch_linking_note">This transaction pays %1$s. Paying several of your own collections together can show on chain that they belong to the same owner.</string>
+    <string name="send_batch_postmix_refused">Postmix batches currently require native SegWit (bc1q) addresses only.</string>
+    <string name="send_batch_duplicate_external_summary">Payments %1$s pay the same address. Merge them or change one address to continue.</string>
+    <string name="send_batch_duplicate_own_summary">Two payments go to the same address. Change one address to continue.</string>
+    <string name="send_batch_freshness_unconfirmed">Sentinel could not confirm these addresses are unused yet: %1$s.</string>
+    <string name="send_batch_far_ahead">These payments use addresses far ahead in %1$s. If your Dojo does not look that far ahead, it may not see them until it is rescanned with a larger look-ahead.</string>
+    <string name="send_batch_fee_limit_exceeded">Miner fee exceeds the 1,000 sat/vB safety limit.</string>
+    <string name="send_batch_change_is_dust">Change is below dust (546 sats). Fold it into the fee, add a coin, or adjust an amount.</string>
+    <string name="send_batch_view_full_address">Full address</string>
+
+    <!-- Balance check -->
+    <string name="send_balance_check_title">Balance check</string>
+    <string name="send_balance_check_inputs">Selected inputs</string>
+    <string name="send_balance_check_payments">Payments</string>
+    <string name="send_balance_check_change">Change</string>
+    <string name="send_balance_check_change_none">None</string>
+    <string name="send_balance_check_fee">Calculated miner fee</string>
+    <string name="send_balance_check_exact">Exact match</string>
+    <string name="send_balance_check_mismatch">Values do not balance</string>
+
+    <!-- Small change opt-in suggestion -->
+    <string name="send_small_change_title">Only %1$s left as change</string>
+    <string name="send_small_change_title_masked">Only a little change remains</string>
+    <string name="send_small_change_body">A coin this small is costly to spend later. Fold it into the fee for a cleaner transaction.</string>
+    <string name="send_small_change_action">Fold into fee</string>
+    <string name="send_small_change_accepted_title">%1$s folded into the fee</string>
+    <string name="send_small_change_accepted_title_masked">Change folded into the fee</string>
+    <string name="send_small_change_accepted_body">No change coin will be created. You will see the updated fee before signing.</string>
+    <string name="send_small_change_review_note">Includes %1$s of small change folded into the fee.</string>
+    <string name="send_small_change_review_note_masked">Includes small change folded into the fee.</string>
+
+    <!-- Review diagram & large QR warning -->
+    <string name="send_tx_diagram_payment_n">Payment %1$d</string>
+    <string name="send_qr_large_warning_title">Large PSBT (%1$s KB)</string>
+    <string name="send_qr_large_warning_body">The animated QR may be too large for some hardware signers. File export is recommended, or you can still show the QR below.</string>
+    <string name="send_batch_stale_title">%1$d payments may now use an address that was used</string>
+    <string name="send_batch_stale_body">A sync finished after this transaction was composed. Reusing an address links payments on chain.</string>
+    <string name="send_batch_stale_recompose">Recompose with fresh addresses</string>
+</resources>

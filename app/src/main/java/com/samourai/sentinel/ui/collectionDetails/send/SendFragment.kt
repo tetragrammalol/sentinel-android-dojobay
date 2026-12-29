@@ -224,12 +224,31 @@ class SendFragment : Fragment() {
                 // #350: the amount can be absent (bech32 fallback, no ?amount=) -
                 // null-safe above. The verdict is on the extracted address.
                 val scannedAddress = FormatsUtilGeneric.getInstance().getBitcoinAddress(decoded)
-                fragmentSpendBinding.btcAddress.setText(scannedAddress)
-                adviseScannedPayment(scannedAddress)
                 val satsAmount = FormatsUtilGeneric.getInstance().getBitcoinAmount(decoded)?.toDoubleOrNull() ?: 0.0
-                fragmentSpendBinding.btcEditText.setText(MonetaryUtil.getInstance().getBTCDecimalFormat(satsAmount.toLong()))
+                if (viewModel.isBatchMode()) {
+                    val targetRowId = resolveBatchScanTargetRowId()
+                    if (targetRowId != null) {
+                        viewModel.setBatchRowAddress(targetRowId, scannedAddress.orEmpty(), BatchEntrySource.SCANNED)
+                        if (satsAmount.toLong() > 0L) {
+                            viewModel.setBatchRowAmount(targetRowId, satsAmount.toLong())
+                        }
+                    }
+                    batchScanTargetRowId = null
+                } else {
+                    fragmentSpendBinding.btcAddress.setText(scannedAddress)
+                    fragmentSpendBinding.btcEditText.setText(MonetaryUtil.getInstance().getBTCDecimalFormat(satsAmount.toLong()))
+                }
+                adviseScannedPayment(scannedAddress)
             } else if (decoded.length < 100) {
-                fragmentSpendBinding.btcAddress.setText(decoded)
+                if (viewModel.isBatchMode()) {
+                    val targetRowId = resolveBatchScanTargetRowId()
+                    if (targetRowId != null) {
+                        viewModel.setBatchRowAddress(targetRowId, decoded, BatchEntrySource.SCANNED)
+                    }
+                    batchScanTargetRowId = null
+                } else {
+                    fragmentSpendBinding.btcAddress.setText(decoded)
+                }
                 adviseScannedPayment(decoded)
             }
             (parentFragmentManager.findFragmentByTag(TAG_SCAN) as? CameraFragmentBottomSheet)?.dismiss()
@@ -247,7 +266,15 @@ class SendFragment : Fragment() {
             lastDecodePayload = decoded
             lastDecodeAtMs = now
             if (decoded.length < 100) {
-                fragmentSpendBinding.btcAddress.setText(decoded)
+                if (viewModel.isBatchMode()) {
+                    val targetRowId = resolveBatchScanTargetRowId()
+                    if (targetRowId != null) {
+                        viewModel.setBatchRowAddress(targetRowId, decoded, BatchEntrySource.SCANNED)
+                    }
+                    batchScanTargetRowId = null
+                } else {
+                    fragmentSpendBinding.btcAddress.setText(decoded)
+                }
                 adviseScannedPayment(decoded)
             }
             (parentFragmentManager.findFragmentByTag(TAG_SCAN) as? CameraFragmentBottomSheet)?.dismiss()
@@ -436,6 +463,7 @@ class SendFragment : Fragment() {
 
         setUpCoinControl()
         setUpDestinationPicker()
+        setUpBatchSend()
 
         fragmentSpendBinding.fragmentBroadcastTx.psbtCopyBtn.setOnClickListener {
             val psbt = viewModel.psbtLive.value
@@ -875,6 +903,14 @@ class SendFragment : Fragment() {
                 getString(R.string.send_error_selection_blocked)
             SendViewModel.SpendBlocker.SELECTION_MISSING ->
                 getString(R.string.send_error_selection_missing)
+            SendViewModel.SpendBlocker.BATCH_TEN_NEEDS_MAX ->
+                getString(R.string.send_batch_ten_needs_max)
+            SendViewModel.SpendBlocker.BATCH_POSTMIX_UNSUPPORTED ->
+                getString(R.string.send_batch_postmix_refused)
+            SendViewModel.SpendBlocker.FEE_LIMIT_EXCEEDED ->
+                getString(R.string.send_batch_fee_limit_exceeded)
+            SendViewModel.SpendBlocker.CHANGE_IS_DUST ->
+                getString(R.string.send_batch_change_is_dust)
             else -> null
         }
         // #706/#673: both lines go to the advisory container under the
@@ -1970,6 +2006,13 @@ class SendFragment : Fragment() {
         // where the amber lines above say what was found, so it never
         // turns the footer amber by itself.
         diagram.unconfirmedFreshness.forEach { footerLines += freshnessNoteText(ctx, it) }
+        page.foldedSmallChangeSats?.let { folded ->
+            footerLines += if (prefsUtil.streetMode == true) {
+                ctx.getString(R.string.send_small_change_review_note_masked)
+            } else {
+                ctx.getString(R.string.send_small_change_review_note, formatSatsCompact(folded))
+            }
+        }
         if (page.spendsEntirely) {
             footerLines += ctx.getString(R.string.send_tx_diagram_no_change)
         }
@@ -2083,7 +2126,9 @@ class SendFragment : Fragment() {
         // #729: the manual label, or the generic Payment name. The
         // collections it pays ride the row as chips, never the title.
         TxDiagramRow.Kind.DESTINATION ->
-            paymentRowTitle(row.label) ?: ctx.getString(R.string.send_tx_diagram_payment)
+            paymentRowTitle(row.label)
+                ?: if (row.ordinal > 0) ctx.getString(R.string.send_tx_diagram_payment_n, row.ordinal)
+                else ctx.getString(R.string.send_tx_diagram_payment)
         TxDiagramRow.Kind.CHANGE ->
             row.label ?: ctx.getString(R.string.send_tx_diagram_change)
     }
@@ -2132,6 +2177,7 @@ class SendFragment : Fragment() {
             text = ""
             visibility = GONE
         }
+        sheet.largePsbtQrWarningCard.visibility = GONE
     }
 
     /**
@@ -2251,6 +2297,7 @@ class SendFragment : Fragment() {
                 // - the same verified snapshot the review exports.
                 // Paint only once the QR itself is going to draw.
                 showPsbtFingerprint(binding, bytes)
+                showLargePsbtQrWarning(binding, bytes)
                 val qr = binding.fragmentBroadcastTx.psbtQRCode
                 // The review opens once the frames of THIS snapshot land.
                 qr.setOnFramesReadyListener {
@@ -2269,7 +2316,579 @@ class SendFragment : Fragment() {
         }
     }
 
+
+    // =========================================================================
+    // #722: Batched Send compose screen UI & motion
+    // =========================================================================
+
+    private var lastRenderedBatchMode = false
+    private var renderingBatchRows = false
+    private var batchScanTargetRowId: Long? = null
+
+    private fun resolveBatchScanTargetRowId(): Long? {
+        val state = viewModel.batchState.value ?: return null
+        val explicit = batchScanTargetRowId
+        if (explicit != null && state.rows.any { it.id == explicit }) return explicit
+        return state.rows.firstOrNull { it.address.isBlank() }?.id ?: state.rows.lastOrNull()?.id
+    }
+
+    private fun setUpBatchSend() {
+        fragmentSpendBinding.addPaymentBtn.setOnClickListener {
+            val currentLabel = fragmentSpendBinding.destinationLabelEditText.text?.toString().orEmpty()
+            viewModel.enterBatchMode(currentLabel)
+        }
+        fragmentSpendBinding.fragmentComposeTx.batchAddPaymentBtn.setOnClickListener {
+            viewModel.addBatchPayment()
+        }
+        fragmentSpendBinding.fragmentBroadcastTx.batchStaleRefreshBtn.setOnClickListener {
+            viewModel.recomposeBatchWithFreshAddresses()
+        }
+
+        viewModel.batchState.observe(viewLifecycleOwner) { state ->
+            if (_fragmentSpendBinding == null || state == null) return@observe
+            renderBatchSendState(state)
+        }
+        viewModel.batchValidation.observe(viewLifecycleOwner) { summary ->
+            if (_fragmentSpendBinding == null) return@observe
+            renderBatchValidation(summary)
+        }
+        viewModel.batchMaxComputedSats.observe(viewLifecycleOwner) {
+            if (_fragmentSpendBinding == null) return@observe
+            val state = viewModel.batchState.value ?: return@observe
+            if (state.isBatchMode) renderBatchSendState(state)
+        }
+        viewModel.balanceCheck.observe(viewLifecycleOwner) { check ->
+            if (_fragmentSpendBinding == null) return@observe
+            renderBalanceCheck(check)
+        }
+        viewModel.smallChangeOffer.observe(viewLifecycleOwner) { offer ->
+            if (_fragmentSpendBinding == null) return@observe
+            renderSmallChangeOffer(offer)
+        }
+        viewModel.batchStaleAdvisory.observe(viewLifecycleOwner) { advisory ->
+            if (_fragmentSpendBinding == null) return@observe
+            renderBatchStaleAdvisory(advisory)
+        }
+    }
+
+    private fun isReducedMotion(): Boolean = try {
+        val scale = android.provider.Settings.Global.getFloat(
+            requireContext().contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f,
+        )
+        scale == 0f
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun playBatchTransition(durationMs: Long) {
+        val root = _fragmentSpendBinding?.fragmentComposeTx?.composeTxRoot ?: return
+        val reduced = isReducedMotion()
+        val transition = if (reduced) {
+            androidx.transition.Fade().apply { duration = 100L }
+        } else {
+            androidx.transition.AutoTransition().apply {
+                duration = durationMs
+                interpolator = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
+            }
+        }
+        androidx.transition.TransitionManager.beginDelayedTransition(root, transition)
+    }
+
+    private fun renderBatchSendState(state: BatchSendState) {
+        val binding = _fragmentSpendBinding ?: return
+        val compose = binding.fragmentComposeTx
+        val batchMode = state.isBatchMode
+
+        if (batchMode != lastRenderedBatchMode) {
+            playBatchTransition(if (batchMode) 350L else 250L)
+            lastRenderedBatchMode = batchMode
+        }
+
+        binding.addressAreaContainer.visibility = if (batchMode) View.GONE else View.VISIBLE
+        compose.batchSectionContainer.visibility = if (batchMode) View.VISIBLE else View.GONE
+        if (!batchMode) return
+
+        compose.batchAddPaymentBtn.isEnabled = state.canAddPayment
+        compose.batchAddPaymentBtn.alpha = if (state.canAddPayment) 1f else 0.45f
+
+        val container = compose.batchPaymentsList
+        val inflater = LayoutInflater.from(requireContext())
+        renderingBatchRows = true
+        try {
+            val existingById = HashMap<Long, View>()
+            for (i in 0 until container.childCount) {
+                val child = container.getChildAt(i)
+                val id = child.tag as? Long ?: continue
+                existingById[id] = child
+            }
+            val wantedIds = state.rows.map { it.id }.toSet()
+            for (i in container.childCount - 1 downTo 0) {
+                val child = container.getChildAt(i)
+                val id = child.tag as? Long
+                if (id == null || id !in wantedIds) {
+                    container.removeViewAt(i)
+                }
+            }
+
+            val maxComputed = viewModel.batchMaxComputedSats.value
+            val validation = viewModel.batchValidation.value
+            val street = prefsUtil.streetMode == true
+
+            state.rows.forEachIndexed { idx, row ->
+                val existing = existingById[row.id]
+                val itemView = existing ?: inflater.inflate(R.layout.item_batch_payment_row, container, false).also { v ->
+                    v.tag = row.id
+                    val aEdit = v.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowAddress)
+                    val amtEdit = v.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowAmount)
+                    val lblEdit = v.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowLabel)
+                    aEdit.addTextChangedListener(object : android.text.TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                        override fun afterTextChanged(s: android.text.Editable?) {
+                            if (renderingBatchRows) return
+                            val rid = v.tag as? Long ?: return
+                            val typed = s?.toString().orEmpty()
+                            val cur = viewModel.batchState.value?.rows?.firstOrNull { it.id == rid }
+                            if (cur != null && typed != cur.address) {
+                                viewModel.setBatchRowAddress(rid, typed, BatchEntrySource.TYPED)
+                            }
+                        }
+                    })
+                    amtEdit.addTextChangedListener(object : android.text.TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                        override fun afterTextChanged(s: android.text.Editable?) {
+                            if (renderingBatchRows) return
+                            val rid = v.tag as? Long ?: return
+                            val text = s?.toString()?.trim().orEmpty()
+                            if (text == "••••••") return
+                            val parsed = parseBtcToSatsOrNull(text)
+                            val cur = viewModel.batchState.value?.rows?.firstOrNull { it.id == rid }
+                            if (cur != null && (parsed != cur.amountSats || cur.isMax)) {
+                                viewModel.setBatchRowAmount(rid, parsed)
+                            }
+                        }
+                    })
+                    amtEdit.setOnFocusChangeListener { _, hasFocus ->
+                        if (hasFocus && !renderingBatchRows && amtEdit.text?.toString() == "••••••") {
+                            renderingBatchRows = true
+                            try {
+                                amtEdit.setText("")
+                            } finally {
+                                renderingBatchRows = false
+                            }
+                        }
+                    }
+                    lblEdit.addTextChangedListener(object : android.text.TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                        override fun afterTextChanged(s: android.text.Editable?) {
+                            if (renderingBatchRows) return
+                            val rid = v.tag as? Long ?: return
+                            val text = s?.toString().orEmpty()
+                            val cur = viewModel.batchState.value?.rows?.firstOrNull { it.id == rid }
+                            if (cur != null && text != cur.label) {
+                                viewModel.setBatchRowLabel(rid, text)
+                            }
+                        }
+                    })
+                }
+                if (itemView.parent == null) {
+                    container.addView(itemView, idx.coerceAtMost(container.childCount))
+                } else {
+                    val curIdx = container.indexOfChild(itemView)
+                    if (curIdx != idx) {
+                        container.removeViewAt(curIdx)
+                        container.addView(itemView, idx.coerceAtMost(container.childCount))
+                    }
+                }
+
+                val title = itemView.findViewById<TextView>(R.id.batchRowTitle)
+                val scanBtn = itemView.findViewById<com.google.android.material.button.MaterialButton>(R.id.batchRowScanBtn)
+                val walletBtn = itemView.findViewById<com.google.android.material.button.MaterialButton>(R.id.batchRowWalletBtn)
+                val removeBtn = itemView.findViewById<com.google.android.material.button.MaterialButton>(R.id.batchRowRemoveBtn)
+                val addrLayout = itemView.findViewById<com.google.android.material.textfield.TextInputLayout>(R.id.batchRowAddressLayout)
+                val addrEdit = itemView.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowAddress)
+                val ownInfo = itemView.findViewById<TextView>(R.id.batchRowOwnInfo)
+                val amountEdit = itemView.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowAmount)
+                val maxBtn = itemView.findViewById<com.google.android.material.button.MaterialButton>(R.id.batchRowMaxBtn)
+                val maxNote = itemView.findViewById<TextView>(R.id.batchRowMaxNote)
+                val labelEdit = itemView.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.batchRowLabel)
+                val rowNote = itemView.findViewById<TextView>(R.id.batchRowNote)
+                val actionsRow = itemView.findViewById<LinearLayout>(R.id.batchRowActions)
+                val primaryBtn = itemView.findViewById<com.google.android.material.button.MaterialButton>(R.id.batchRowActionPrimary)
+                val secondaryBtn = itemView.findViewById<com.google.android.material.button.MaterialButton>(R.id.batchRowActionSecondary)
+
+                val oneBased = idx + 1
+                title.text = row.displayName(oneBased)
+
+                // Tap title to view full address card (never masked in Street Mode).
+                title.setOnClickListener {
+                    if (row.address.isNotBlank()) {
+                        showFullAddressCard(row.displayName(oneBased), row.address, row.ownCollectionName, row.ownDerivationPath)
+                    }
+                }
+
+                scanBtn.setOnClickListener {
+                    batchScanTargetRowId = row.id
+                    showScanner(REQUEST_SCAN_PAYMENT)
+                }
+
+                walletBtn.setOnClickListener {
+                    DestinationPickerBottomSheet.newInstance(targetRowId = row.id)
+                        .show(childFragmentManager, "destination_picker_batch")
+                }
+
+                removeBtn.setOnClickListener {
+                    playBatchTransition(250L)
+                    val undo = viewModel.removeBatchPayment(row.id)
+                    if (undo != null) {
+                        com.google.android.material.snackbar.Snackbar.make(
+                            binding.sendRootLayout,
+                            getString(R.string.send_batch_removed_snackbar, row.displayName(oneBased)),
+                            com.google.android.material.snackbar.Snackbar.LENGTH_LONG,
+                        ).setAction(R.string.send_batch_undo) {
+                            playBatchTransition(250L)
+                            viewModel.undoRemoveBatchPayment(undo)
+                        }.show()
+                    }
+                }
+
+                if (!addrEdit.hasFocus() || row.entrySource != BatchEntrySource.TYPED || row.swapInfo != null) {
+                    if (addrEdit.text?.toString().orEmpty() != row.address) {
+                        addrEdit.setText(row.address)
+                    }
+                }
+                addrLayout.setEndIconOnClickListener {
+                    val clip = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    val pasted = clip?.primaryClip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+                    if (pasted.isNotEmpty()) {
+                        viewModel.setBatchRowAddress(row.id, pasted, BatchEntrySource.PASTED)
+                    }
+                }
+
+                if (row.ownCollectionId != null) {
+                    val colName = row.ownCollectionName ?: row.ownCollectionId
+                    val base = if (row.sameCollectionAsFrom) {
+                        getString(R.string.send_batch_same_collection_from, colName)
+                    } else colName
+                    val detail = listOfNotNull(base, row.ownDerivationPath).joinToString(" · ")
+                    ownInfo.text = detail
+                    ownInfo.visibility = View.VISIBLE
+                } else {
+                    ownInfo.visibility = View.GONE
+                }
+
+                val effectiveSats = state.effectiveAmountSats(row, maxComputed)
+                val formattedAmount = when {
+                    street && effectiveSats != null -> "••••••"
+                    effectiveSats != null -> MonetaryUtil.getInstance().getBTCDecimalFormat(effectiveSats)
+                    else -> ""
+                }
+                if (!amountEdit.hasFocus() || row.isMax) {
+                    if (amountEdit.text?.toString().orEmpty() != formattedAmount) {
+                        amountEdit.setText(formattedAmount)
+                    }
+                }
+
+                maxBtn.isSelected = row.isMax
+                maxBtn.setTextColor(
+                    ContextCompat.getColor(
+                        requireContext(),
+                        if (row.isMax) R.color.v3_accent else R.color.txt_grey,
+                    )
+                )
+                maxBtn.setOnClickListener { viewModel.toggleBatchRowMax(row.id) }
+                maxNote.visibility = if (row.isMax) View.VISIBLE else View.GONE
+
+                if (!labelEdit.hasFocus() && labelEdit.text?.toString().orEmpty() != row.label) {
+                    labelEdit.setText(row.label)
+                }
+
+                // Per-row advisory / action buttons
+                val postmixBad = validation?.postmixRefusedRowIds?.contains(row.id) == true
+                when {
+                    postmixBad -> {
+                        rowNote.text = getString(R.string.send_batch_postmix_refused)
+                        rowNote.visibility = View.VISIBLE
+                        actionsRow.visibility = View.GONE
+                    }
+                    row.wrongNetwork -> {
+                        rowNote.text = getString(R.string.send_error_wrong_network)
+                        rowNote.visibility = View.VISIBLE
+                        actionsRow.visibility = View.GONE
+                    }
+                    row.invalidAddress -> {
+                        rowNote.text = getString(R.string.send_error_invalid_address)
+                        rowNote.visibility = View.VISIBLE
+                        actionsRow.visibility = View.GONE
+                    }
+                    row.swapInfo != null -> {
+                        rowNote.text = when (row.swapInfo.reason) {
+                            BatchSwapReason.DUPLICATE_OWN -> getString(R.string.send_batch_swapped_duplicate)
+                            else -> getString(R.string.send_batch_swapped_used)
+                        }
+                        rowNote.visibility = View.VISIBLE
+                        actionsRow.visibility = View.VISIBLE
+                        primaryBtn.visibility = View.VISIBLE
+                        primaryBtn.text = getString(R.string.send_batch_undo_keep_original)
+                        primaryBtn.setOnClickListener { viewModel.undoBatchRowSwap(row.id) }
+                        secondaryBtn.visibility = View.GONE
+                    }
+                    row.keptUsedAddress != null -> {
+                        rowNote.text = getString(
+                            if (row.keptViaReentry) R.string.send_batch_kept_reentry
+                            else R.string.send_batch_kept_undo
+                        )
+                        rowNote.visibility = View.VISIBLE
+                        actionsRow.visibility = View.VISIBLE
+                        primaryBtn.visibility = View.VISIBLE
+                        primaryBtn.text = getString(R.string.send_batch_use_fresh)
+                        primaryBtn.setOnClickListener { viewModel.useFreshAfterKeepForBatchRow(row.id) }
+                        secondaryBtn.visibility = View.GONE
+                    }
+                    row.externalUsedInRecords -> {
+                        rowNote.text = getString(R.string.send_batch_external_used)
+                        rowNote.visibility = View.VISIBLE
+                        actionsRow.visibility = View.GONE
+                    }
+                    row.cannotSwapReason != null -> {
+                        rowNote.text = row.cannotSwapReason
+                        rowNote.visibility = View.VISIBLE
+                        actionsRow.visibility = View.GONE
+                    }
+                    row.restoreNote != null -> {
+                        rowNote.text = row.restoreNote
+                        rowNote.visibility = View.VISIBLE
+                        actionsRow.visibility = View.GONE
+                    }
+                    else -> {
+                        rowNote.visibility = View.GONE
+                        actionsRow.visibility = View.GONE
+                    }
+                }
+            }
+        } finally {
+            renderingBatchRows = false
+        }
+    }
+
+    private fun renderBatchValidation(summary: BatchValidationSummary?) {
+        val compose = _fragmentSpendBinding?.fragmentComposeTx ?: return
+        val state = viewModel.batchState.value ?: return
+        if (!state.isBatchMode || summary == null) {
+            compose.batchCarefulReviewNote.visibility = View.GONE
+            compose.batchSummaryCard.visibility = View.GONE
+            return
+        }
+
+        compose.batchOutputCountText.text = getString(
+            if (summary.includesChange) R.string.send_batch_outputs_with_change
+            else R.string.send_batch_outputs_no_change,
+            summary.outputCount,
+        )
+
+        if (summary.carefulReviewNote) {
+            compose.batchCarefulReviewNote.text = getString(
+                R.string.send_batch_careful_review,
+                state.rows.size,
+            )
+            compose.batchCarefulReviewNote.visibility = View.VISIBLE
+        } else {
+            compose.batchCarefulReviewNote.visibility = View.GONE
+        }
+
+        // One calm summary line for the batch (no stacked banners).
+        val dupExt = summary.duplicateExternalGroups.firstOrNull()
+        when {
+            summary.tenPaymentNeedsMax -> {
+                compose.batchSummaryCard.visibility = View.VISIBLE
+                compose.batchSummaryText.text = getString(R.string.send_batch_ten_needs_max)
+                compose.batchSummaryActionBtn.visibility = View.GONE
+            }
+            dupExt != null -> {
+                compose.batchSummaryCard.visibility = View.VISIBLE
+                val nums = dupExt.rowIndices.joinToString(" and ") { (it + 1).toString() }
+                compose.batchSummaryText.text = getString(R.string.send_batch_duplicate_external_summary, nums)
+                compose.batchSummaryActionBtn.visibility = if (dupExt.canMerge) View.VISIBLE else View.GONE
+                compose.batchSummaryActionBtn.text = getString(R.string.send_batch_merge_payments)
+                compose.batchSummaryActionBtn.setOnClickListener {
+                    viewModel.mergeBatchExternalDuplicates(dupExt.scriptKey)
+                }
+            }
+            summary.duplicateOwnGroups.isNotEmpty() -> {
+                compose.batchSummaryCard.visibility = View.VISIBLE
+                compose.batchSummaryText.text = getString(R.string.send_batch_duplicate_own_summary)
+                compose.batchSummaryActionBtn.visibility = View.GONE
+            }
+            state.lastMergeUndo != null && state.lastMergeNote != null -> {
+                compose.batchSummaryCard.visibility = View.VISIBLE
+                compose.batchSummaryText.text = state.lastMergeNote
+                compose.batchSummaryActionBtn.visibility = View.VISIBLE
+                compose.batchSummaryActionBtn.text = getString(R.string.send_batch_undo_merge)
+                compose.batchSummaryActionBtn.setOnClickListener { viewModel.undoBatchMerge() }
+            }
+            summary.unconfirmedFreshnessCollections.isNotEmpty() -> {
+                compose.batchSummaryCard.visibility = View.VISIBLE
+                compose.batchSummaryText.text = getString(
+                    R.string.send_batch_freshness_unconfirmed,
+                    summary.unconfirmedFreshnessCollections.joinToString(", "),
+                )
+                compose.batchSummaryActionBtn.visibility = View.GONE
+            }
+            summary.farAheadCollections.isNotEmpty() -> {
+                compose.batchSummaryCard.visibility = View.VISIBLE
+                compose.batchSummaryText.text = getString(
+                    R.string.send_batch_far_ahead,
+                    summary.farAheadCollections.joinToString(", "),
+                )
+                compose.batchSummaryActionBtn.visibility = View.GONE
+            }
+            summary.externalReusedRowIndices.size >= 2 -> {
+                compose.batchSummaryCard.visibility = View.VISIBLE
+                val nums = summary.externalReusedRowIndices.joinToString(" and ")
+                compose.batchSummaryText.text = getString(R.string.send_batch_external_used_summary, nums)
+                compose.batchSummaryActionBtn.visibility = View.GONE
+            }
+            summary.linkingCollectionNames.isNotEmpty() -> {
+                compose.batchSummaryCard.visibility = View.VISIBLE
+                compose.batchSummaryText.text = getString(
+                    R.string.send_batch_linking_note,
+                    summary.linkingCollectionNames.joinToString(" and "),
+                )
+                compose.batchSummaryActionBtn.visibility = View.GONE
+            }
+            else -> {
+                compose.batchSummaryCard.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun renderBalanceCheck(check: BatchBalanceCheck?) {
+        val compose = _fragmentSpendBinding?.fragmentComposeTx ?: return
+        if (check == null || (!viewModel.isBatchMode() && viewModel.smallChangeOffer.value == null)) {
+            compose.balanceCheckCard.visibility = View.GONE
+            return
+        }
+        compose.balanceCheckCard.visibility = View.VISIBLE
+        val street = prefsUtil.streetMode == true
+        val mode = prefsUtil.balanceDisplayMode
+        val payStr = StreetModeDisplay.formatBalance(check.paymentsSats, mode, street)
+        val chgStr = if (check.changeSats == 0L) {
+            getString(R.string.send_balance_check_change_none)
+        } else {
+            StreetModeDisplay.formatBalance(check.changeSats, mode, street)
+        }
+        // Miner fees are NEVER masked in Street Mode.
+        val feeStr = StreetModeDisplay.formatMinerFee(check.feeSats, mode, street)
+
+        compose.balanceCheckPaymentsRow.text = "${getString(R.string.send_balance_check_payments)}: $payStr"
+        compose.balanceCheckChangeRow.text = "${getString(R.string.send_balance_check_change)}: $chgStr"
+        compose.balanceCheckFeeRow.text = "${getString(R.string.send_balance_check_fee)}: $feeStr"
+        compose.balanceCheckStatusRow.text = if (check.exactMatch) {
+            "${getString(R.string.send_balance_check_title)} · ${getString(R.string.send_balance_check_exact)}"
+        } else {
+            "${getString(R.string.send_balance_check_title)} · ${getString(R.string.send_balance_check_mismatch)}"
+        }
+    }
+
+    private fun renderSmallChangeOffer(offer: SmallChangeOffer?) {
+        val compose = _fragmentSpendBinding?.fragmentComposeTx ?: return
+        if (offer == null) {
+            compose.smallChangeCard.visibility = View.GONE
+            return
+        }
+        compose.smallChangeCard.visibility = View.VISIBLE
+        val street = prefsUtil.streetMode == true
+        if (!offer.accepted) {
+            compose.smallChangeTitle.text = if (street) {
+                getString(R.string.send_small_change_title_masked)
+            } else {
+                getString(R.string.send_small_change_title, formatSatsCompact(offer.changeSats))
+            }
+            compose.smallChangeBody.text = getString(R.string.send_small_change_body)
+            compose.smallChangeActionBtn.text = getString(R.string.send_small_change_action)
+            compose.smallChangeActionBtn.setOnClickListener { viewModel.acceptSmallChangeFold() }
+        } else {
+            compose.smallChangeTitle.text = if (street) {
+                getString(R.string.send_small_change_accepted_title_masked)
+            } else {
+                getString(R.string.send_small_change_accepted_title, formatSatsCompact(offer.changeSats))
+            }
+            compose.smallChangeBody.text = getString(R.string.send_small_change_accepted_body)
+            compose.smallChangeActionBtn.text = getString(R.string.send_batch_undo)
+            compose.smallChangeActionBtn.setOnClickListener { viewModel.undoSmallChangeFold() }
+        }
+    }
+
+    private fun renderBatchStaleAdvisory(advisory: SendViewModel.BatchStaleAdvisory?) {
+        val sheet = _fragmentSpendBinding?.fragmentBroadcastTx ?: return
+        if (advisory == null || advisory.affectedRows.isEmpty()) {
+            sheet.batchStaleAdvisoryCard.visibility = View.GONE
+            return
+        }
+        sheet.batchStaleAdvisoryCard.visibility = View.VISIBLE
+        sheet.batchStaleAdvisoryTitle.text = getString(
+            R.string.send_batch_stale_title,
+            advisory.affectedRows.size,
+        )
+        val detail = advisory.affectedRows.joinToString(", ") {
+            "Payment ${it.ordinal} (${it.collectionName})"
+        }
+        sheet.batchStaleAdvisoryBody.text = "${getString(R.string.send_batch_stale_body)} $detail."
+    }
+
+    private fun showLargePsbtQrWarning(binding: FragmentSpendBinding, bytes: ByteArray?) {
+        val sheet = binding.fragmentBroadcastTx
+        if (bytes == null || bytes.size < LARGE_PSBT_QR_WARNING_BYTES) {
+            sheet.largePsbtQrWarningCard.visibility = View.GONE
+            return
+        }
+        val kb = String.format(Locale.US, "%.1f", bytes.size / 1024.0)
+        sheet.largePsbtQrWarningTitle.text = getString(R.string.send_qr_large_warning_title, kb)
+        sheet.largePsbtQrWarningCard.visibility = View.VISIBLE
+    }
+
+    private fun showFullAddressCard(
+        title: String,
+        address: String,
+        collectionName: String?,
+        derivationPath: String?,
+    ) {
+        val detail = buildString {
+            if (!collectionName.isNullOrBlank()) {
+                append(collectionName)
+                if (!derivationPath.isNullOrBlank()) append(" · ").append(derivationPath)
+                append("\n\n")
+            }
+            append(address)
+        }
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(requireContext())
+            .setTitle(title)
+            .setMessage(detail)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    private fun formatSatsCompact(sats: Long): String =
+        NumberFormat.getIntegerInstance(Locale.US).format(sats) + " sats"
+
+    private fun parseBtcToSatsOrNull(text: String): Long? {
+        if (text.isEmpty()) return null
+        return try {
+            val bd = java.math.BigDecimal(text)
+            if (bd <= java.math.BigDecimal.ZERO) return null
+            bd.movePointRight(8).setScale(0, java.math.RoundingMode.DOWN).longValueExact()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     companion object {
+        /** #722: around 10 KB, warn that the animated QR may be too large for some hardware signers. */
+        internal const val LARGE_PSBT_QR_WARNING_BYTES = 10_000
         private const val REQUEST_SCAN_PAYMENT = "send_scan_payment"
         private const val REQUEST_SCAN_ADDRESS = "send_scan_address"
         private const val TAG_SCAN = "scan_address"

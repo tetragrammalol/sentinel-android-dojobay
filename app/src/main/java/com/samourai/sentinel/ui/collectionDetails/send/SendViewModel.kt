@@ -352,7 +352,19 @@ class SendViewModel : ViewModel() {
          * it is still working (the prev-tx fetches take a few seconds per
          * coin over Tor).
          */
-        COMPOSING;
+        COMPOSING,
+        /** #722: one or more batch rows still need a valid address or amount. */
+        BATCH_INCOMPLETE,
+        /** #722: 10 payments require one Max payment (no change) to stay within the 10-output cap. */
+        BATCH_TEN_NEEDS_MAX,
+        /** #722: two batch rows pay the same destination script. */
+        BATCH_DUPLICATE_DESTINATION,
+        /** #722: Postmix batch refuses legacy (1...) and nested SegWit (3...) payees. */
+        BATCH_POSTMIX_UNSUPPORTED,
+        /** #722: miner fee exceeds the 1,000 sat/vB hard ceiling. */
+        FEE_LIMIT_EXCEEDED,
+        /** #722: change is below 546 sats dust; user may fold into fee or add a coin. */
+        CHANGE_IS_DUST;
 
         /** #612: a failure that trying again can fix, so the screen offers Retry. */
         val canRetry: Boolean get() = this == PREV_TX_UNVERIFIED || this == DOJO_UNREACHABLE
@@ -368,6 +380,71 @@ class SendViewModel : ViewModel() {
 
     private val _spendBlocker = MutableLiveData(SpendBlocker.NO_ADDRESS)
     val spendBlocker: LiveData<SpendBlocker> = _spendBlocker
+
+    // #722: batched Send compose screen state, validation, balance check, and opt-in small-change fold.
+    private val _batchState = MutableLiveData(BatchSendState())
+    internal val batchState: LiveData<BatchSendState> = _batchState
+
+    private val _batchValidation = MutableLiveData<BatchValidationSummary?>(null)
+    internal val batchValidation: LiveData<BatchValidationSummary?> = _batchValidation
+
+    private val _balanceCheck = MutableLiveData<BatchBalanceCheck?>(null)
+    internal val balanceCheck: LiveData<BatchBalanceCheck?> = _balanceCheck
+
+    private val _smallChangeOffer = MutableLiveData<SmallChangeOffer?>(null)
+    internal val smallChangeOffer: LiveData<SmallChangeOffer?> = _smallChangeOffer
+
+    private val _batchMaxComputedSats = MutableLiveData<Long?>(null)
+    val batchMaxComputedSats: LiveData<Long?> = _batchMaxComputedSats
+
+    private val _batchStaleAdvisory = MutableLiveData<BatchStaleAdvisory?>(null)
+    internal val batchStaleAdvisory: LiveData<BatchStaleAdvisory?> = _batchStaleAdvisory
+
+    /**
+     * #722: explicit user acceptance of folding small change into the miner fee.
+     * Stores the exact total folded fee (selected inputs minus payments) accepted
+     * for the current transaction. Reset to null on every edit to inputs, amounts,
+     * payments or fee rate.
+     */
+    private var acceptedFoldedFeeSats: Long? = null
+    private var currentSourcePubKey: PubKeyModel? = null
+    private var currentSourceCollectionId: String? = null
+
+    /**
+     * #722: immutable capture of the batch compose inputs, kept self-contained so
+     * it can move cleanly into #884's SnapshotRequest when #884 lands.
+     */
+    internal data class BatchComposeRequest(
+        val payments: List<TransactionComposer.Payment>,
+        val paymentLabels: List<String>,
+        val explicitInputs: List<Utxo>?,
+        val selectedFee: Long,
+        val acceptedFoldedFeeSats: Long?,
+    )
+
+    internal data class BatchStaleRow(
+        val rowId: Long,
+        val ordinal: Int,
+        val collectionId: String,
+        val collectionName: String,
+        val pubKey: String,
+        val usedAddress: String,
+        val usedIndex: Int?,
+    )
+
+    internal data class BatchStaleAdvisory(
+        val affectedRows: List<BatchStaleRow>,
+    )
+
+    private var batchLastRequest: BatchComposeRequest? = null
+    private val batchRowCheckJobs = HashMap<Long, Job>()
+
+    private val batchAddressClaim: OwnAddressReservations.MultiHolder =
+        OwnAddressReservations.registerMany {
+            _batchState.value?.heldOwnAddresses().orEmpty()
+        }
+
+    fun isBatchMode(): Boolean = _batchState.value?.isBatchMode == true
 
     /**
      * #612: the Total available amount figure, taken from the same coin
@@ -431,7 +508,10 @@ class SendViewModel : ViewModel() {
             // #873: a full sync round that ends re-checks the reviewed
             // offer too, the way a push or view refresh does. Warning
             // only: the reviewed PSBT is never touched.
-            if (ended) recheckReviewedOfferAfterRound()
+            if (ended) {
+                recheckReviewedOfferAfterRound()
+                recheckBatchAfterSync()
+            }
         }
     }
 
@@ -501,6 +581,7 @@ class SendViewModel : ViewModel() {
      * @return false (nothing changed) if the selection was refused.
      */
     fun setPinnedSelection(outpoints: Set<String>): Boolean {
+        clearSmallChangeAcceptance()
         val resolution = CoinSelection.resolve(outpoints, utxos) { UtxoMetaUtil.has(it) }
         // #679: mid-round a Missing resolution is the half-written pool, not
         // a refused pin - the rows the user ticked existed. Admit the pin;
@@ -530,6 +611,7 @@ class SendViewModel : ViewModel() {
 
     /** #190: back to automatic selection. */
     fun clearPinnedSelection() {
+        clearSmallChangeAcceptance()
         if (_pinnedOutpoints.value.isNullOrEmpty()) return
         _pinnedOutpoints.value = emptySet()
         prepareSpend()
@@ -575,6 +657,9 @@ class SendViewModel : ViewModel() {
         lifecycleOwner: LifecycleOwner,
         mCollection: PubKeyCollection
     ) {
+        currentSourcePubKey = pubKeyModel
+        currentSourceCollectionId = mCollection.id
+        clearSmallChangeAcceptance()
         // #566: a review belongs to the account it was composed against.
         clearReviewedPsbt()
         // #635: a destination belongs to the account it was selected
@@ -640,6 +725,9 @@ class SendViewModel : ViewModel() {
     private var spendGeneration = 0
 
     private fun prepareSpend(): Boolean {
+        if (isBatchMode()) {
+            return prepareBatchSpend()
+        }
         selectedUtxos.clear()
         val generation = ++spendGeneration
         // #679: every fresh verdict starts un-held; the Missing arm below
@@ -763,7 +851,8 @@ class SendViewModel : ViewModel() {
                                 .filter { utxo -> !UtxoMetaUtil.has(utxo) }
                         ),
                         explicitSelection = explicitInputs != null,
-                        spendAll = spendAll
+                        spendAll = spendAll,
+                        acceptedFoldedFeeSats = acceptedFoldedFeeSats,
                     )
                     val sent = transactionComposer.getComposedAmountSats()
                     val fee = transactionComposer.getComposedFeeSats()
@@ -793,9 +882,16 @@ class SendViewModel : ViewModel() {
                         _validSpend.postValue(isValid)
                         if (isValid) {
                             _spendBlocker.postValue(SpendBlocker.NONE)
+                            publishBalanceAndSmallChange(hasMax = spendAll)
                         } else {
                             _spendBlocker.postValue(SpendBlocker.CANNOT_COMPOSE)
+                            _balanceCheck.postValue(null)
+                            _smallChangeOffer.postValue(null)
                         }
+                    }
+                } catch (e: TransactionComposer.FeeLimitException) {
+                    viewModelScope.launch(Dispatchers.Main) {
+                        if (generation == spendGeneration) block(SpendBlocker.FEE_LIMIT_EXCEEDED)
                     }
                 } catch (e: TransactionComposer.ChangeIsDestinationException) {
                     Timber.i(e.message)
@@ -838,8 +934,16 @@ class SendViewModel : ViewModel() {
                     // blocker, no log. The newer compose owns the verdict.
                     throw e
                 } catch (e: Exception) {
+                    val dust = transactionComposer.getLastDustChangeCandidate()
                     viewModelScope.launch(Dispatchers.Main) {
-                        if (generation == spendGeneration) block(SpendBlocker.CANNOT_COMPOSE)
+                        if (generation == spendGeneration) {
+                            if (dust != null) {
+                                publishDustSmallChangeOffer(dust)
+                                block(SpendBlocker.CHANGE_IS_DUST)
+                            } else {
+                                block(SpendBlocker.CANNOT_COMPOSE)
+                            }
+                        }
                     }
                     Timber.e(e, "Compose failed")
                 }
@@ -885,6 +989,7 @@ class SendViewModel : ViewModel() {
      */
     fun setAmountSats(sats: Long) {
         invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
         enteredAmountSats = sats
         spendAll = false
         _spendAllSentSats.value = null
@@ -908,6 +1013,7 @@ class SendViewModel : ViewModel() {
      */
     fun setSpendAll(displayedSats: Long) {
         invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
         enteredAmountSats = displayedSats
         spendAll = true
         _spendAllSentSats.value = null
@@ -991,6 +1097,7 @@ class SendViewModel : ViewModel() {
 
     fun setDestinationAddress(enteredAddress: String) {
         invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
         this.address = enteredAddress
         // #635: a typed or pasted address is an external destination -
         // any pending own-collection walk is superseded.
@@ -1076,6 +1183,7 @@ class SendViewModel : ViewModel() {
         selectedFee = fee.toLong()
         feeInvalid = false
         invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
         prepareSpend()
     }
 
@@ -1178,10 +1286,37 @@ class SendViewModel : ViewModel() {
         val pendingLabel = labelDraft?.takeIf { it.address == address }
         // #722: capture every payment address with the snapshot, so the
         // review's fee warning compares the fee with the sum of payments.
-        val batchPaymentAddresses = transactionComposer.getComposedPayments()
+        val composed = transactionComposer.getComposedPayments()
+        val batchPaymentAddresses = composed
             ?.takeIf { it.size > 1 }
             ?.map { it.address }
-        reviewedPsbt = ReviewedPsbt(raw.copyOf(), outpoints, address, pendingLabel, reviewedOffer(), batchPaymentAddresses)
+        val batchDiagramPayments = if (composed != null && composed.size > 1) {
+            val rows = _batchState.value?.rows.orEmpty()
+            composed.mapIndexed { idx, payment ->
+                val row = rows.getOrNull(idx)
+                BatchPaymentDiagramInfo(
+                    ordinal = idx + 1,
+                    address = payment.address,
+                    label = row?.label?.trim()?.takeIf { it.isNotEmpty() },
+                    isMax = payment.spendAll,
+                )
+            }
+        } else {
+            null
+        }
+        val primaryDest = batchPaymentAddresses?.firstOrNull() ?: address
+        val foldedSmall = transactionComposer.getComposedFoldedSmallChangeSats()
+        reviewedPsbt = ReviewedPsbt(
+            raw.copyOf(),
+            outpoints,
+            primaryDest,
+            pendingLabel,
+            reviewedOffer(),
+            batchPaymentAddresses,
+        ).apply {
+            batchPayments = batchDiagramPayments
+            foldedSmallChangeSats = foldedSmall
+        }
         // #873: a composed PSBT ends the pre-compose swap advisory.
         _autoSwapAdvisory.value = null
         // #730: the review's offer state starts from the phase the
@@ -1305,6 +1440,8 @@ class SendViewModel : ViewModel() {
                     ownFreshness = ownFreshness,
                     reusedOutputs = reusedOutputs,
                     batchPaymentAddresses = snapshot.batchPaymentAddresses,
+                    batchPayments = snapshot.batchPayments,
+                    foldedSmallChangeSats = snapshot.foldedSmallChangeSats,
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -1550,6 +1687,7 @@ class SendViewModel : ViewModel() {
         reviewedPsbt = null
         // #730: a closed review has no offer state.
         _offerReview.value = null
+        _batchStaleAdvisory.value = null
         snapshotError = null
         _psbt.value = ""
         diagramGeneration++
@@ -1743,7 +1881,7 @@ class SendViewModel : ViewModel() {
             start = start,
             ceiling = RECEIVE_WALK_CEILING,
             // #729: and whatever another open Send screen is about to pay
-            usedAddresses = historyAddresses + exclude + OwnAddressReservations.heldByOthers(ownAddressClaim),
+            usedAddresses = historyAddresses + exclude + OwnAddressReservations.heldByOthers(self = ownAddressClaim, selfMulti = batchAddressClaim),
             isLabelled = { it in labelled },
             isRecentlyPaid = { candidate ->
                 walkParams != null &&
@@ -2226,6 +2364,9 @@ class SendViewModel : ViewModel() {
         // #729: a ViewModel that goes away takes its armed label with it.
         PendingDestinationLabel.disarm(this)
         OwnAddressReservations.unregister(ownAddressClaim)
+        OwnAddressReservations.unregister(batchAddressClaim)
+        batchRowCheckJobs.values.forEach { it.cancel() }
+        batchRowCheckJobs.clear()
         super.onCleared()
     }
 
@@ -2280,7 +2421,9 @@ class SendViewModel : ViewModel() {
     ) {
         val record = ownWalkRecord
         val cardTarget = _reusedAddress.value?.verdict?.target?.collectionId
-        val relevant = listOfNotNull(record?.collectionId, cardTarget).distinct()
+        val batchCols = _batchState.value?.takeIf { it.isBatchMode }?.rows
+            ?.mapNotNull { it.ownCollectionId }.orEmpty()
+        val relevant = (listOfNotNull(record?.collectionId, cardTarget) + batchCols).distinct()
         var refresh = false
         for (id in relevant) {
             val state = states[id] ?: continue
@@ -2289,7 +2432,10 @@ class SendViewModel : ViewModel() {
             lastFormSequences[id] = state.sequence
             refresh = true
         }
-        if (refresh) refreshFreshnessNotes()
+        if (refresh) {
+            refreshFreshnessNotes()
+            recheckBatchAfterSync()
+        }
     }
 
     /**
@@ -2368,6 +2514,864 @@ class SendViewModel : ViewModel() {
         null
     }
 
+
+    // =========================================================================
+    // #722: Batched Send compose screen & opt-in small-change folding
+    // =========================================================================
+
+    private fun clearSmallChangeAcceptance() {
+        acceptedFoldedFeeSats = null
+        val cur = _smallChangeOffer.value
+        if (cur != null && cur.accepted) {
+            _smallChangeOffer.postValue(cur.copy(accepted = false))
+        }
+    }
+
+    private fun publishBalanceAndSmallChange(hasMax: Boolean) {
+        val inputsTotal = transactionComposer.getComposedInputTotalSats() ?: return
+        val fee = transactionComposer.getComposedFeeSats() ?: return
+        val change = transactionComposer.getComposedChangeSats() ?: 0L
+        val payments = transactionComposer.getComposedPayments()?.sumOf { it.amountSats }
+            ?: transactionComposer.getComposedAmountSats() ?: 0L
+        val folded = transactionComposer.getComposedFoldedSmallChangeSats()
+        _balanceCheck.postValue(
+            BatchBalanceCheck(
+                inputsSats = inputsTotal,
+                paymentsSats = payments,
+                changeSats = change,
+                feeSats = fee,
+                foldedSmallChangeSats = folded,
+            )
+        )
+        val feeNoChange = transactionComposer.getComposedFeeNoChangeSats() ?: fee
+        val maxCeiling = transactionComposer.getComposedMaxFeeCeilingNoChangeSats() ?: Long.MAX_VALUE
+        val changeType = transactionComposer.getComposedChangeAddressType()
+        val offerChange = folded ?: change
+        val offer = SmallChange.evaluate(
+            changeSats = offerChange,
+            changeType = changeType,
+            feeRateSatPerVb = SmallChange.satPerVbFromPerKb(FeeUtil.getInstance().suggestedFee.defaultPerKB.toLong()),
+            inputsTotalSats = inputsTotal,
+            paymentsTotalSats = payments,
+            feeNoChangeSats = feeNoChange,
+            maxAllowedFeeNoChangeSats = maxCeiling,
+            hasMaxPayment = hasMax,
+            accepted = folded != null && acceptedFoldedFeeSats != null,
+        )
+        _smallChangeOffer.postValue(offer)
+    }
+
+    private fun publishDustSmallChangeOffer(e: TransactionComposer.DustChangeCandidate) {
+        val offer = SmallChange.evaluate(
+            changeSats = e.changeSats,
+            changeType = e.changeType,
+            feeRateSatPerVb = SmallChange.satPerVbFromPerKb(FeeUtil.getInstance().suggestedFee.defaultPerKB.toLong()),
+            inputsTotalSats = e.inputTotalSats,
+            paymentsTotalSats = e.paymentsTotalSats,
+            feeNoChangeSats = e.feeNoChangeSats,
+            maxAllowedFeeNoChangeSats = e.maxFeeCeilingNoChangeSats,
+            hasMaxPayment = false,
+            accepted = false,
+        )
+        _smallChangeOffer.postValue(offer)
+        _balanceCheck.postValue(
+            BatchBalanceCheck(
+                inputsSats = e.inputTotalSats,
+                paymentsSats = e.paymentsTotalSats,
+                changeSats = e.changeSats,
+                feeSats = e.inputTotalSats - e.paymentsTotalSats - e.changeSats,
+                foldedSmallChangeSats = null,
+            )
+        )
+    }
+
+    /** User explicitly opted in to fold small change into the miner fee. */
+    fun acceptSmallChangeFold() {
+        val offer = _smallChangeOffer.value ?: return
+        invalidateReviewedSnapshot()
+        acceptedFoldedFeeSats = offer.foldedFeeSats
+        _smallChangeOffer.value = offer.copy(accepted = true)
+        prepareSpend()
+    }
+
+    /** User tapped Undo on a small-change fold, restoring the change output and original fee. */
+    fun undoSmallChangeFold() {
+        invalidateReviewedSnapshot()
+        acceptedFoldedFeeSats = null
+        _smallChangeOffer.value = _smallChangeOffer.value?.copy(accepted = false)
+        prepareSpend()
+    }
+
+    /**
+     * Transition from the uncluttered single-payment screen into batch mode.
+     * Seeds Payment 1 with the current single-payment values and adds Payment 2.
+     */
+    fun enterBatchMode(currentLabel: String = "") {
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        val own = destination as? Destination.Own
+        val seedRow = BatchPaymentRow(
+            id = 1L,
+            address = address.trim(),
+            amountSats = if (enteredAmountSats > 0L) enteredAmountSats else null,
+            label = currentLabel.trim().ifEmpty { destinationLabelDraft?.label.orEmpty() },
+            isMax = spendAll,
+            ownCollectionId = own?.collectionId,
+            ownCollectionName = own?.let { id ->
+                readOwnOutputCollections().firstOrNull { it.id == id.collectionId }?.collectionLabel
+            },
+            ownPubKey = own?.pubKey,
+            ownReceiveIndex = destinationWalkedIndex,
+            ownVerified = own?.verified == true,
+            invalidAddress = address.isNotBlank() && !FormatsUtil.isValidBitcoinAddress(address),
+            wrongNetwork = address.isNotBlank() && isWrongNetworkAddress(address),
+        )
+        val initial = BatchSendState(rows = listOf(seedRow), nextRowId = 2L)
+        val next = BatchReducer.addPayment(initial)
+        _batchState.value = next
+        prepareSpend()
+    }
+
+    fun addBatchPayment() {
+        val current = _batchState.value ?: return
+        if (!current.canAddPayment) return
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        _batchState.value = BatchReducer.addPayment(current)
+        prepareSpend()
+    }
+
+    internal fun removeBatchPayment(rowId: Long): BatchUndoSnapshot.RemovedRow? {
+        val current = _batchState.value ?: return null
+        val (next, undo) = BatchReducer.removePayment(current, rowId)
+        if (undo == null) return null
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        batchRowCheckJobs.remove(rowId)?.cancel()
+        _batchState.value = next
+        if (!next.isBatchMode) {
+            val sole = next.rows.first()
+            address = sole.address
+            enteredAmountSats = sole.amountSats ?: 0L
+            spendAll = sole.isMax
+            destination = if (sole.ownCollectionId != null && sole.ownPubKey != null) {
+                Destination.Own(sole.ownCollectionId, sole.ownPubKey, sole.address, sole.ownVerified)
+            } else {
+                Destination.External(sole.address)
+            }
+            _batchValidation.value = null
+            _batchMaxComputedSats.value = null
+        }
+        prepareSpend()
+        return undo
+    }
+
+    internal fun undoRemoveBatchPayment(snapshot: BatchUndoSnapshot.RemovedRow) {
+        val current = _batchState.value ?: return
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        val restored = BatchReducer.undoRemove(current, snapshot)
+        _batchState.value = restored
+        val restoredRow = restored.rows.firstOrNull { it.id == snapshot.row.id }
+        if (restoredRow != null && restoredRow.ownCollectionId != null && restoredRow.ownPubKey != null) {
+            val held = current.heldOwnAddresses()
+            if (restoredRow.address in held) {
+                resolveFreshAddressForBatchRow(
+                    rowId = restoredRow.id,
+                    collectionId = restoredRow.ownCollectionId,
+                    pubKeyStr = restoredRow.ownPubKey,
+                    reason = BatchSwapReason.RESTORED_TAKEN,
+                    originalIndex = restoredRow.ownReceiveIndex,
+                )
+            }
+        }
+        prepareSpend()
+    }
+
+    fun toggleBatchRowMax(rowId: Long) {
+        val current = _batchState.value ?: return
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        _batchState.value = BatchReducer.toggleMax(current, rowId)
+        prepareSpend()
+    }
+
+    fun setBatchRowAmount(rowId: Long, amountSats: Long?) {
+        val current = _batchState.value ?: return
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        _batchState.value = BatchReducer.setRowAmount(current, rowId, amountSats)
+        prepareSpend()
+    }
+
+    fun setBatchRowLabel(rowId: Long, label: String) {
+        val current = _batchState.value ?: return
+        invalidateReviewedSnapshot()
+        _batchState.value = BatchReducer.setRowLabel(current, rowId, label)
+    }
+
+    internal fun setBatchRowAddress(
+        rowId: Long,
+        rawAddress: String,
+        source: BatchEntrySource,
+    ) {
+        val current = _batchState.value ?: return
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        val trimmed = rawAddress.trim()
+        val valid = trimmed.isNotEmpty() && FormatsUtil.isValidBitcoinAddress(trimmed)
+        val wrongNet = trimmed.isNotEmpty() && isWrongNetworkAddress(trimmed)
+        val params = SentinelState.getNetworkParam()
+        val next = BatchReducer.setRowAddress(
+            state = current,
+            rowId = rowId,
+            rawAddress = trimmed,
+            source = source,
+            isValidAddress = valid,
+            isWrongNetwork = wrongNet,
+            sameScript = { a, b -> sameScriptSafe(a, b, params) },
+        )
+        _batchState.value = next
+        prepareSpend()
+        val updatedRow = next.rows.firstOrNull { it.id == rowId } ?: return
+        if (valid && !wrongNet && !updatedRow.handEditPausedAutoSwap) {
+            inspectBatchRowAddressAsync(rowId, updatedRow.address)
+        }
+    }
+
+    fun setBatchRowOwnDestination(rowId: Long, collectionId: String, pub: PubKeyModel) {
+        val current = _batchState.value ?: return
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        val collectionName = readOwnOutputCollections()
+            .firstOrNull { it.id == collectionId }?.collectionLabel
+        val fromId = selectedCollectionId()
+        val nextRows = current.rows.map { row ->
+            if (row.id == rowId) {
+                row.copy(
+                    entrySource = BatchEntrySource.PICKED,
+                    ownCollectionId = collectionId,
+                    ownCollectionName = collectionName,
+                    ownPubKey = pub.pubKey,
+                    ownVerified = false,
+                    sameCollectionAsFrom = (fromId != null && fromId == collectionId),
+                    swapInfo = null,
+                    keptUsedAddress = null,
+                    keptViaReentry = false,
+                    handEditPausedAutoSwap = false,
+                    invalidAddress = false,
+                    wrongNetwork = false,
+                    restoreNote = null,
+                )
+            } else row
+        }
+        _batchState.value = current.copy(rows = nextRows)
+        resolveFreshAddressForBatchRow(
+            rowId = rowId,
+            collectionId = collectionId,
+            pubKeyStr = pub.pubKey,
+            reason = null,
+            originalIndex = null,
+        )
+    }
+
+    fun undoBatchRowSwap(rowId: Long) {
+        val current = _batchState.value ?: return
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        _batchState.value = BatchReducer.undoRowSwap(current, rowId)
+        prepareSpend()
+    }
+
+    fun useFreshAfterKeepForBatchRow(rowId: Long) {
+        val current = _batchState.value ?: return
+        val row = current.rows.firstOrNull { it.id == rowId } ?: return
+        val colId = row.ownCollectionId ?: return
+        val pubKey = row.ownPubKey ?: return
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        resolveFreshAddressForBatchRow(
+            rowId = rowId,
+            collectionId = colId,
+            pubKeyStr = pubKey,
+            reason = null,
+            originalIndex = row.ownReceiveIndex,
+            clearKept = true,
+        )
+    }
+
+    fun mergeBatchExternalDuplicates(scriptKey: String) {
+        val current = _batchState.value ?: return
+        val params = SentinelState.getNetworkParam()
+        val (next, _) = BatchReducer.mergeExternalDuplicates(current, scriptKey) { addr ->
+            scriptKeySafe(addr, params)
+        }
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        _batchState.value = next
+        prepareSpend()
+    }
+
+    fun undoBatchMerge() {
+        val current = _batchState.value ?: return
+        val undo = current.lastMergeUndo ?: return
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        _batchState.value = BatchReducer.undoMerge(current, undo)
+        prepareSpend()
+    }
+
+    /**
+     * #722: re-check batch own-collection addresses after a sync finishes.
+     *
+     * Before Compose (reviewedPsbt == null): automatically swaps every
+     * affected own-collection row to a distinct verified fresh address,
+     * leaving rows with an explicit keep override or hand-edit pause
+     * untouched.
+     *
+     * After Compose (reviewedPsbt != null): never modifies the built
+     * transaction silently; publishes one combined [BatchStaleAdvisory]
+     * naming every affected own-collection payment.
+     */
+    private fun recheckBatchAfterSync() {
+        val state = _batchState.value ?: return
+        if (!state.isBatchMode) return
+        val params = SentinelState.getNetworkParam() ?: return
+        val collections = readOwnOutputCollections()
+        val snapshot = reviewedPsbt
+        if (snapshot == null) {
+            val candidates = state.rows.filter { row ->
+                row.ownCollectionId != null &&
+                    row.ownPubKey != null &&
+                    row.address.isNotBlank() &&
+                    !row.handEditPausedAutoSwap &&
+                    row.keptUsedAddress == null
+            }
+            if (candidates.isEmpty()) return
+            viewModelScope.launch(Dispatchers.Default) {
+                for (row in candidates) {
+                    val used = isAddressUsedInLocalRecords(row.address, params, collections)
+                    withContext(Dispatchers.Main) {
+                        val cur = _batchState.value?.rows?.firstOrNull { it.id == row.id } ?: return@withContext
+                        if (cur.address != row.address || cur.keptUsedAddress != null || cur.handEditPausedAutoSwap) {
+                            return@withContext
+                        }
+                        if (used) {
+                            resolveFreshAddressForBatchRow(
+                                rowId = cur.id,
+                                collectionId = cur.ownCollectionId ?: return@withContext,
+                                pubKeyStr = cur.ownPubKey ?: return@withContext,
+                                reason = BatchSwapReason.USED,
+                                originalIndex = cur.ownReceiveIndex,
+                            )
+                        } else if (cur.freshnessUnconfirmed != null) {
+                            updateBatchRow(cur.id) { it.copy(freshnessUnconfirmed = null) }
+                            prepareSpend()
+                        }
+                    }
+                }
+            }
+        } else {
+            val reviewedAddrs = snapshot.batchPaymentAddresses ?: return
+            val ownRows = state.rows.mapIndexedNotNull { idx, row ->
+                val addr = reviewedAddrs.getOrNull(idx) ?: return@mapIndexedNotNull null
+                val colId = row.ownCollectionId ?: return@mapIndexedNotNull null
+                val pubKey = row.ownPubKey ?: return@mapIndexedNotNull null
+                if (row.keptUsedAddress != null && sameScriptSafe(row.keptUsedAddress, addr, params)) {
+                    return@mapIndexedNotNull null
+                }
+                Triple(idx + 1, row, Triple(colId, pubKey, addr))
+            }
+            if (ownRows.isEmpty()) return
+            viewModelScope.launch(Dispatchers.Default) {
+                val stale = mutableListOf<BatchStaleRow>()
+                for ((ordinal, row, info) in ownRows) {
+                    val (colId, pubKey, addr) = info
+                    if (isAddressUsedInLocalRecords(addr, params, collections)) {
+                        stale += BatchStaleRow(
+                            rowId = row.id,
+                            ordinal = ordinal,
+                            collectionId = colId,
+                            collectionName = row.ownCollectionName ?: colId,
+                            pubKey = pubKey,
+                            usedAddress = addr,
+                            usedIndex = row.ownReceiveIndex,
+                        )
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    if (reviewedPsbt !== snapshot) return@withContext
+                    _batchStaleAdvisory.value = if (stale.isNotEmpty()) BatchStaleAdvisory(stale) else null
+                }
+            }
+        }
+    }
+
+    /**
+     * Recompose all affected own-collection batch rows after a post-compose
+     * sync showed their addresses became used (State 14), leaving any rows
+     * where the user chose to keep the original untouched.
+     */
+    fun recomposeBatchWithFreshAddresses() {
+        val advisory = _batchStaleAdvisory.value ?: return
+        _batchStaleAdvisory.value = null
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        for (stale in advisory.affectedRows) {
+            resolveFreshAddressForBatchRow(
+                rowId = stale.rowId,
+                collectionId = stale.collectionId,
+                pubKeyStr = stale.pubKey,
+                reason = BatchSwapReason.USED,
+                originalIndex = stale.usedIndex,
+            )
+        }
+    }
+
+    private fun selectedCollectionId(): String? = currentSourceCollectionId
+
+    private fun isPostmixSourceAccount(): Boolean = try {
+        val key = currentSourcePubKey?.pubKey ?: return false
+        val xpub = com.samourai.wallet.util.XPUB(key)
+        xpub.decode()
+        (xpub.child + HARDENED_ACCOUNT_OFFSET) == POSTMIX_ACCOUNT_INDEX_VM
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun isPostmixIncompatibleBatchAddress(addr: String): Boolean = try {
+        !FormatsUtil.isValidBech32(addr.trim())
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun sameScriptSafe(a: String, b: String, params: org.bitcoinj.core.NetworkParameters?): Boolean {
+        if (a.equals(b, ignoreCase = true)) return true
+        if (params == null) return false
+        val ka = scriptKeySafe(a, params) ?: return false
+        val kb = scriptKeySafe(b, params) ?: return false
+        return ka == kb
+    }
+
+    private fun scriptKeySafe(addr: String, params: org.bitcoinj.core.NetworkParameters?): String? {
+        if (params == null) return addr.trim().lowercase()
+        return try {
+            ownScriptKey(scriptForAddress(addr.trim(), params))
+        } catch (_: Exception) {
+            addr.trim().lowercase()
+        }
+    }
+
+    private fun inspectBatchRowAddressAsync(rowId: Long, addr: String) {
+        batchRowCheckJobs.remove(rowId)?.cancel()
+        val params = SentinelState.getNetworkParam() ?: return
+        val collections = readOwnOutputCollections()
+        val activeIsTestnet = SentinelState.isTestNet()
+        val fromId = selectedCollectionId()
+        batchRowCheckJobs[rowId] = viewModelScope.launch(Dispatchers.Default) {
+            val matches: List<OwnOutputMatch> = try {
+                val script = scriptForAddress(addr, params)
+                identifyPaymentCollections(
+                    destination = addr,
+                    params = params,
+                    collections = collections,
+                    activeIsTestnet = activeIsTestnet,
+                    pickedCollectionId = null,
+                    checkCancelled = { },
+                )[ownScriptKey(script)].orEmpty()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (matches.isNotEmpty()) {
+                val first = matches.first()
+                val col = collections.firstOrNull { it.id == first.collectionId }
+                val colName = col?.collectionLabel?.ifBlank { col.id } ?: first.collectionId
+                val pub = col?.pubs?.firstOrNull { it.pubKey == first.pubKey }
+                val stateNow = _batchState.value ?: return@launch
+                val rowNow = stateNow.rows.firstOrNull { it.id == rowId } ?: return@launch
+                if (rowNow.address != addr) return@launch
+                val isDuplicateOwn = stateNow.rows.any { other ->
+                    other.id != rowId && sameScriptSafe(other.address, addr, params)
+                }
+                val isUsedLocally = isAddressUsedInLocalRecords(addr, params, collections)
+                val keptThis = rowNow.keptUsedAddress != null &&
+                    sameScriptSafe(rowNow.keptUsedAddress, addr, params)
+
+                if ((isUsedLocally || isDuplicateOwn) && !keptThis && !rowNow.handEditPausedAutoSwap && pub != null) {
+                    val syncInFlight = isSyncInFlight(SyncStateBus.syncState.value ?: SyncState.Idle)
+                    if (syncInFlight) {
+                        withContext(Dispatchers.Main) {
+                            updateBatchRow(rowId) {
+                                it.copy(
+                                    ownCollectionId = first.collectionId,
+                                    ownCollectionName = colName,
+                                    ownPubKey = first.pubKey,
+                                    ownVerified = true,
+                                    sameCollectionAsFrom = (fromId != null && fromId == first.collectionId),
+                                    freshnessUnconfirmed = "$colName is syncing",
+                                )
+                            }
+                            prepareSpend()
+                        }
+                        return@launch
+                    }
+                    withContext(Dispatchers.Main) {
+                        resolveFreshAddressForBatchRow(
+                            rowId = rowId,
+                            collectionId = first.collectionId,
+                            pubKeyStr = first.pubKey,
+                            reason = if (isDuplicateOwn) BatchSwapReason.DUPLICATE_OWN else BatchSwapReason.USED,
+                            originalIndex = first.index,
+                        )
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        updateBatchRow(rowId) {
+                            it.copy(
+                                ownCollectionId = first.collectionId,
+                                ownCollectionName = colName,
+                                ownPubKey = first.pubKey,
+                                ownReceiveIndex = first.index,
+                                ownVerified = true,
+                                sameCollectionAsFrom = (fromId != null && fromId == first.collectionId),
+                                cannotSwapReason = if ((isUsedLocally || isDuplicateOwn) && pub == null) {
+                                    "No fresh receive address is available for this account."
+                                } else null,
+                            )
+                        }
+                        prepareSpend()
+                    }
+                }
+            } else {
+                // External address: check ONLY our own local records (never Dojo).
+                val usedLocally = isAddressUsedInLocalRecords(addr, params, collections)
+                withContext(Dispatchers.Main) {
+                    updateBatchRow(rowId) {
+                        if (it.address != addr) it
+                        else it.copy(externalUsedInRecords = usedLocally)
+                    }
+                    prepareSpend()
+                }
+            }
+        }
+    }
+
+    private suspend fun isAddressUsedInLocalRecords(
+        addr: String,
+        params: org.bitcoinj.core.NetworkParameters,
+        collections: List<PubKeyCollection>,
+    ): Boolean {
+        val network = RecentlyPaidOwnAddresses.networkName(SentinelState.isTestNet())
+        if (RecentlyPaidOwnAddresses.containsAddress(network, addr, params)) return true
+        return try {
+            val labelled = labelRepository.labelledAddrRefs()
+            if (addr in labelled || addr.lowercase() in labelled) return true
+            collections.any { c ->
+                c.pubs.any { p ->
+                    txDao.getAllForPub(c.id, p.pubKey).any { tx ->
+                        tx.out.any { out -> out.addr.equals(addr, ignoreCase = true) }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun resolveFreshAddressForBatchRow(
+        rowId: Long,
+        collectionId: String,
+        pubKeyStr: String,
+        reason: BatchSwapReason?,
+        originalIndex: Int?,
+        clearKept: Boolean = false,
+    ) {
+        batchRowCheckJobs.remove(rowId)?.cancel()
+        val collections = readOwnOutputCollections()
+        val col = collections.firstOrNull { it.id == collectionId } ?: return
+        val pub = col.pubs.firstOrNull { it.pubKey == pubKeyStr } ?: return
+        val colName = col.collectionLabel.ifBlank { col.id }
+        val fromId = selectedCollectionId()
+        val stateNow = _batchState.value ?: return
+        val exclude = HashSet<String>().apply {
+            addAll(stateNow.heldOwnAddresses(excludingRowId = rowId))
+            addAll(OwnAddressReservations.heldByOthers(self = ownAddressClaim, selfMulti = batchAddressClaim))
+        }
+        val holders = collections.flatMap { c ->
+            c.pubs.filter { it.pubKey == pubKeyStr }.map { c.id to it }
+        }
+        val startIndex = holders.maxOfOrNull { it.second.account_index } ?: pub.account_index
+        val historyKeys = holders.map { it.first to it.second.pubKey }
+        val activeIsTestnet = SentinelState.isTestNet()
+
+        batchRowCheckJobs[rowId] = viewModelScope.launch(Dispatchers.Default) {
+            val (walk, verified) = walkOwnFresh(
+                pub = pub,
+                start = startIndex,
+                historyKeys = historyKeys,
+                exclude = exclude,
+                activeIsTestnet = activeIsTestnet,
+            )
+            withContext(Dispatchers.Main) {
+                val latest = _batchState.value ?: return@withContext
+                when (walk) {
+                    is FreshWalk.Found -> {
+                        val farAhead = (walk.index - startIndex) > BatchReducer.FAR_AHEAD_GAP_THRESHOLD
+                        val path = com.samourai.sentinel.util.receivePathFor(
+                            pub.copy(account_index = walk.index),
+                            activeIsTestnet,
+                        )
+                        val nextState = when {
+                            reason != null -> BatchReducer.applyAutoSwap(
+                                state = latest,
+                                rowId = rowId,
+                                freshAddress = walk.address,
+                                freshIndex = walk.index,
+                                freshDerivationPath = path,
+                                collectionId = collectionId,
+                                collectionName = colName,
+                                pubKey = pubKeyStr,
+                                originalIndex = originalIndex,
+                                reason = reason,
+                                sameCollectionAsFrom = (fromId != null && fromId == collectionId),
+                                farAheadWarning = farAhead,
+                            )
+                            clearKept -> BatchReducer.useFreshAfterKeep(
+                                state = latest,
+                                rowId = rowId,
+                                freshAddress = walk.address,
+                                freshIndex = walk.index,
+                                freshDerivationPath = path,
+                                farAheadWarning = farAhead,
+                            )
+                            else -> latest.copy(
+                                rows = latest.rows.map { r ->
+                                    if (r.id == rowId) {
+                                        r.copy(
+                                            address = walk.address,
+                                            ownCollectionId = collectionId,
+                                            ownCollectionName = colName,
+                                            ownPubKey = pubKeyStr,
+                                            ownReceiveIndex = walk.index,
+                                            ownDerivationPath = path,
+                                            ownVerified = verified,
+                                            sameCollectionAsFrom = (fromId != null && fromId == collectionId),
+                                            farAheadWarning = farAhead,
+                                            invalidAddress = false,
+                                            wrongNetwork = false,
+                                        )
+                                    } else r
+                                }
+                            )
+                        }
+                        _batchState.value = nextState
+                        prepareSpend()
+                    }
+                    is FreshWalk.Exhausted -> {
+                        updateBatchRow(rowId) {
+                            it.copy(
+                                ownVerified = false,
+                                cannotSwapReason = "No unused address found within 100 indexes.",
+                            )
+                        }
+                        prepareSpend()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun updateBatchRow(rowId: Long, transform: (BatchPaymentRow) -> BatchPaymentRow) {
+        val current = _batchState.value ?: return
+        _batchState.value = current.copy(
+            rows = current.rows.map { if (it.id == rowId) transform(it) else it }
+        )
+    }
+
+    private fun prepareBatchSpend(): Boolean {
+        selectedUtxos.clear()
+        val generation = ++spendGeneration
+        verdictHeld = false
+
+        val selection = CoinSelection.resolve(
+            _pinnedOutpoints.value ?: emptySet(),
+            utxos
+        ) { UtxoMetaUtil.has(it) }
+        _pinnedTotal.postValue((selection as? CoinSelection.Resolution.Pinned)?.totalSats)
+
+        val state = _batchState.value ?: return block(SpendBlocker.BATCH_INCOMPLETE)
+        val params = SentinelState.getNetworkParam()
+        val isPostmix = isPostmixSourceAccount()
+
+        val summary = BatchReducer.validate(
+            state = state,
+            isPostmixSource = isPostmix,
+            isPostmixIncompatibleAddress = { isPostmixIncompatibleBatchAddress(it) },
+            scriptKeyOf = { scriptKeySafe(it, params) },
+            hasChangeOutput = !state.hasMax && acceptedFoldedFeeSats == null,
+            smallChangeFolded = acceptedFoldedFeeSats != null,
+        )
+        _batchValidation.postValue(summary)
+
+        if (summary.tenPaymentNeedsMax) {
+            return block(SpendBlocker.BATCH_TEN_NEEDS_MAX)
+        }
+        if (summary.postmixRefusedRowIds.isNotEmpty()) {
+            return block(SpendBlocker.BATCH_POSTMIX_UNSUPPORTED)
+        }
+        if (summary.duplicateExternalGroups.isNotEmpty() || summary.duplicateOwnGroups.isNotEmpty()) {
+            return block(SpendBlocker.BATCH_DUPLICATE_DESTINATION)
+        }
+        if (summary.hasBlockingIssue) {
+            return block(SpendBlocker.BATCH_INCOMPLETE)
+        }
+        if (!dojoPaired()) {
+            return block(SpendBlocker.NO_DOJO)
+        }
+        if (utxos.isEmpty() || spendableSats() <= 0L) {
+            return block(SpendBlocker.NO_FUNDS)
+        }
+        if (feeInvalid) {
+            return block(SpendBlocker.INVALID_FEE)
+        }
+
+        val fixedSum = state.rows.filterNot { it.isMax }.sumOf { it.amountSats ?: 0L }
+        val explicitInputs: List<Utxo>? = when (selection) {
+            is CoinSelection.Resolution.Auto -> null
+            is CoinSelection.Resolution.Blocked -> return block(SpendBlocker.SELECTION_BLOCKED)
+            is CoinSelection.Resolution.Missing -> {
+                if (isSyncInFlight(SyncStateBus.syncState.value ?: SyncState.Idle)) {
+                    verdictHeld = true
+                    _validSpend.postValue(false)
+                    _minerFee.postValue("")
+                    _composing.postValue(false)
+                    return false
+                }
+                return block(SpendBlocker.SELECTION_MISSING)
+            }
+            is CoinSelection.Resolution.Pinned -> {
+                if (fixedSum > selection.totalSats) {
+                    return block(SpendBlocker.SELECTION_INSUFFICIENT)
+                }
+                selection.utxos
+            }
+        }
+        if (explicitInputs == null && fixedSum > spendableSats()) {
+            return block(SpendBlocker.INSUFFICIENT_FUNDS)
+        }
+
+        val payments = state.rows.map { row ->
+            TransactionComposer.Payment(
+                address = row.address.trim(),
+                amountSats = if (row.isMax) 0L else (row.amountSats ?: 0L),
+                spendAll = row.isMax,
+            )
+        }
+        val request = BatchComposeRequest(
+            payments = payments,
+            paymentLabels = state.rows.map { it.label.trim() },
+            explicitInputs = explicitInputs,
+            selectedFee = selectedFee,
+            acceptedFoldedFeeSats = acceptedFoldedFeeSats,
+        )
+        batchLastRequest = request
+
+        job?.let { if (it.isActive) it.cancel() }
+        _validSpend.value = false
+        _composing.value = true
+        block(SpendBlocker.COMPOSING)
+
+        job = viewModelScope.launch(Dispatchers.Default) {
+            try {
+                val selectable = ArrayList<Utxo>(
+                    utxosSelectableForSend(request.explicitInputs ?: utxos)
+                        .filter { utxo -> !UtxoMetaUtil.has(utxo) }
+                )
+                val isValid = transactionComposer.composePayments(
+                    inputUtxos = selectable,
+                    payments = request.payments,
+                    inputFee = request.selectedFee,
+                    explicitSelection = request.explicitInputs != null,
+                    acceptedFoldedFeeSats = request.acceptedFoldedFeeSats,
+                )
+                val composed = transactionComposer.getComposedPayments()
+                val fee = transactionComposer.getComposedFeeSats()
+                val maxSent = composed?.firstOrNull { it.spendAll }?.amountSats
+                withContext(Dispatchers.Main) {
+                    if (generation != spendGeneration) return@withContext
+                    _composing.postValue(false)
+                    if (SyncRoundSignal.isRoundInFlight) {
+                        verdictHeld = true
+                        _validSpend.postValue(false)
+                        _minerFee.postValue("")
+                        _roundNotice.postValue(R.string.send_syncing_input_note)
+                        return@withContext
+                    }
+                    _roundNotice.postValue(null)
+                    _batchMaxComputedSats.postValue(if (isValid) maxSent else null)
+                    _minerFee.postValue(if (isValid && fee != null) formatFee(fee) else "")
+                    _validSpend.postValue(isValid)
+                    if (isValid) {
+                        _spendBlocker.postValue(SpendBlocker.NONE)
+                        publishBalanceAndSmallChange(hasMax = state.hasMax)
+                    } else {
+                        _spendBlocker.postValue(SpendBlocker.CANNOT_COMPOSE)
+                        _balanceCheck.postValue(null)
+                        _smallChangeOffer.postValue(null)
+                    }
+                }
+            } catch (e: TransactionComposer.FeeLimitException) {
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (generation == spendGeneration) block(SpendBlocker.FEE_LIMIT_EXCEEDED)
+                }
+            } catch (e: TransactionComposer.ChangeIsDestinationException) {
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (generation == spendGeneration) block(SpendBlocker.CHANGE_IS_DESTINATION)
+                }
+            } catch (e: TransactionComposer.DuplicateDestinationException) {
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (generation == spendGeneration) block(SpendBlocker.BATCH_DUPLICATE_DESTINATION)
+                }
+            } catch (e: TransactionComposer.InsufficientSelectionException) {
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (generation == spendGeneration) block(SpendBlocker.SELECTION_INSUFFICIENT)
+                }
+            } catch (e: TransactionComposer.PrevTxException) {
+                val reason = if (e.dojoUnreachable) SpendBlocker.DOJO_UNREACHABLE else SpendBlocker.PREV_TX_UNVERIFIED
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (generation == spendGeneration) block(reason)
+                }
+            } catch (e: com.samourai.sentinel.api.ApiService.ApiNotConfigured) {
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (generation == spendGeneration) block(SpendBlocker.NO_DOJO)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.e(e, "Batch compose failed")
+                val dust = transactionComposer.getLastDustChangeCandidate()
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (generation == spendGeneration) {
+                        if (dust != null) {
+                            publishDustSmallChangeOffer(dust)
+                            block(SpendBlocker.CHANGE_IS_DUST)
+                        } else {
+                            block(SpendBlocker.CANNOT_COMPOSE)
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    private companion object BatchVmConstants {
+        const val HARDENED_ACCOUNT_OFFSET = 2147483648L
+        const val POSTMIX_ACCOUNT_INDEX_VM = 2147483646L + 2147483648L
+    }
+
     private class ReviewedPsbt(
         val bytes: ByteArray,
         val outpoints: Set<String>,
@@ -2378,7 +3382,12 @@ class SendViewModel : ViewModel() {
         val offer: ReviewedOffer?,
         /** #722: every payment address of a reviewed batch, captured with its bytes. */
         val batchPaymentAddresses: List<String>? = null,
-    )
+    ) {
+        /** #722: per-payment compose ordinals and labels for the shuffled review diagram. */
+        var batchPayments: List<BatchPaymentDiagramInfo>? = null
+        /** #722: exact small-change amount folded into the miner fee after explicit opt-in. */
+        var foldedSmallChangeSats: Long? = null
+    }
 }
 
 /**

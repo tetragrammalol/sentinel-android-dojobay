@@ -128,6 +128,20 @@ internal data class TxDiagram(
     val unconfirmedFreshness: List<FreshnessNote> = emptyList(),
     /** #722: true when the review pays more than one payment. */
     val isBatch: Boolean = false,
+    /** #722: exact small-change amount folded into the miner fee after explicit user opt-in, or null. */
+    val foldedSmallChangeSats: Long? = null,
+)
+
+/**
+ * #722: per-payment compose metadata passed into [diagramFor] so each
+ * shuffled output carries its 1-based compose ordinal ("Payment 1, 2, 3")
+ * and optional user label.
+ */
+internal data class BatchPaymentDiagramInfo(
+    val ordinal: Int,
+    val address: String,
+    val label: String? = null,
+    val isMax: Boolean = false,
 )
 
 internal fun diagramFor(
@@ -142,9 +156,18 @@ internal fun diagramFor(
     reusedOutputs: Map<String, ReusedOwnAddress> = emptyMap(),
     ownFreshness: FreshnessNote? = null,
     batchPaymentAddresses: List<String>? = null,
+    batchPayments: List<BatchPaymentDiagramInfo>? = null,
+    foldedSmallChangeSats: Long? = null,
 ): TxDiagram {
     val destinationScript = scriptForAddress(destinationAddress, params)
-    val batch = batchPaymentAddresses?.takeIf { it.size > 1 }
+    val batchInfoList: List<BatchPaymentDiagramInfo>? = when {
+        batchPayments != null && batchPayments.size > 1 -> batchPayments
+        batchPaymentAddresses != null && batchPaymentAddresses.size > 1 ->
+            batchPaymentAddresses.mapIndexed { idx, addr ->
+                BatchPaymentDiagramInfo(ordinal = idx + 1, address = addr)
+            }
+        else -> null
+    }
     val rows = mutableListOf<TxDiagramRow>()
     var advisories: List<WhirlpoolAdvisory> = emptyList()
     val reused = mutableListOf<ReusedOwnAddress>()
@@ -161,25 +184,26 @@ internal fun diagramFor(
     var destinationSeen = false
     var paymentSats = 0L
     // Each listed payment matches at most one output, in whatever order
-    // the shuffled transaction carries them.
-    val remainingPayments = batch.orEmpty()
-        .map { it to scriptForAddress(it, params) }
+    // the shuffled transaction carries them, keeping its 1-based compose
+    // ordinal and label.
+    val remainingPayments = batchInfoList.orEmpty()
+        .map { it to scriptForAddress(it.address, params) }
         .toMutableList()
     outputs.forEach { output ->
-        val batchIndex = if (batch != null) {
+        val batchIndex = if (batchInfoList != null) {
             remainingPayments.indexOfFirst { it.second.contentEquals(output.script) }
         } else {
             -1
         }
         val batchPayment = if (batchIndex >= 0) remainingPayments.removeAt(batchIndex).first else null
-        val isDestination = if (batch != null) {
+        val isDestination = if (batchInfoList != null) {
             batchPayment != null
         } else {
             !destinationSeen && output.script.contentEquals(destinationScript)
         }
         if (isDestination) {
             destinationSeen = true
-            paymentSats = if (batch != null) paymentSats + output.sats else output.sats
+            paymentSats = if (batchInfoList != null) paymentSats + output.sats else output.sats
         }
         // #635: the row's own address, resolved once for both the
         // label lookup and the zebra reveal. A destination row pays
@@ -187,7 +211,7 @@ internal fun diagramFor(
         // change, resolved from its script, or null when it does not
         // resolve (the label lookup keeps its ""-keyed miss).
         val rowAddress: String? = if (isDestination) {
-            batchPayment ?: destinationAddress
+            batchPayment?.address ?: destinationAddress
         } else {
             addressOfScript(output.script, params)
         }
@@ -195,7 +219,7 @@ internal fun diagramFor(
         // change keeps its own treatment.
         val matches = if (isDestination) ownOutputs[ownScriptKey(output.script)] else null
         if (isDestination) {
-            if (batch != null) {
+            if (batchInfoList != null) {
                 // The picker only speaks for the destination it chose;
                 // every other payment keeps its own advisory.
                 val fromPicker = destinationFromPicker &&
@@ -218,6 +242,8 @@ internal fun diagramFor(
             }
             reusedOutputs[ownScriptKey(output.script)]?.let { reused += it }
         }
+        val rowLabel = batchPayment?.label?.trim()?.takeIf { it.isNotEmpty() }
+            ?: addressLabels[rowAddress ?: ""]
         rows.add(
             TxDiagramRow(
                 kind = if (isDestination) {
@@ -225,8 +251,8 @@ internal fun diagramFor(
                 } else {
                     TxDiagramRow.Kind.CHANGE
                 },
-                label = addressLabels[rowAddress ?: ""],
-                ordinal = 0,
+                label = rowLabel,
+                ordinal = batchPayment?.ordinal ?: 0,
                 sats = output.sats,
                 address = rowAddress,
                 collections = collectionNamesOf(matches),
@@ -239,7 +265,7 @@ internal fun diagramFor(
         rows = rows,
         feeSats = inputs.sumOf { it.sats } - outputs.sumOf { it.sats },
         paymentSats = paymentSats,
-        spendsEntirely = if (batch != null) {
+        spendsEntirely = if (batchInfoList != null) {
             remainingPayments.isEmpty() &&
                 rows.none { it.kind == TxDiagramRow.Kind.CHANGE }
         } else {
@@ -249,7 +275,8 @@ internal fun diagramFor(
         whirlpoolAdvisories = advisories,
         reusedAddresses = reused,
         unconfirmedFreshness = listOfNotNull(ownFreshness),
-        isBatch = batch != null,
+        isBatch = batchInfoList != null,
+        foldedSmallChangeSats = foldedSmallChangeSats,
     )
 }
 

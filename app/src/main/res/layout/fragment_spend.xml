@@ -349,6 +349,18 @@
                         style="@style/SendAdvisory"
                         android:textColor="@color/white" />
                 </LinearLayout>
+
+                <!-- #722: uncluttered entry point into batched Send mode. -->
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/addPaymentBtn"
+                    style="@style/Widget.MaterialComponents.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="start"
+                    android:layout_marginTop="4dp"
+                    android:text="@string/send_add_payment"
+                    android:textAllCaps="false"
+                    android:textColor="?attr/colorAccent" />
             </LinearLayout>
 
         </com.google.android.material.appbar.AppBarLayout>

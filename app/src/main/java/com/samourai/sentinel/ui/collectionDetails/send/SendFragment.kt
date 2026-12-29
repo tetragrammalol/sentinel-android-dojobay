@@ -3500,7 +3500,7 @@ class SendFragment : Fragment() {
                 if (payment != null && !payment.isMax && sats != null && sats > 0L) {
                     val btcStr = if (street) "••••••" else MonetaryUtil.getInstance().getBTCDecimalFormat(sats)
                     fragmentSpendBinding.btcEditText.setText(btcStr)
-                    if (prefsUtil.fiatDisabled != true && rate.rate > 0) {
+                    if (prefsUtil.fiatDisabled != true && (street || rate.rate > 0)) {
                         val fiatText = if (street) "••••••" else String.format(java.util.Locale.US, "%.2f", (sats.toDouble() / 1e8) * rate.rate)
                         fragmentSpendBinding.fiatEditText.setText(fiatText)
                     } else {

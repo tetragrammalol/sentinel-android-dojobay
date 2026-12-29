@@ -779,13 +779,13 @@ class MultiOutputComposeTest {
     }
 
     @Test
-    fun theSpendAllRestIsAcceptedAtTheDustLimitAndRefusedBelowIt() {
-        // L1: the absorbed leftover is compared with < 546, so 546 is a
-        // valid rest and 545 is refused, on both the batch and the
+    fun theSpendAllRestIsAcceptedAboveTheDustLimitAndRefusedAtOrBelowIt() {
+        // The absorbed leftover must be above 546, so 547 is a
+        // valid rest and 546 is refused, on both the batch and the
         // single-payment absorb path.
         val noChangeP2wpkh = 110L // #797: 79 + 31
-        val acceptedCoin = 546L + noChangeP2wpkh
-        val refusedCoin = 545L + noChangeP2wpkh
+        val acceptedCoin = 547L + noChangeP2wpkh
+        val refusedCoin = 546L + noChangeP2wpkh
         assertTrue(
             legacy(P2WPKH, 0L, listOf(wallet.funded(acceptedCoin, 0)), spendAll = true).startsWith("in=")
         )
@@ -807,9 +807,16 @@ class MultiOutputComposeTest {
         val coin = 100_000L
         assertTrue(
             batch(
-                listOf(pay(P2TR, coin - 546L - noChangeBatch), payRest(P2WPKH)),
+                listOf(pay(P2TR, coin - 547L - noChangeBatch), payRest(P2WPKH)),
                 listOf(wallet.funded(coin, 2))
             ).startsWith("in=")
+        )
+        assertEquals(
+            "refused ComposeException: Amount after fee is dust",
+            batch(
+                listOf(pay(P2TR, coin - 546L - noChangeBatch), payRest(P2WPKH)),
+                listOf(wallet.funded(coin, 4))
+            )
         )
         assertEquals(
             "refused ComposeException: Amount after fee is dust",
@@ -1142,6 +1149,310 @@ class MultiOutputComposeTest {
             "refused ComposeException: Only one payment can spend the rest",
             batch(listOf(payRest(P2TR), pay(P2SH, 1_000L), payRest(P2WPKH)), pinned, explicit = true)
         )
+    }
+
+    // ---- value-balance guard ----
+
+    /** Input values as the PSBT itself records them, read independently of the composer. */
+    private fun psbtInputSum(composer: TransactionComposer): Long {
+        val decoded = decode(composer.getPSBT()?.toBytes() ?: error("composer returned no PSBT"))
+        val params = SentinelState.getNetworkParam()!!
+        return decoded.inputMaps.mapIndexed { i, map ->
+            val witness = map.firstOrNull { it.keyType == (PSBT.PSBT_IN_WITNESS_UTXO.toInt() and 0xff) }
+            val nonWitness = map.firstOrNull { it.keyType == (PSBT.PSBT_IN_NON_WITNESS_UTXO.toInt() and 0xff) }
+            when {
+                witness != null -> TransactionOutput(params, null, witness.value, 0).value.value
+                nonWitness != null -> Transaction(params, nonWitness.value)
+                    .getOutput(decoded.tx.getInput(i.toLong()).outpoint.index).value.value
+                else -> error("input $i has no UTXO record")
+            }
+        }.sum()
+    }
+
+    private fun assertBalances(composer: TransactionComposer, payments: List<String>, change: ByteArray?) {
+        val decoded = decode(composer.getPSBT()?.toBytes() ?: error("composer returned no PSBT"))
+        val inputs = psbtInputSum(composer)
+        val scripts = payments.map { scriptOf(it) }
+        val paid = decoded.tx.outputs.filter { o -> scripts.any { it.contentEquals(o.scriptBytes) } }.sumOf { it.value.value }
+        val changeValue = if (change == null) 0L else decoded.tx.outputs.filter { it.scriptBytes.contentEquals(change) }.sumOf { it.value.value }
+        val fee = inputs - decoded.tx.outputs.sumOf { it.value.value }
+        assertEquals(composer.getComposedFeeSats(), fee)
+        assertEquals("inputs == payments + change + fee", inputs, paid + changeValue + fee)
+        assertTrue("fee $fee must not exceed payments $paid", fee <= paid)
+    }
+
+    private fun refusalOf(composer: TransactionComposer, block: suspend (TransactionComposer) -> Boolean): Throwable? =
+        runBlocking {
+            withTimeout(20_000) {
+                val fee = async { composer.getMinerFee().receive() }
+                try {
+                    block(composer)
+                    fee.await()
+                    null
+                } catch (e: TransactionComposer.ComposeException) {
+                    fee.cancel()
+                    e
+                }
+            }
+        }
+
+    @Test
+    fun theValueBalanceHoldsForSingleBatchSendMaxAndNoChangeTransactions() {
+        // single payment with change
+        var c = composer()
+        composeBatch(c, listOf(pay(P2WPKH, 50_000L)), listOf(wallet.funded(1_000_000L, 0)))
+        assertBalances(c, listOf(P2WPKH), wallet.changeScript)
+
+        // batch with change
+        c = composer()
+        composeBatch(c, listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L), pay(P2SH, 30_000L)), listOf(wallet.funded(1_000_000L, 0)))
+        assertBalances(c, listOf(P2WPKH, P2TR, P2SH), wallet.changeScript)
+
+        // single spend-all
+        c = composer()
+        runBlocking {
+            withTimeout(20_000) {
+                val fee = async { c.getMinerFee().receive() }
+                assertTrue(c.compose(ArrayList(listOf(wallet.funded(300_000L, 0).utxo, wallet.funded(200_000L, 1).utxo)), P2TR, 1000L, 0L, spendAll = true))
+                fee.await()
+            }
+        }
+        assertBalances(c, listOf(P2TR), null)
+
+        // batch send max on pinned coins
+        c = composer()
+        composeBatch(c, listOf(pay(P2TR, 100_000L), payRest(P2WPKH)), listOf(wallet.funded(300_000L, 0), wallet.funded(150_000L, 1)), explicit = true)
+        assertBalances(c, listOf(P2TR, P2WPKH), null)
+
+        // batch that fits exactly, no change
+        val feeNoChange = 153L
+        c = composer()
+        composeBatch(c, listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)), listOf(wallet.funded(90_000L + feeNoChange, 0)))
+        assertBalances(c, listOf(P2WPKH, P2TR), null)
+
+        // legacy and nested inputs, whose values ride in the non-witness UTXO
+        for (purpose in listOf(44, 49)) {
+            val from = Wallet(SentinelState.getNetworkParam()!!, purpose = purpose)
+            c = composer(from)
+            composeBatch(c, listOf(pay(P2WPKH, 50_000L)), listOf(from.funded(1_000_000L, 0)))
+            assertBalances(c, listOf(P2WPKH), from.changeScript)
+        }
+    }
+
+    @Test
+    fun aDroppedChangeOutputIsRefusedInsteadOfBecomingFee() {
+        val c = composer().apply {
+            builtTxFaultForTest = { tx ->
+                val kept = tx.outputs.filterNot { it.scriptBytes.contentEquals(wallet.changeScript) }
+                tx.clearOutputs()
+                kept.forEach { tx.addOutput(it) }
+            }
+        }
+        val failure = refusalOf(c) {
+            it.composePayments(ArrayList(listOf(wallet.funded(1_000_000L, 0).utxo)), listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)), 1000L)
+        }
+        assertTrue("got $failure", failure is TransactionComposer.ValueBalanceException)
+        assertEquals(null, c.getPSBT())
+        assertEquals(null, c.getComposedFeeSats())
+    }
+
+    @Test
+    fun aMiscomputedSendMaxIsRefused() {
+        // The max output loses 50,000 sats, which would go to the miners.
+        val c = composer().apply {
+            builtTxFaultForTest = { tx ->
+                val max = tx.outputs.first { it.scriptBytes.contentEquals(scriptOf(P2WPKH)) }
+                max.value = Coin.valueOf(max.value.value - 50_000L)
+            }
+        }
+        val failure = refusalOf(c) {
+            it.composePayments(
+                ArrayList(listOf(wallet.funded(300_000L, 0).utxo, wallet.funded(150_000L, 1).utxo)),
+                listOf(pay(P2TR, 100_000L), payRest(P2WPKH)),
+                1000L,
+                explicitSelection = true
+            )
+        }
+        assertTrue("got $failure", failure is TransactionComposer.ValueBalanceException)
+        assertEquals(null, c.getPSBT())
+
+        // A single spend-all whose output is short by more than dust.
+        val single = composer().apply {
+            builtTxFaultForTest = { tx ->
+                val out = tx.outputs[0]
+                out.value = Coin.valueOf(out.value.value - 5_000L)
+            }
+        }
+        val singleFailure = refusalOf(single) {
+            it.compose(ArrayList(listOf(wallet.funded(500_000L, 0).utxo)), P2TR, 1000L, 0L, spendAll = true)
+        }
+        assertTrue("got $singleFailure", singleFailure is TransactionComposer.ValueBalanceException)
+    }
+
+    /**
+     * Raises the witness value recorded for native SegWit input 0.
+     * The previous-transaction record is removed from this faulty PSBT:
+     * keeping it would describe the original input, and rewriting it
+     * would not match the transaction id the input spends.
+     */
+    private fun raiseRecordedInput(built: PSBT, by: Long) {
+        val params = SentinelState.getNetworkParam()!!
+        built.setPsbtInputs(ArrayList(built.psbtInputs))
+        built.psbtInputs.removeAll { entry ->
+            entry.keyType?.firstOrNull()?.toInt()?.and(0xff) == (PSBT.PSBT_IN_NON_WITNESS_UTXO.toInt() and 0xff)
+        }
+        val index = built.transaction.getInput(0).outpoint.index
+        for (entry in built.psbtInputs) {
+            val type = entry.keyType?.firstOrNull()?.toInt()?.and(0xff) ?: continue
+            if (type == (PSBT.PSBT_IN_WITNESS_UTXO.toInt() and 0xff)) {
+                val out = TransactionOutput(params, null, entry.data, 0)
+                out.value = Coin.valueOf(out.value.value + by)
+                entry.data = out.bitcoinSerialize()
+            } else if (type == (PSBT.PSBT_IN_NON_WITNESS_UTXO.toInt() and 0xff)) {
+                val prev = Transaction(params, entry.data)
+                val out = prev.getOutput(index)
+                out.value = Coin.valueOf(out.value.value + by)
+                entry.data = prev.bitcoinSerialize()
+            }
+        }
+    }
+
+    @Test
+    fun aNoChangeRemainderBelowDustMayGoToTheFeeButNotDustOrMore() {
+        // The composer refuses dust change, so a sub-dust remainder only
+        // reaches the fee through a fault. Raise the input value the PSBT
+        // records, which leaves every payment as it was and moves the
+        // difference into the fee.
+        val feeNoChange = 153L
+        fun noChangeBatch(extra: Long): Pair<TransactionComposer, Throwable?> {
+            val c = composer().apply { builtPsbtFaultForTest = { raiseRecordedInput(it, extra) } }
+            val failure = refusalOf(c) {
+                it.composePayments(
+                    ArrayList(listOf(wallet.funded(90_000L + feeNoChange, 0).utxo)),
+                    listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)),
+                    1000L
+                )
+            }
+            return c to failure
+        }
+        val dust = 546L
+        val (allowed, allowedFailure) = noChangeBatch(dust - 1)
+        assertEquals("a remainder below dust goes to the fee", null, allowedFailure)
+        val allowedTx = decode(allowed.getPSBT()!!.toBytes()!!).tx
+        assertEquals(feeNoChange + dust - 1, psbtInputSum(allowed) - allowedTx.outputs.sumOf { it.value.value })
+        assertEquals("the reported fee includes the remainder", feeNoChange + dust - 1, allowed.getComposedFeeSats())
+
+        val (refused, refusedFailure) = noChangeBatch(dust)
+        assertTrue("got $refusedFailure", refusedFailure is TransactionComposer.ValueBalanceException)
+        assertEquals(null, refused.getPSBT())
+
+        // With a change output, even one sat above the fee for the rate is refused.
+        val withChange = composer().apply { builtPsbtFaultForTest = { raiseRecordedInput(it, 1L) } }
+        val changeFailure = refusalOf(withChange) {
+            it.composePayments(ArrayList(listOf(wallet.funded(1_000_000L, 0).utxo)), listOf(pay(P2WPKH, 50_000L)), 1000L)
+        }
+        assertTrue("got $changeFailure", changeFailure is TransactionComposer.ValueBalanceException)
+
+        // A send max never leaves a remainder to the fee either.
+        val max = composer().apply { builtPsbtFaultForTest = { raiseRecordedInput(it, 1L) } }
+        val maxFailure = refusalOf(max) {
+            it.composePayments(
+                ArrayList(listOf(wallet.funded(300_000L, 0).utxo, wallet.funded(150_000L, 1).utxo)),
+                listOf(pay(P2TR, 100_000L), payRest(P2WPKH)),
+                1000L,
+                explicitSelection = true
+            )
+        }
+        assertTrue("got $maxFailure", maxFailure is TransactionComposer.ValueBalanceException)
+    }
+
+    @Test
+    fun aFeeAboveThePaymentsIsRefused() {
+        // Pay a small amount from a large coin, then drop the change: the
+        // fee becomes almost the whole coin, far above the payment.
+        val c = composer().apply {
+            builtTxFaultForTest = { tx ->
+                val kept = tx.outputs.filterNot { it.scriptBytes.contentEquals(wallet.changeScript) }
+                tx.clearOutputs()
+                kept.forEach { tx.addOutput(it) }
+            }
+        }
+        val failure = refusalOf(c) {
+            it.composePayments(ArrayList(listOf(wallet.funded(5_000_000L, 0).utxo)), listOf(pay(P2WPKH, 10_000L)), 1000L)
+        }
+        assertTrue("got $failure", failure is TransactionComposer.ValueBalanceException)
+
+        // An otherwise correct transaction whose fee, at the chosen rate,
+        // is still more than its payments.
+        val elevated = SuggestedFee()
+        elevated.defaultPerKB = BigInteger.valueOf(10_000L) // 10 sat/vB
+        FeeUtil.getInstance().suggestedFee = elevated
+        val small = composer()
+        val smallFailure = refusalOf(small) {
+            it.composePayments(
+                ArrayList(listOf(wallet.funded(1_000_000L, 0).utxo)),
+                listOf(pay(P2WPKH, 700L), pay(P2TR, 700L)),
+                1000L
+            )
+        }
+        assertTrue("got " + smallFailure, smallFailure is TransactionComposer.FeeLimitException)
+        assertTrue(smallFailure!!.message!!.contains("more than the payments"))
+        assertEquals(null, small.getPSBT())
+        assertEquals(null, small.getComposedFeeSats())
+
+        // A fee rate above the highest rate the fee controls allow.
+        val suggested = SuggestedFee()
+        suggested.defaultPerKB = BigInteger.valueOf(2_000_000L) // 2000 sat/vB
+        FeeUtil.getInstance().suggestedFee = suggested
+        val high = composer()
+        val highFailure = refusalOf(high) {
+            it.composePayments(ArrayList(listOf(wallet.funded(5_000_000L, 0).utxo)), listOf(pay(P2WPKH, 1_000_000L)), 1000L)
+        }
+        assertTrue("got $highFailure", highFailure is TransactionComposer.FeeLimitException)
+        assertEquals(null, high.getPSBT())
+        assertTrue(highFailure!!.message!!.contains("highest fee rate"))
+    }
+
+    @Test
+    fun missingOrDisagreeingPsbtInputValuesAreRefused() {
+        val missing = composer().apply {
+            builtPsbtFaultForTest = { built ->
+                built.setPsbtInputs(ArrayList(built.psbtInputs.filter { entry ->
+                    val type = entry.keyType?.firstOrNull()?.toInt()?.and(0xff)
+                    type != (PSBT.PSBT_IN_WITNESS_UTXO.toInt() and 0xff) &&
+                        type != (PSBT.PSBT_IN_NON_WITNESS_UTXO.toInt() and 0xff)
+                }))
+            }
+        }
+        val missingFailure = refusalOf(missing) {
+            it.composePayments(
+                ArrayList(listOf(wallet.funded(1_000_000L, 0).utxo)),
+                listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)),
+                1000L
+            )
+        }
+        assertTrue("got " + missingFailure, missingFailure is TransactionComposer.ValueBalanceException)
+        assertEquals(null, missing.getPSBT())
+
+        val disagree = composer().apply {
+            builtPsbtFaultForTest = { built ->
+                val entry = built.psbtInputs.first {
+                    it.keyType?.firstOrNull()?.toInt()?.and(0xff) == (PSBT.PSBT_IN_WITNESS_UTXO.toInt() and 0xff)
+                }
+                val out = TransactionOutput(SentinelState.getNetworkParam()!!, null, entry.data, 0)
+                out.value = Coin.valueOf(out.value.value + 1L)
+                entry.data = out.bitcoinSerialize()
+            }
+        }
+        val disagreeFailure = refusalOf(disagree) {
+            it.composePayments(
+                ArrayList(listOf(wallet.funded(1_000_000L, 0).utxo)),
+                listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)),
+                1000L
+            )
+        }
+        assertTrue("got " + disagreeFailure, disagreeFailure is TransactionComposer.ValueBalanceException)
+        assertEquals(null, disagree.getPSBT())
     }
 
     // ---- helpers ----

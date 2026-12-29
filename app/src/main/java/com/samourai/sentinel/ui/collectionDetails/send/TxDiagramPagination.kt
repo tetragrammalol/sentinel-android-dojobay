@@ -37,6 +37,9 @@ internal data class TxDiagramPage(
      */
     val feeIsHigh: Boolean,
     val spendsEntirely: Boolean,
+    /** #722: the fee is larger than all payments together; a warning only. */
+    val feeExceedsPayments: Boolean = false,
+    val isBatch: Boolean = false,
 )
 
 /** Sparrow's own caps: MAX_UTXOS / MAX_PAYMENTS. */
@@ -57,7 +60,18 @@ internal fun paginateTxDiagram(diagram: TxDiagram): TxDiagramPage =
         feeIsHigh = diagram.paymentSats > 0L &&
             diagram.feeSats * 10 > diagram.paymentSats,
         spendsEntirely = diagram.spendsEntirely,
+        feeExceedsPayments = diagram.paymentSats > 0L &&
+            diagram.feeSats > diagram.paymentSats,
+        isBatch = diagram.isBatch,
     )
+
+internal fun highFeeWarningRes(page: TxDiagramPage): Int? = when {
+    !page.feeIsHigh -> null
+    page.feeExceedsPayments && page.isBatch -> com.samourai.sentinel.R.string.send_tx_diagram_fee_exceeds_payments
+    page.feeExceedsPayments -> com.samourai.sentinel.R.string.send_tx_diagram_fee_exceeds_payment
+    page.isBatch -> com.samourai.sentinel.R.string.send_tx_diagram_fee_high_batch
+    else -> com.samourai.sentinel.R.string.send_tx_diagram_fee_high
+}
 
 private fun paginateSide(rows: List<TxDiagramRow>, cap: Int): TxDiagramSide =
     if (rows.size <= cap) {

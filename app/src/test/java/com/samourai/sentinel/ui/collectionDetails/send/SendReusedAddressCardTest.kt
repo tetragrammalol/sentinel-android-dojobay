@@ -478,8 +478,8 @@ class SendReusedAddressCardTest {
         psbt.addOutputSeparator()
         val raw = psbt.toBytes()
         val snapshotClass = Class.forName("com.samourai.sentinel.ui.collectionDetails.send.SendViewModel\$ReviewedPsbt")
-        val ctor = snapshotClass.declaredConstructors.first().apply { isAccessible = true }
-        val snapshot = ctor.newInstance(raw, setOf("$prev:0"), destination, null, null)
+        val ctor = snapshotClass.declaredConstructors.single { !it.isSynthetic }.apply { isAccessible = true }
+        val snapshot = ctor.newInstance(raw, setOf("$prev:0"), destination, null, null, null)
         SendViewModel::class.java.getDeclaredField("reviewedPsbt").apply { isAccessible = true }.set(vm, snapshot)
         SendViewModel::class.java.getDeclaredField("lastRawUtxos").apply { isAccessible = true }
             .set(vm, listOf(Utxo(idx = "$prev:0", txHash = prev, txOutputN = 0, value = 1_000_000L)))

@@ -95,9 +95,10 @@ internal data class TxDiagram(
     val rows: List<TxDiagramRow>,
     val feeSats: Long,
     /**
-     * #644 slice 3: the payment's own sats - the matched destination
-     * output's value, or 0 when nothing matched - so the high-fee
-     * test (fee strictly above 10% of the payment) reads pure data.
+     * #644 slice 3: the payments' own sats - the sum of the matched
+     * payment outputs, excluding change, or 0 when nothing matched - so
+     * the high-fee test (fee strictly above 10% of the payments) reads
+     * pure data.
      */
     val paymentSats: Long,
     /**
@@ -126,6 +127,8 @@ internal data class TxDiagram(
      * per such output, in output order. Never blocks.
      */
     val unconfirmedFreshness: List<FreshnessNote> = emptyList(),
+    /** #722: true when the review pays more than one payment. */
+    val isBatch: Boolean = false,
 )
 
 internal fun diagramFor(
@@ -139,8 +142,10 @@ internal fun diagramFor(
     destinationFromPicker: Boolean = false,
     reusedOutputs: Map<String, ReusedOwnAddress> = emptyMap(),
     ownFreshness: FreshnessNote? = null,
+    batchPaymentAddresses: List<String>? = null,
 ): TxDiagram {
     val destinationScript = scriptForAddress(destinationAddress, params)
+    val batch = batchPaymentAddresses?.takeIf { it.size > 1 }
     val rows = mutableListOf<TxDiagramRow>()
     var advisories: List<WhirlpoolAdvisory> = emptyList()
     val reused = mutableListOf<ReusedOwnAddress>()
@@ -196,6 +201,15 @@ internal fun diagramFor(
             )
         )
     }
+    if (batch != null) {
+        // #722: the fee warning compares against every payment together.
+        // Only the listed payments count; change never does, and a
+        // payment to one of our own addresses is still a payment.
+        paymentSats = batch.sumOf { address ->
+            val script = scriptForAddress(address, params)
+            outputs.firstOrNull { it.script.contentEquals(script) }?.sats ?: 0L
+        }
+    }
     return TxDiagram(
         rows = rows,
         feeSats = inputs.sumOf { it.sats } - outputs.sumOf { it.sats },
@@ -205,6 +219,7 @@ internal fun diagramFor(
         whirlpoolAdvisories = advisories,
         reusedAddresses = reused,
         unconfirmedFreshness = listOfNotNull(ownFreshness),
+        isBatch = batch != null,
     )
 }
 

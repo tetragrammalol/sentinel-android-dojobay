@@ -1176,7 +1176,12 @@ class SendViewModel : ViewModel() {
         // #729: the label rides only if it is for the very address this
         // review pays; it is written when a broadcast pays it.
         val pendingLabel = labelDraft?.takeIf { it.address == address }
-        reviewedPsbt = ReviewedPsbt(raw.copyOf(), outpoints, address, pendingLabel, reviewedOffer())
+        // #722: capture every payment address with the snapshot, so the
+        // review's fee warning compares the fee with the sum of payments.
+        val batchPaymentAddresses = transactionComposer.getComposedPayments()
+            ?.takeIf { it.size > 1 }
+            ?.map { it.address }
+        reviewedPsbt = ReviewedPsbt(raw.copyOf(), outpoints, address, pendingLabel, reviewedOffer(), batchPaymentAddresses)
         // #873: a composed PSBT ends the pre-compose swap advisory.
         _autoSwapAdvisory.value = null
         // #730: the review's offer state starts from the phase the
@@ -1294,6 +1299,7 @@ class SendViewModel : ViewModel() {
                     reusedOutputs = reused
                         ?.let { mapOf(ownScriptKey(scriptForAddress(destination, params)) to it) }
                         .orEmpty(),
+                    batchPaymentAddresses = snapshot.batchPaymentAddresses,
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -2363,6 +2369,8 @@ class SendViewModel : ViewModel() {
         val pendingLabel: PendingDestinationLabel.Entry?,
         /** #730: the automatic offer this review pays, when the destination is a verified own pick. */
         val offer: ReviewedOffer?,
+        /** #722: every payment address of a reviewed batch, captured with its bytes. */
+        val batchPaymentAddresses: List<String>? = null,
     )
 }
 

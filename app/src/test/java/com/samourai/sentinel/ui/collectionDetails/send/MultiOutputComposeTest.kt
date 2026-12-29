@@ -1169,7 +1169,12 @@ class MultiOutputComposeTest {
         }.sum()
     }
 
-    private fun assertBalances(composer: TransactionComposer, payments: List<String>, change: ByteArray?) {
+    private fun assertBalances(
+        composer: TransactionComposer,
+        payments: List<String>,
+        change: ByteArray?,
+        feeAbovePayments: Boolean = false,
+    ) {
         val decoded = decode(composer.getPSBT()?.toBytes() ?: error("composer returned no PSBT"))
         val inputs = psbtInputSum(composer)
         val scripts = payments.map { scriptOf(it) }
@@ -1178,7 +1183,11 @@ class MultiOutputComposeTest {
         val fee = inputs - decoded.tx.outputs.sumOf { it.value.value }
         assertEquals(composer.getComposedFeeSats(), fee)
         assertEquals("inputs == payments + change + fee", inputs, paid + changeValue + fee)
-        assertTrue("fee $fee must not exceed payments $paid", fee <= paid)
+        if (feeAbovePayments) {
+            assertTrue("fee $fee is above payments $paid", fee > paid)
+        } else {
+            assertTrue("fee $fee is not above payments $paid", fee <= paid)
+        }
     }
 
     private fun refusalOf(composer: TransactionComposer, block: suspend (TransactionComposer) -> Boolean): Throwable? =
@@ -1366,10 +1375,26 @@ class MultiOutputComposeTest {
         assertTrue("got $maxFailure", maxFailure is TransactionComposer.ValueBalanceException)
     }
 
+    /** The review diagram of what [composer] built, as the Send screen builds it. */
+    private fun reviewPage(composer: TransactionComposer): TxDiagramPage {
+        val decoded = decode(composer.getPSBT()?.toBytes() ?: error("composer returned no PSBT"))
+        val payments = composer.getComposedPayments()!!.map { it.address }
+        return paginateTxDiagram(
+            diagramFor(
+                inputs = listOf(TxDiagramInput("inputs", psbtInputSum(composer))),
+                outputs = decoded.tx.outputs.map { TxDiagramOutput(it.scriptBytes, it.value.value) },
+                destinationAddress = payments.first(),
+                params = SentinelState.getNetworkParam()!!,
+                coinLabels = emptyMap(),
+                addressLabels = emptyMap(),
+                batchPaymentAddresses = payments.takeIf { it.size > 1 },
+            )
+        )
+    }
+
     @Test
-    fun aFeeAboveThePaymentsIsRefused() {
-        // Pay a small amount from a large coin, then drop the change: the
-        // fee becomes almost the whole coin, far above the payment.
+    fun aFeeAboveThePaymentsIsBuiltAndWarnedAbout() {
+        // A corrupted composer is still refused, whatever the fee warning.
         val c = composer().apply {
             builtTxFaultForTest = { tx ->
                 val kept = tx.outputs.filterNot { it.scriptBytes.contentEquals(wallet.changeScript) }
@@ -1382,35 +1407,91 @@ class MultiOutputComposeTest {
         }
         assertTrue("got $failure", failure is TransactionComposer.ValueBalanceException)
 
-        // An otherwise correct transaction whose fee, at the chosen rate,
-        // is still more than its payments.
         val elevated = SuggestedFee()
         elevated.defaultPerKB = BigInteger.valueOf(10_000L) // 10 sat/vB
         FeeUtil.getInstance().suggestedFee = elevated
-        val small = composer()
-        val smallFailure = refusalOf(small) {
-            it.composePayments(
-                ArrayList(listOf(wallet.funded(1_000_000L, 0).utxo)),
-                listOf(pay(P2WPKH, 700L), pay(P2TR, 700L)),
-                1000L
-            )
-        }
-        assertTrue("got " + smallFailure, smallFailure is TransactionComposer.FeeLimitException)
-        assertTrue(smallFailure!!.message!!.contains("more than the payments"))
-        assertEquals(null, small.getPSBT())
-        assertEquals(null, small.getComposedFeeSats())
 
-        // A fee rate above the highest rate the fee controls allow.
+        val small = composer()
+        composeBatch(small, listOf(pay(P2WPKH, 700L), pay(P2TR, 700L)), listOf(wallet.funded(1_000_000L, 0)))
+        assertEquals(1_840L, small.getComposedFeeSats())
+        assertBalances(small, listOf(P2WPKH, P2TR), wallet.changeScript, feeAbovePayments = true)
+        val batchPage = reviewPage(small)
+        assertTrue(batchPage.feeIsHigh)
+        assertTrue(batchPage.feeExceedsPayments)
+        assertEquals(com.samourai.sentinel.R.string.send_tx_diagram_fee_exceeds_payments, highFeeWarningRes(batchPage))
+
+        val single = composer()
+        composeBatch(single, listOf(pay(P2WPKH, 700L)), listOf(wallet.funded(1_000_000L, 0)))
+        assertBalances(single, listOf(P2WPKH), wallet.changeScript, feeAbovePayments = true)
+        val singlePage = reviewPage(single)
+        assertTrue(singlePage.feeIsHigh)
+        assertTrue(singlePage.feeExceedsPayments)
+        assertEquals(com.samourai.sentinel.R.string.send_tx_diagram_fee_exceeds_payment, highFeeWarningRes(singlePage))
+
+        // A fee rate above the highest rate the fee controls allow is still refused.
         val suggested = SuggestedFee()
         suggested.defaultPerKB = BigInteger.valueOf(2_000_000L) // 2000 sat/vB
         FeeUtil.getInstance().suggestedFee = suggested
-        val high = composer()
-        val highFailure = refusalOf(high) {
-            it.composePayments(ArrayList(listOf(wallet.funded(5_000_000L, 0).utxo)), listOf(pay(P2WPKH, 1_000_000L)), 1000L)
+        for (payments in listOf(
+            listOf(pay(P2WPKH, 1_000_000L)),
+            listOf(pay(P2WPKH, 1_000_000L), pay(P2TR, 1_000_000L)),
+            listOf(pay(P2WPKH, 700L), pay(P2TR, 700L)),
+        )) {
+            val high = composer()
+            val highFailure = refusalOf(high) {
+                it.composePayments(ArrayList(listOf(wallet.funded(5_000_000L, 0).utxo)), payments, 1000L)
+            }
+            assertTrue("got $highFailure", highFailure is TransactionComposer.FeeLimitException)
+            assertEquals(null, high.getPSBT())
+            assertTrue(highFailure!!.message!!.contains("highest fee rate"))
         }
-        assertTrue("got $highFailure", highFailure is TransactionComposer.FeeLimitException)
-        assertEquals(null, high.getPSBT())
-        assertTrue(highFailure!!.message!!.contains("highest fee rate"))
+    }
+
+    @Test
+    fun theHighFeeWarningUsesTheSumOfBatchPaymentsWithoutChange() {
+        // One P2WPKH input: 79 + 31 + 43 + 31 for change = 184 sats
+        // at 1 sat/vB.
+        fun page(first: Long, second: Long, coin: Long): Pair<TransactionComposer, TxDiagramPage> {
+            val c = composer()
+            composeBatch(c, listOf(pay(P2WPKH, first), pay(P2TR, second)), listOf(wallet.funded(coin, 0)))
+            assertEquals(184L, c.getComposedFeeSats())
+            return c to reviewPage(c)
+        }
+
+        // Above 10% of the first payment alone, but below 10% of both.
+        val (quietComposer, quiet) = page(1_000L, 2_000L, 1_000_000L)
+        assertFalse(quiet.feeIsHigh)
+        assertEquals(null, highFeeWarningRes(quiet))
+        assertBalances(quietComposer, listOf(P2WPKH, P2TR), wallet.changeScript)
+
+        // Exactly 10% of the sum: quiet.
+        val exactTx = TxDiagramOutput(scriptOf(P2WPKH), 1_000L)
+        fun synthetic(fee: Long) = paginateTxDiagram(
+            diagramFor(
+                inputs = listOf(TxDiagramInput("a", 3_000L + 500_000L + fee)),
+                outputs = listOf(
+                    TxDiagramOutput(wallet.changeScript, 500_000L),
+                    exactTx,
+                    TxDiagramOutput(scriptOf(P2TR), 2_000L),
+                ),
+                destinationAddress = P2WPKH,
+                params = SentinelState.getNetworkParam()!!,
+                coinLabels = emptyMap(),
+                addressLabels = emptyMap(),
+                batchPaymentAddresses = listOf(P2WPKH, P2TR),
+            )
+        )
+        assertFalse(synthetic(300L).feeIsHigh)
+        assertTrue(synthetic(301L).feeIsHigh)
+        assertFalse(synthetic(3_000L).feeExceedsPayments)
+        assertEquals(com.samourai.sentinel.R.string.send_tx_diagram_fee_high_batch, highFeeWarningRes(synthetic(3_000L)))
+        assertTrue(synthetic(3_001L).feeExceedsPayments)
+
+        // Above 10% of both payments, below their sum: warns despite a large change.
+        val (_, warned) = page(800L, 800L, 1_000_000L)
+        assertTrue(warned.feeIsHigh)
+        assertFalse(warned.feeExceedsPayments)
+        assertEquals(com.samourai.sentinel.R.string.send_tx_diagram_fee_high_batch, highFeeWarningRes(warned))
     }
 
     @Test

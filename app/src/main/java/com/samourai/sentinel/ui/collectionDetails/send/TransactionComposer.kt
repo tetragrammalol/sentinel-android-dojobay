@@ -93,13 +93,13 @@ class TransactionComposer {
      * #722: the built PSBT failed the value-balance guard: its inputs,
      * read from the PSBT's own witness or non-witness UTXO records, do
      * not equal its outputs plus the fee, the fee is not the fee for the
-     * chosen rate, or the fee is out of proportion to the payments. The
+     * chosen rate, or the fee is above the highest allowed fee rate. The
      * PSBT is dropped, so nothing can review or export it.
      */
     open class ValueBalanceException(displayMessage: String) :
         ComposeException(displayMessage)
 
-    /** #722: the miner fee exceeds the payments or the highest allowed fee rate. */
+    /** #722: the miner fee exceeds the highest allowed fee rate. */
     class FeeLimitException(displayMessage: String) :
         ValueBalanceException(displayMessage)
 
@@ -1067,9 +1067,8 @@ class TransactionComposer {
      * 3. Send max: the max output is the selected total minus the other
      *    payments minus the no-change fee, so the fee must equal that
      *    no-change fee exactly; there is no change to hold a remainder.
-     * 4. Sanity cap: the fee must not exceed the payments, and must not
-     *    exceed the fee at the highest rate the fee controls allow
-     *    ([CustomFee.MAX_SAT_PER_VB]) for this transaction's size.
+     * 4. Sanity cap: the fee must not exceed the fee at the highest rate
+     *    the fee controls allow ([CustomFee.MAX_SAT_PER_VB]) for this transaction's size.
      */
     private fun guardValueBalance(
         built: PSBT,
@@ -1196,10 +1195,8 @@ class TransactionComposer {
             }
         }
 
-        // Sanity cap. The diagram's 10% advisory remains a warning.
-        if (fee > paymentSum) {
-            throw FeeLimitException("Miner fee is more than the payments")
-        }
+        // Sanity cap. A high fee relative to the payments is a warning
+        // on the review diagram, not a refusal.
         val size = FeeUtil.getInstance().estimatedSizeForOutputs(p2pkh, p2sh, p2wpkh, outputScripts)
         val ceiling = feeSats(
             FeeUtil.getInstance().calculateFee(

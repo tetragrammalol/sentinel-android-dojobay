@@ -197,7 +197,12 @@ class SendFragment : Fragment() {
         cancelQr()
         reviewPending = false
         activity?.window?.releaseHideUntrustedOverlays(this)
+        customFeeControl = null
+        txDiagramAddressPanel = null
+        txDiagramAddressPanelHost = null
+        diagramColumnLayoutPosted = false
         super.onDestroyView()
+        _fragmentSpendBinding = null
     }
 
     override fun onResume() {
@@ -231,6 +236,7 @@ class SendFragment : Fragment() {
         context?.cacheDir?.let { viewModel.bindShareCache(it) }
 
         parentFragmentManager.setFragmentResultListener(REQUEST_SCAN_PAYMENT, viewLifecycleOwner) { _, bundle ->
+            if (_fragmentSpendBinding == null) return@setFragmentResultListener
             val decoded = bundle.getString(CameraFragmentBottomSheet.RESULT_TEXT) ?: return@setFragmentResultListener
 
             // #350: the #247/#248 scan gate at the consumer. The sheet's
@@ -257,6 +263,7 @@ class SendFragment : Fragment() {
             (parentFragmentManager.findFragmentByTag(TAG_SCAN) as? CameraFragmentBottomSheet)?.dismiss()
         }
         parentFragmentManager.setFragmentResultListener(REQUEST_SCAN_ADDRESS, viewLifecycleOwner) { _, bundle ->
+            if (_fragmentSpendBinding == null) return@setFragmentResultListener
             val decoded = bundle.getString(CameraFragmentBottomSheet.RESULT_TEXT) ?: return@setFragmentResultListener
 
             // #350: the #247/#248 scan gate at the consumer. The sheet's
@@ -327,6 +334,7 @@ class SendFragment : Fragment() {
         }
 
         viewModel.psbtLive.observe(viewLifecycleOwner) {
+            if (_fragmentSpendBinding == null) return@observe
             // #671: the PSBT hex card is gone from the review sheet -
             // Copy/Export read this same reviewed snapshot.
             generateQRCode(it)
@@ -337,6 +345,7 @@ class SendFragment : Fragment() {
         // just opened - and clear the card when the review closes.
         // #706: its landing is one half of what opens the review.
         viewModel.txDiagram.observe(viewLifecycleOwner) {
+            if (_fragmentSpendBinding == null) return@observe
             renderTxDiagram(it)
             if (reviewPending) {
                 diagramLanded = true
@@ -355,7 +364,7 @@ class SendFragment : Fragment() {
         // #635: the fresh-destination verdict - confirmed or refused -
         // is said out loud, once.
         viewModel.destinationNotice.observe(viewLifecycleOwner) { resId ->
-            if (resId == null) return@observe
+            if (resId == null || _fragmentSpendBinding == null) return@observe
             viewModel.consumeDestinationNotice()
             // #635: a confirmed own destination lands its fresh
             // address in the To field; the watcher guard keeps the
@@ -428,6 +437,7 @@ class SendFragment : Fragment() {
         }
 
         viewModel.validSpend.observe(viewLifecycleOwner) {
+            if (_fragmentSpendBinding == null) return@observe
             fragmentSpendBinding.composeBtn.isEnabled = it
             fragmentSpendBinding.composeBtn.alpha = if (it) 1f else 0.6f
         }
@@ -443,6 +453,7 @@ class SendFragment : Fragment() {
         viewModel.spendBlocker.observe(viewLifecycleOwner) { showSpendBlocker(it) }
         fragmentSpendBinding.composeRetryBtn.setOnClickListener { viewModel.retryCompose() }
         viewModel.unsyncedXpubNote.observe(viewLifecycleOwner) { note ->
+            if (_fragmentSpendBinding == null) return@observe
             val label = fragmentSpendBinding.unsyncedXpubNote
             label.text = note.orEmpty()
             label.visibility = if (note.isNullOrEmpty()) View.GONE else View.VISIBLE
@@ -450,6 +461,7 @@ class SendFragment : Fragment() {
         // #702: the neutral round note - up while a sync round has the
         // verdict quieted, gone the moment an honest verdict lands.
         viewModel.roundNotice.observe(viewLifecycleOwner) { resId ->
+            if (_fragmentSpendBinding == null) return@observe
             val note = fragmentSpendBinding.roundNote
             note.text = resId?.let { getString(it) }.orEmpty()
             note.visibility = if (resId == null) View.GONE else View.VISIBLE
@@ -486,6 +498,7 @@ class SendFragment : Fragment() {
         }
 
         viewModel.minerFee.observe(viewLifecycleOwner) {
+            if (_fragmentSpendBinding == null) return@observe
             fragmentSpendBinding.fragmentComposeTx.feeSelector.totalMinerFee.text = it
         }
 
@@ -581,6 +594,7 @@ class SendFragment : Fragment() {
 
     /** #706: the Compose-tap work - makeTx, then the diagram build. */
     private fun composeTap() {
+        if (_fragmentSpendBinding == null) return
         // #644: the label typed beside To is noted at compose, for a
         // typed external destination and (#729) for a verified
         // own-collection pick alike, but only held for the review: it
@@ -596,20 +610,25 @@ class SendFragment : Fragment() {
         // background. A cancelled tap must not close a later tap's review.
         val attempt = ++snapshotAttempt
         snapshotPending = true
-        val launched = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Main.immediate) {
+        val owner = viewLifecycleOwner
+        val launched = owner.lifecycleScope.launch(Dispatchers.Main.immediate) {
             val result = try {
                 viewModel.makeTxAsync()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                if (attempt == snapshotAttempt && _fragmentSpendBinding != null) {
+                if (attempt == snapshotAttempt && _fragmentSpendBinding != null &&
+                    owner.lifecycle.currentState != androidx.lifecycle.Lifecycle.State.DESTROYED
+                ) {
                     snapshotPending = false
                     snapshotJob = null
                     if (reviewPending) closeUnsignedScreen()
                 }
                 throw e
             }
-            if (attempt != snapshotAttempt || _fragmentSpendBinding == null) return@launch
+            if (attempt != snapshotAttempt || _fragmentSpendBinding == null ||
+                owner.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED
+            ) return@launch
             snapshotPending = false
             snapshotJob = null
             when (result) {
@@ -649,7 +668,7 @@ class SendFragment : Fragment() {
      * outcome; the review opens with file export instead of animation.
      */
     private fun openReviewWhenReady() {
-        if (!reviewPending || !diagramLanded || !qrLanded) return
+        if (!reviewPending || !diagramLanded || !qrLanded || _fragmentSpendBinding == null) return
         reviewPending = false
         viewModel.endComposeTap()
         requireActivity().window.statusBarColor = ContextCompat.getColor(requireContext(), R.color.v3_accent)
@@ -903,6 +922,7 @@ class SendFragment : Fragment() {
      * amount beyond the spendable balance, or no Dojo paired.
      */
     private fun showSpendBlocker(blocker: SendViewModel.SpendBlocker) {
+        if (_fragmentSpendBinding == null) return
         val addressError = when (blocker) {
             SendViewModel.SpendBlocker.INVALID_ADDRESS ->
                 getString(R.string.send_error_invalid_address)
@@ -1174,13 +1194,16 @@ class SendFragment : Fragment() {
         // clearReviewedPsbt deletes the share cache file.
         cancelQr()
         viewModel.clearReviewedPsbt()
-        val unsigned = fragmentSpendBinding.fragmentBroadcastTx.unsignedTxView
+        val binding = _fragmentSpendBinding
         val wasOpen = unsignedScreen.tryClose()
+        if (binding == null) return
+        val unsigned = binding.fragmentBroadcastTx.unsignedTxView
         if (!wasOpen && unsigned.visibility != VISIBLE) return
         containerTransform(fragmentSpendBinding.composeBtn, unsigned)
     }
 
     private fun containerTransform(enter: View, leaving: View) {
+        if (_fragmentSpendBinding == null) return
         val sceneRoot = view as ViewGroup
         // #385: an in-flight MaterialContainerTransform adds a
         // full-screen overlay and, on end, reveals its end view. Back
@@ -1213,14 +1236,17 @@ class SendFragment : Fragment() {
     private fun watchAddressAndAmount() {
         fragmentSpendBinding.fiatEditTextLayout.hint = exchangeRateRepository.getRateLive().value?.currency
         fragmentSpendBinding.fiatEditText.addTextChangedListener {
+            if (_fragmentSpendBinding == null) return@addTextChangedListener
             val text = cappedEditableText(it)
             onFiatValueChange(text)
         }
         fragmentSpendBinding.btcEditText.addTextChangedListener {
+            if (_fragmentSpendBinding == null) return@addTextChangedListener
             val text = cappedEditableText(it)
             onBtcValueChanged(text)
         }
         fragmentSpendBinding.btcAddress.addTextChangedListener {
+            if (_fragmentSpendBinding == null) return@addTextChangedListener
             // #713 leg-7: the zebra re-stripe replays the field's own
             // text as a second change - neither watcher may react to
             // it: no label drop, no re-filing, no toast.
@@ -1264,6 +1290,7 @@ class SendFragment : Fragment() {
         // recolor - validation, compose and share all keep reading
         // the plain string.
         fragmentSpendBinding.btcAddress.addTextChangedListener {
+            if (_fragmentSpendBinding == null) return@addTextChangedListener
             if (stripingToField) return@addTextChangedListener
             val current = it?.toString().orEmpty()
             val valid = current.isNotEmpty() &&
@@ -1430,6 +1457,7 @@ class SendFragment : Fragment() {
     }
 
     private fun setBtcEdit(value: String) {
+        if (_fragmentSpendBinding == null) return
         isBTCEditing = true
         fragmentSpendBinding.btcEditText.setText(value)
         fragmentSpendBinding.btcEditText.text?.length?.let { fragmentSpendBinding.btcEditText.setSelection(it) }
@@ -1437,6 +1465,7 @@ class SendFragment : Fragment() {
     }
 
     private fun setFiatEdit(value: String) {
+        if (_fragmentSpendBinding == null) return
         isFiatEditing = true
         fragmentSpendBinding.fiatEditText.setText(value)
         fragmentSpendBinding.fiatEditText.text?.length?.let { fragmentSpendBinding.fiatEditText.setSelection(it) }
@@ -1445,7 +1474,8 @@ class SendFragment : Fragment() {
 
 
     fun onBackPressed(): Boolean {
-        val unsigned = fragmentSpendBinding.fragmentBroadcastTx.unsignedTxView
+        val binding = _fragmentSpendBinding ?: return true
+        val unsigned = binding.fragmentBroadcastTx.unsignedTxView
         // isOpen covers the open animation, where the end view is not
         // a reliable VISIBLE the whole way through. #385
         if (unsignedScreen.isOpen || unsigned.visibility == VISIBLE) {
@@ -1471,7 +1501,7 @@ class SendFragment : Fragment() {
         decimalFormatBTC.minimumFractionDigits = 8
         decimalFormatBTC.maximumFractionDigits = 8
 
-        if (mCollection == null || index <= 0 || !isAdded) {
+        if (mCollection == null || index <= 0 || !isAdded || _fragmentSpendBinding == null) {
             indexPubSelector = index
             return
         }
@@ -1636,7 +1666,7 @@ class SendFragment : Fragment() {
         fragmentSpendBinding.fragmentComposeTx.feeSelector.feeSlider.setLabelFormatter { i: Float ->
             val value = (i + multiplier) / multiplier
             val formatted = "${decimalFormat.format(value)} sat/vB"
-            fragmentSpendBinding.fragmentComposeTx.feeSelector.selectedFeeRate.text = formatted
+            _fragmentSpendBinding?.fragmentComposeTx?.feeSelector?.selectedFeeRate?.text = formatted
             formatted
         }
         normalizeFeeTiers()
@@ -1655,6 +1685,7 @@ class SendFragment : Fragment() {
         viewModel.setFee(((fragmentSpendBinding.fragmentComposeTx.feeSelector.feeSlider.value + multiplier) / multiplier)*1000)
         val nbBlocks = 6
         fragmentSpendBinding.fragmentComposeTx.feeSelector.feeSlider.addOnChangeListener { slider, sliderVal, fromUser ->
+            if (_fragmentSpendBinding == null) return@addOnChangeListener
             // #784: a slider the user moved is their own rate.
             if (fromUser) {
                 userChoseFeeRate = true
@@ -1673,6 +1704,7 @@ class SendFragment : Fragment() {
     }
 
     private fun showEstimatedBlocks(blocks: Int) {
+        if (_fragmentSpendBinding == null) return
         fragmentSpendBinding.fragmentComposeTx.feeSelector.estBlockTime.text =
             CustomFeeControl.blocksText(blocks)
     }
@@ -1749,6 +1781,7 @@ class SendFragment : Fragment() {
 
     /** Re-reads the repository tiers and re-applies the Normal tier. */
     private fun applyRefreshedTiers() {
+        if (_fragmentSpendBinding == null) return
         val multiplier = FEE_SLIDER_MULTIPLIER
         val slider = fragmentSpendBinding.fragmentComposeTx.feeSelector.feeSlider
         feeLow = feeRepository.getLowFee().defaultPerKB.toLong() / 1000L
@@ -1838,6 +1871,7 @@ class SendFragment : Fragment() {
             FEE_SLIDER_MULTIPLIER
 
     private fun setFeeLabels() {
+        if (_fragmentSpendBinding == null) return
         if (fragmentSpendBinding.fragmentComposeTx.feeSelector.feeSlider.valueTo <= 0) {
             return
         }
@@ -2112,8 +2146,10 @@ class SendFragment : Fragment() {
             if (!diagramColumnLayoutPosted) {
                 diagramColumnLayoutPosted = true
                 body.post {
+                    // A callback left over from a destroyed view must not
+                    // touch or reset the layout of the view that replaced it.
+                    if (_fragmentSpendBinding?.fragmentBroadcastTx?.txDiagramBody !== body) return@post
                     diagramColumnLayoutPosted = false
-                    if (_fragmentSpendBinding == null) return@post
                     if (diagramColumnWidthPx(
                             fragmentSpendBinding.fragmentBroadcastTx.txDiagramBody,
                             fragmentSpendBinding.fragmentBroadcastTx.txDiagramLinks,
@@ -2285,7 +2321,7 @@ class SendFragment : Fragment() {
         // #711: no review, no fingerprint - the empty emission
         // that closes or cancels a review lands here too.
         clearPsbtFingerprintLine()
-        if (uri.isEmpty()) return
+        if (uri.isEmpty() || _fragmentSpendBinding == null) return
         val generation = qrGeneration
         qrJob = viewModel.viewModelScope.launch(Dispatchers.Default) {
             // #706: the decode runs here; the frame encode is off the

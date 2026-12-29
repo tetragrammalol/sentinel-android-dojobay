@@ -28,6 +28,7 @@ import org.bouncycastle.util.encoders.Hex
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -396,6 +397,91 @@ class SendFragmentAsyncComposeTest {
         assertFalse(flag(fragment, "reviewPending"))
         assertArrayEquals(original.toBytes(), fragment.viewModel.getPsbtBytes())
     }
+
+    @Test
+    fun destroyedViewReleasesItsBindingAndIgnoresDelayedFrameCallbacks() {
+        val fragment = launchFragment()
+        val vm = fragment.viewModel
+        val original = psbt()
+        val oldBinding = fieldOf(fragment, "_fragmentSpendBinding").get(fragment) as FragmentSpendBinding
+        assertNotNull(oldBinding)
+        assertNotNull(fieldOf(fragment, "customFeeControl").get(fragment))
+        SendFragment::class.java.getDeclaredMethod(
+            "addressPanelFor", com.samourai.sentinel.databinding.FragmentBroadcastTxBinding::class.java
+        ).apply { isAccessible = true }.invoke(fragment, oldBinding.fragmentBroadcastTx)
+        assertNotNull(fieldOf(fragment, "txDiagramAddressPanel").get(fragment))
+
+        var delayedCalls = 0
+        SendFragment::class.java.getDeclaredMethod("afterBarFrame", kotlin.jvm.functions.Function0::class.java)
+            .apply { isAccessible = true }
+            .invoke(fragment, ({ delayedCalls++ }) as () -> Unit)
+        startWithTap(fragment, original)
+        assertTrue(flag(fragment, "reviewPending"))
+        setFlag(fragment, "diagramColumnLayoutPosted", true)
+
+        val manager = controller!!.get().supportFragmentManager
+        manager.beginTransaction().detach(fragment).commitNow()
+
+        assertNull(fragment.view)
+        assertNull(fieldOf(fragment, "_fragmentSpendBinding").get(fragment))
+        assertNull(fieldOf(fragment, "customFeeControl").get(fragment))
+        assertNull(fieldOf(fragment, "txDiagramAddressPanel").get(fragment))
+        assertNull(fieldOf(fragment, "txDiagramAddressPanelHost").get(fragment))
+        assertFalse(flag(fragment, "diagramColumnLayoutPosted"))
+
+        settleFor(500)
+        assertEquals(0, delayedCalls)
+        assertEquals(0, fieldOf(fragment, "snapshotAttempt").getInt(fragment))
+        assertNull(vm.getPsbtBytes())
+        assertEquals("", vm.psbtLive.value)
+
+        // Late calls from the host and from the old views are harmless too.
+        fragment.setDropDownPub(1)
+        assertTrue(fragment.onBackPressed())
+        oldBinding.btcEditText.setText("0.0001")
+        oldBinding.btcAddress.setText("bc1qexample")
+        assertNull(vm.getPsbtBytes())
+        assertEquals("", vm.psbtLive.value)
+        assertNull(fieldOf(fragment, "_fragmentSpendBinding").get(fragment))
+
+        manager.beginTransaction().attach(fragment).commitNow()
+        shadowOf(Looper.getMainLooper()).idle()
+        val newBinding = fieldOf(fragment, "_fragmentSpendBinding").get(fragment)
+        assertNotNull(newBinding)
+        assertFalse(newBinding === oldBinding)
+        assertNotNull(fieldOf(fragment, "customFeeControl").get(fragment))
+
+        startWithTap(fragment, original)
+        settleFor(10_000) { !flag(fragment, "reviewPending") }
+        assertEquals(0, delayedCalls)
+        assertArrayEquals(original.toBytes(), vm.getPsbtBytes())
+        assertEquals(View.VISIBLE, FragmentSpendBinding.bind(fragment.requireView())
+            .fragmentBroadcastTx.unsignedTxView.visibility)
+    }
+
+    @Test
+    fun encodingThatFinishesAfterViewDestructionDoesNotPublish() {
+        val fragment = launchFragment()
+        val vm = fragment.viewModel
+        val gated = GatedPsbt(psbt())
+        try {
+            begin(fragment, gated)
+            assertTrue(gated.entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            controller!!.get().supportFragmentManager.beginTransaction()
+                .detach(fragment).commitNow()
+            assertNull(fieldOf(fragment, "_fragmentSpendBinding").get(fragment))
+        } finally {
+            gated.release.countDown()
+        }
+        settleFor(500)
+        assertNull(vm.getPsbtBytes())
+        assertEquals("", vm.psbtLive.value)
+        assertNull(vm.txDiagram.value)
+        assertFalse(flag(fragment, "reviewPending"))
+        assertFalse(flag(fragment, "snapshotPending"))
+        assertNull(fieldOf(fragment, "_fragmentSpendBinding").get(fragment))
+    }
+
     @Test
     fun coinControlIsDisabledUntilTheComposeIsCancelled() {
         val fragment = launchFragment()

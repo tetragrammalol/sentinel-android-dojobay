@@ -96,7 +96,7 @@ data class CommunityDojoNode(
  */
 fun communityDojoSubtitle(node: CommunityDojoNode): String {
     return listOfNotNull(
-        DojoReportedVersion.parse(node.version?.trim())?.let { "v$it" },
+        DojoReportedVersion.parse(node.version)?.let { "v$it" },
         node.jurisdiction?.takeIf { it.isNotBlank() },
         if (node.isOnline) "online" else "offline",
     ).joinToString(" • ")
@@ -117,7 +117,7 @@ fun communityDojoExplorerLine(node: CommunityDojoNode): String? {
     if (!TxFactsResolver.isOnionHost(url)) return null
     val host = TxFactsResolver.normalizedHost(url)?.trimEnd('.')?.lowercase() ?: return null
     val short = shortenOnionName(host) ?: return null
-    return if (TxFactsResolver.isMempoolOnionHost(url)) {
+    return if (TxFactsResolver.normalizedHost(url)?.lowercase() == TxFactsResolver.MEMPOOL_ONION_HOST) {
         "Explorer: mempool.space ($short)"
     } else {
         "Explorer: $short"

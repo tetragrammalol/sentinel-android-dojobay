@@ -163,7 +163,13 @@ object DojoBaySource {
         // custom directory look like the official one.
         val host = TxFactsResolver.normalizedHost(baseUrl)?.trimEnd('.')?.lowercase()
         if (host != null && host.endsWith(".onion")) {
-            shortenOnionName(host)?.let { return it }
+            val onionName = host.removeSuffix(".onion").substringAfterLast('.')
+            if (V3_ONION_LABEL.matches(onionName)) {
+                return onionName.take(ExplorerBinding.ONION_LABEL_HEAD) + "…" +
+                    onionName.takeLast(ExplorerBinding.ONION_LABEL_TAIL) + ".onion"
+            }
+            // Never fall back to a shortened subdomain for a malformed onion.
+            return "Invalid directory"
         }
         return try {
             URI(baseUrl).host ?: ExplorerBinding.truncateExplorerLabel(baseUrl)

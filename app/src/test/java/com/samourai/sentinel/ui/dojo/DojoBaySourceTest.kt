@@ -134,4 +134,27 @@ class DojoBaySourceTest {
         assertEquals("http://$onion/", valid("http://$onion:80/").baseUrl)
         assertTrue(DojoBaySource.isDefault(valid("http://$onion:80/").baseUrl))
     }
+    @Test
+    fun `custom directory label uses only the 56-character onion name`() {
+        val custom = "yfua6lm3x5rjc6v76gltnahdaf5mcgpn3z5p3pognswi4cpmmwanueqd.onion"
+        val expected = "yfua6lm…ueqd.onion"
+        for (url in listOf(
+            "http://$custom/",
+            "http://dojobay.$custom/",
+            "http://dojobayerya.www.$custom:8080/bay/",
+            "HTTP://DOJOBAY.${custom.uppercase()}/",
+            "http://dojobay.$custom./",
+        )) {
+            assertEquals(url, expected, DojoBaySource.label(url))
+        }
+        assertEquals("dojobay…u2yd.onion", DojoBaySource.label("http://www.$onion/"))
+        assertEquals("Invalid directory", DojoBaySource.label("http://dojobay.short.onion/"))
+        assertEquals("Invalid directory", DojoBaySource.label("http://dojobay." + "d".repeat(57) + ".onion/"))
+        assertEquals("Invalid directory", DojoBaySource.label("http://dojobay." + "1".repeat(56) + ".onion/"))
+    }
+
+    @Test
+    fun `a clearnet directory label is not derived from an onion in its path`() {
+        assertEquals("explorer.example", DojoBaySource.label("https://explorer.example/$onion"))
+    }
 }

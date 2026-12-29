@@ -11,6 +11,7 @@ import com.google.gson.JsonObject
 import com.samourai.sentinel.R
 import com.samourai.sentinel.api.ApiService
 import com.samourai.sentinel.data.db.SentinelCollectionStore
+import com.samourai.sentinel.data.txfacts.TxFactsResolver
 import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.test.LiveActivities
 import com.samourai.sentinel.tor.EnumTorState
@@ -220,5 +221,34 @@ class PrePairDirectoryCopyTest {
         assertEquals(android.view.View.GONE, d.findViewById<android.view.View>(R.id.dojoPairingExplorerRow)!!.visibility)
         d.dismiss()
         idle()
+    }
+    @Test
+    fun `pairing details explain explorer lookups and mention Tor only for onions`() {
+        val cases = listOf(
+            Triple("http://" + TxFactsResolver.MEMPOOL_ONION_HOST,
+                android.view.View.VISIBLE, "Transaction lookups will use this explorer over Tor."),
+            Triple("http://" + "d".repeat(56) + ".onion",
+                android.view.View.VISIBLE, "Transaction lookups will use this explorer over Tor."),
+            Triple("https://explorer.example",
+                android.view.View.VISIBLE, "Transaction lookups will use this explorer."),
+            Triple(null, android.view.View.GONE, ""),
+            Triple("", android.view.View.GONE, ""),
+        )
+        for ((url, visibility, note) in cases) {
+            val d = openDialog(listing(url))
+            val row = d.findViewById<android.view.View>(R.id.dojoPairingExplorerRow)!!
+            val noteView = d.findViewById<TextView>(R.id.dojoPairingExplorerNote)!!
+            assertEquals("row: $url", visibility, row.visibility)
+            if (visibility == android.view.View.VISIBLE) {
+                assertEquals(url, d.findViewById<TextView>(R.id.dojoPairingExplorerValue)!!.text.toString())
+                assertTrue(noteView.isShown)
+                assertEquals(note, noteView.text.toString())
+            } else {
+                assertFalse(noteView.isShown)
+            }
+            assertNoVersion(d)
+            d.dismiss()
+            idle()
+        }
     }
 }

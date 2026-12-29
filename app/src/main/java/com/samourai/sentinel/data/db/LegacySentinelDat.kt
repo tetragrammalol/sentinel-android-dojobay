@@ -124,6 +124,62 @@ internal class LegacySentinelDat(
     }
 
     /**
+     * #818: true when the file is missing/plaintext or decrypts cleanly
+     * under [key]. Used to verify rotation completion or safe abort.
+     */
+    fun isReadableWith(key: ByteArray): Boolean = locked {
+        if (!file.exists() || file.length() == 0L) return@locked true
+        val raw = try {
+            file.readText()
+        } catch (e: Exception) {
+            return@locked false
+        }
+        if (!PayloadCipher.isModern(raw)) return@locked true
+        try {
+            PayloadCipher.decrypt(raw, key, file.name)
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * #818: crash-safely re-encrypts a protected sentinel.dat from [oldKey]
+     * to [newKey]. Idempotent if already encrypted under [newKey].
+     */
+    fun rotateKey(oldKey: ByteArray, newKey: ByteArray): Boolean = locked {
+        if (newKey.isEmpty()) return@locked false
+        try {
+            if (!file.exists() || file.length() == 0L) {
+                return@locked discardTemp()
+            }
+            val raw = file.readText()
+            if (!PayloadCipher.isModern(raw)) {
+                return@locked true
+            }
+            val alreadyNew = try {
+                PayloadCipher.decrypt(raw, newKey, file.name)
+                true
+            } catch (e: Exception) {
+                false
+            }
+            if (alreadyNew) {
+                return@locked discardTemp()
+            }
+            val plain = PayloadCipher.decrypt(raw, oldKey, file.name)
+            val encrypted = PayloadCipher.encrypt(plain, newKey, file.name)
+            replaceContents(raw, encrypted) { text ->
+                text == encrypted && PayloadCipher.decrypt(text, newKey, file.name) == plain
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w("Could not rotate key for old wallet file: %s", e.javaClass.simpleName)
+            false
+        }
+    }
+
+    /**
      * Writes the plaintext back when PIN protection is removed, so the
      * file stays importable after the data key is gone. Returns false
      * when encrypted bytes are still the copy on disk.

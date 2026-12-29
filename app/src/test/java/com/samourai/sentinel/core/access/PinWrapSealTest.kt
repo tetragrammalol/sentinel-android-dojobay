@@ -167,14 +167,16 @@ class PinWrapSealTest {
         clearAccess()
         keystore.failing = false
         assertEquals(UnlockResult.Success, PinVault(store, access, keystore, MemorySealMarker()).unlock(PIN))
-        assertTrue(access.dataKey!!.contentEquals(firstKey))
+        // #818: sealing a previously unsealed wrap rotates the data key and mints a fresh salt.
+        assertFalse(access.dataKey!!.contentEquals(firstKey))
         assertTrue(store.isWrapSealed())
         assertFalse(store.isWrapUnsealed())
         assertEquals(PIN_ENABLED_SUMMARY, pinEnabledSummary(store, WARNING))
         val after = JSONObject(store.pinKeyMaterial!!)
-        for (field in listOf("v", "kdf", "salt", "memoryKiB", "iterations", "parallelism")) {
+        for (field in listOf("v", "kdf", "memoryKiB", "iterations", "parallelism")) {
             assertEquals("$field unchanged by the re-seal", before.get(field).toString(), after.get(field).toString())
         }
+        assertFalse("salt rotated on seal", before.getString("salt") == after.getString("salt"))
         assertFalse(before.getString("wrap") == after.getString("wrap"))
 
         // It really is sealed now: it opens only with this keystore key.

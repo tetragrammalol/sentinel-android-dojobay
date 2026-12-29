@@ -109,6 +109,38 @@ class PayloadSession {
     }
 
     /**
+     * #818: run [block] with exclusive payload access during key rotation.
+     * Pauses new payload IO from other threads, waits up to [waitMs] for
+     * in-flight operations to drain, runs [block] on this thread via
+     * [allowingPayloadIo], and restores the prior pause state in finally.
+     */
+    internal fun <T> withExclusivePayloadIo(waitMs: Long = writeHoldBoundMs, block: () -> T): T {
+        var pausedByUs = false
+        synchronized(monitor) {
+            if (!isPaused) {
+                isPaused = true
+                pausedByUs = true
+                val deadline = System.currentTimeMillis() + waitMs
+                while (operations.get() > 0 && System.currentTimeMillis() < deadline) {
+                    val left = deadline - System.currentTimeMillis()
+                    if (left <= 0L) break
+                    monitor.wait(left.coerceAtMost(250L))
+                }
+            }
+        }
+        try {
+            return allowingPayloadIo(block)
+        } finally {
+            if (pausedByUs) {
+                synchronized(monitor) {
+                    isPaused = false
+                    monitor.notifyAll()
+                }
+            }
+        }
+    }
+
+    /**
      * Pause new payload IO, tell registered jobs to stop, and clear
      * secrets once nothing is inside [enter]. Returns without waiting
      * when a payload IO is still in progress; the clear runs when it

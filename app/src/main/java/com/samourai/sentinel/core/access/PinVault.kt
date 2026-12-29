@@ -62,11 +62,53 @@ class PinVault(
     )
 
     fun enable(pin: String) {
+        enable(pin, emptyList(), null)
+    }
+
+    fun enable(pin: String, records: List<PayloadRecord>) {
+        enable(pin, records, null)
+    }
+
+    internal fun enable(
+        pin: String,
+        records: List<PayloadRecord>,
+        legacySentinel: LegacySentinelDat?,
+    ) {
         val current = access.dataKey
         if (current != null && current.isNotEmpty()) {
-            // Already unlocked. Wrap this key again instead of minting a
-            // second one, which would leave existing payload files unreadable.
-            // #790: a sealed wrap is not replaced by an unsealed one.
+            // #818: when already unlocked and payload records are provided,
+            // rotate the data key so any previous copy of the wrap no longer
+            // opens current data. Without records, re-wrap the current key so
+            // callers that do not pass payload files cannot orphan them.
+            val canRotate = records.isNotEmpty()
+            if (canRotate && store.pinKeyRotationPending.isNullOrBlank()) {
+                val oldPin = access.pin ?: pin
+                val outcome = access.payloadSession.withExclusivePayloadIo {
+                    rotateDataKey(
+                        oldPin = oldPin,
+                        newPin = pin,
+                        oldDek = current,
+                        records = records,
+                        legacySentinel = legacySentinel,
+                        requireSealed = store.isWrapSealed(),
+                    )
+                }
+                when (outcome) {
+                    is RotationOutcome.Rotated -> {
+                        markIfSealed()
+                        store.pinEnabled = true
+                        install(pin, outcome.newDek)
+                        throttle?.reset()
+                        return
+                    }
+                    is RotationOutcome.NotStarted -> {
+                        throw SealUnavailableException()
+                    }
+                    is RotationOutcome.FailedInFlight -> {
+                        throw IllegalStateException("key rotation did not complete")
+                    }
+                }
+            }
             val previous = store.pinKeyMaterial
             val wrapped = wrapDek(pin, current, allowUnsealed = !store.isWrapSealed())
             if (!commitVerifiedWrap(pin, current, previous, wrapped)) {
@@ -162,6 +204,9 @@ class PinVault(
         if (lockout > 0L) {
             return throttled(lockout)
         }
+        if (!store.pinKeyRotationPending.isNullOrBlank()) {
+            return UnlockResult.Unavailable(UNAVAILABLE)
+        }
         val material = store.pinKeyMaterial
         if (!material.isNullOrBlank()) {
             val dek = try {
@@ -199,15 +244,23 @@ class PinVault(
         }
     }
 
-    fun unlock(pin: CharArray, records: List<PayloadRecord> = emptyList()): UnlockResult {
-        try {
-            return unlock(String(pin), records)
-        } finally {
-            pin.fill('\u0000')
-        }
-    }
+    /**
+     * #818: changes the PIN and rotates the payload data key crash-safely so
+     * an old PIN together with an old copy of the wrap can no longer open
+     * current payload data.
+     */
+    fun changePin(
+        currentPin: String,
+        newPin: String,
+        records: List<PayloadRecord>,
+    ): UnlockResult = changePin(currentPin, newPin, records, null)
 
-    fun unlock(pin: String, records: List<PayloadRecord> = emptyList()): UnlockResult {
+    internal fun changePin(
+        currentPin: String,
+        newPin: String,
+        records: List<PayloadRecord>,
+        legacySentinel: LegacySentinelDat?,
+    ): UnlockResult {
         if (!store.isPinConfigured()) {
             return if (store.hasEncryptedPayloads() || encryptedPayloadOnDisk(records)) {
                 pinDataMissing()
@@ -219,8 +272,162 @@ class PinVault(
         if (lockout > 0L) {
             return throttled(lockout)
         }
+        if (!store.pinKeyRotationPending.isNullOrBlank()) {
+            return UnlockResult.Unavailable(UNAVAILABLE)
+        }
         val material = store.pinKeyMaterial
         if (!material.isNullOrBlank()) {
+            val oldDek = try {
+                openDek(currentPin, material)
+            } catch (e: WrongPinException) {
+                throttle?.recordFailure()
+                return UnlockResult.WrongPin
+            } catch (e: SealKeyLostException) {
+                return keyLost()
+            } catch (e: SealDamagedException) {
+                return damaged()
+            } catch (e: SealRemovedException) {
+                return sealRemoved()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.w(e, "PIN material could not be opened for PIN change")
+                return UnlockResult.Unavailable(UNAVAILABLE)
+            }
+            try {
+                throttle?.reset()
+                val outcome = access.payloadSession.withExclusivePayloadIo {
+                    rotateDataKey(
+                        oldPin = currentPin,
+                        newPin = newPin,
+                        oldDek = oldDek,
+                        records = records,
+                        legacySentinel = legacySentinel,
+                        requireSealed = store.isWrapSealed(),
+                    )
+                }
+                return when (outcome) {
+                    is RotationOutcome.Rotated -> {
+                        markIfSealed()
+                        store.pinEnabled = true
+                        install(newPin, outcome.newDek)
+                        markPayloadsCurrent()
+                        UnlockResult.Success
+                    }
+                    is RotationOutcome.NotStarted -> UnlockResult.Unavailable(UNAVAILABLE)
+                    is RotationOutcome.FailedInFlight -> UnlockResult.Unavailable(UNAVAILABLE)
+                }
+            } finally {
+                oldDek.fill(0)
+            }
+        }
+        // User still on the previous PIN verifier (pinHash only).
+        if (store.hasModernPayloads() || modernPayloadOnDisk(records)) {
+            return pinDataMissing()
+        }
+        if (!legacyMatches(currentPin)) {
+            throttle?.recordFailure()
+            return UnlockResult.WrongPin
+        }
+        throttle?.reset()
+        // First migrate legacy OpenSSL payloads to a modern wrap under currentPin
+        // so a crash before upgradeExisting finishes remains recoverable with currentPin.
+        val migratedDek = ByteArray(AesGcm.KEY_LEN).also { random.nextBytes(it) }
+        val previous = store.pinKeyMaterial
+        try {
+            val migratedWrap = wrapDek(currentPin, migratedDek)
+            if (!commitVerifiedWrap(currentPin, migratedDek, previous, migratedWrap)) {
+                migratedDek.fill(0)
+                return UnlockResult.Unavailable(UNAVAILABLE)
+            }
+            store.pinEnabled = true
+            markFreshWrap()
+            install(currentPin, migratedDek)
+            val upgraded = access.payloadSession.withExclusivePayloadIo {
+                val ok = upgradeExisting(records, allowWhilePaused = true)
+                val legacyOk = legacySentinel == null || legacySentinel.protect(migratedDek)
+                ok && legacyOk
+            }
+            if (!upgraded) {
+                return UnlockResult.Unavailable(UNAVAILABLE)
+            }
+            val oldDekCopy = migratedDek.copyOf()
+            try {
+                val outcome = access.payloadSession.withExclusivePayloadIo {
+                    rotateDataKey(
+                        oldPin = currentPin,
+                        newPin = newPin,
+                        oldDek = oldDekCopy,
+                        records = records,
+                        legacySentinel = legacySentinel,
+                        requireSealed = store.isWrapSealed(),
+                    )
+                }
+                return when (outcome) {
+                    is RotationOutcome.Rotated -> {
+                        markIfSealed()
+                        store.pinEnabled = true
+                        install(newPin, outcome.newDek)
+                        markPayloadsCurrent()
+                        UnlockResult.Success
+                    }
+                    is RotationOutcome.NotStarted -> UnlockResult.Unavailable(UNAVAILABLE)
+                    is RotationOutcome.FailedInFlight -> UnlockResult.Unavailable(UNAVAILABLE)
+                }
+            } finally {
+                oldDekCopy.fill(0)
+            }
+        } catch (e: CancellationException) {
+            if (access.dataKey == null) migratedDek.fill(0)
+            throw e
+        } catch (e: Exception) {
+            if (access.dataKey == null) migratedDek.fill(0)
+            Timber.w(e, "Could not change PIN from legacy verifier")
+            return UnlockResult.Unavailable(UNAVAILABLE)
+        }
+    }
+
+    fun unlock(pin: CharArray, records: List<PayloadRecord> = emptyList()): UnlockResult =
+        unlock(pin, records, null)
+
+    internal fun unlock(
+        pin: CharArray,
+        records: List<PayloadRecord>,
+        legacySentinel: LegacySentinelDat?,
+    ): UnlockResult {
+        try {
+            return unlock(String(pin), records, legacySentinel)
+        } finally {
+            pin.fill('\u0000')
+        }
+    }
+
+    fun unlock(pin: String, records: List<PayloadRecord> = emptyList()): UnlockResult =
+        unlock(pin, records, null)
+
+    internal fun unlock(
+        pin: String,
+        records: List<PayloadRecord>,
+        legacySentinel: LegacySentinelDat?,
+    ): UnlockResult {
+        if (!store.isPinConfigured()) {
+            return if (store.hasEncryptedPayloads() || encryptedPayloadOnDisk(records)) {
+                pinDataMissing()
+            } else {
+                UnlockResult.NotConfigured
+            }
+        }
+        val lockout = throttle?.remainingLockoutMs() ?: 0L
+        if (lockout > 0L) {
+            return throttled(lockout)
+        }
+        // #818: resume an interrupted data-key rotation before normal unlock.
+        if (!store.pinKeyRotationPending.isNullOrBlank()) {
+            return resumePendingRotation(pin, records, legacySentinel)
+        }
+        val material = store.pinKeyMaterial
+        if (!material.isNullOrBlank()) {
+            val wasUnsealed = !isMaterialSealed(material)
             val opened = try {
                 openDekWithKek(pin, material)
             } catch (e: WrongPinException) {
@@ -239,11 +446,46 @@ class PinVault(
                 return UnlockResult.Unavailable(UNAVAILABLE)
             }
             try {
-                install(pin, opened.dek)
                 // #791: the wrap opened, so the PIN was right. A later payload
                 // rewrite must not keep the user throttled.
                 throttle?.reset()
-                resealIfUnsealed(material, opened)
+                if (wasUnsealed && sealer.seals) {
+                    val canRotate = records.isNotEmpty() || !store.hasModernPayloads()
+                    if (canRotate) {
+                        val outcome = access.payloadSession.withExclusivePayloadIo {
+                            rotateDataKey(
+                                oldPin = pin,
+                                newPin = pin,
+                                oldDek = opened.dek,
+                                records = records,
+                                legacySentinel = legacySentinel,
+                                requireSealed = true,
+                            )
+                        }
+                        when (outcome) {
+                            is RotationOutcome.Rotated -> {
+                                opened.dek.fill(0)
+                                install(pin, outcome.newDek)
+                                markIfSealed()
+                                markPayloadsCurrent()
+                                upgradeExisting(records, allowWhilePaused = true)
+                                return UnlockResult.Success
+                            }
+                            is RotationOutcome.NotStarted -> {
+                                install(pin, opened.dek)
+                            }
+                            is RotationOutcome.FailedInFlight -> {
+                                opened.dek.fill(0)
+                                return UnlockResult.Unavailable(UNAVAILABLE)
+                            }
+                        }
+                    } else {
+                        install(pin, opened.dek)
+                        resealIfUnsealed(material, opened)
+                    }
+                } else {
+                    install(pin, opened.dek)
+                }
             } finally {
                 opened.wipeKek()
             }
@@ -582,6 +824,7 @@ class PinVault(
             }
             store.pinHash = ""
             store.pinKeyMaterial = ""
+            store.pinKeyRotationPending = ""
             store.pinEnabled = false
             marker.clear()
             access.setPinProtected(false)
@@ -988,10 +1231,456 @@ class PinVault(
         }
     }
 
+    // --- #818: crash-safe payload data key rotation ---
+
+    private sealed class RotationOutcome {
+        class Rotated(val newDek: ByteArray) : RotationOutcome()
+        object NotStarted : RotationOutcome()
+        object FailedInFlight : RotationOutcome()
+    }
+
+    private fun isMaterialSealed(material: String): Boolean {
+        return try {
+            SafeJson.parseObject(material, JsonSource.LOCAL).optBoolean("sealed", false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun buildPendingRotationState(newWrap: String, newDek: ByteArray, oldDek: ByteArray): String {
+        val prevDekEnc = AesGcm.encrypt(newDek, oldDek, ROTATION_PREV_DEK_AAD)
+        return JSONObject()
+            .put("v", ROTATION_STATE_VERSION)
+            .put("wrap", newWrap)
+            .put("prevDek", Base64.toBase64String(prevDekEnc))
+            .toString()
+    }
+
+    private fun parsePendingRotationState(pending: String): Pair<String, ByteArray>? {
+        return try {
+            val json = SafeJson.parseObject(pending, JsonSource.LOCAL)
+            if (intField(json, "v") != ROTATION_STATE_VERSION) return null
+            val wrap = json.optString("wrap", "")
+            val prevDekB64 = json.optString("prevDek", "")
+            if (wrap.isBlank() || prevDekB64.isBlank()) return null
+            wrap to decode(prevDekB64)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun rotateDataKey(
+        oldPin: String,
+        newPin: String,
+        oldDek: ByteArray,
+        records: List<PayloadRecord>,
+        legacySentinel: LegacySentinelDat?,
+        requireSealed: Boolean,
+    ): RotationOutcome {
+        val newDek = ByteArray(AesGcm.KEY_LEN)
+        do {
+            random.nextBytes(newDek)
+        } while (newDek.contentEquals(oldDek))
+
+        val newWrap = try {
+            wrapDek(newPin, newDek, allowUnsealed = !requireSealed)
+        } catch (e: CancellationException) {
+            newDek.fill(0)
+            throw e
+        } catch (e: Exception) {
+            Timber.w("Data key rotation not started: %s", e.javaClass.simpleName)
+            newDek.fill(0)
+            return RotationOutcome.NotStarted
+        }
+
+        val checkDek = try {
+            openDek(newPin, newWrap, ignoreRemovedSeal = true)
+        } catch (e: CancellationException) {
+            newDek.fill(0)
+            throw e
+        } catch (e: Exception) {
+            Timber.w("New wrap failed pre-stage verification: %s", e.javaClass.simpleName)
+            newDek.fill(0)
+            return RotationOutcome.NotStarted
+        }
+        val roundTripOk = checkDek.contentEquals(newDek)
+        checkDek.fill(0)
+        if (!roundTripOk) {
+            newDek.fill(0)
+            return RotationOutcome.NotStarted
+        }
+
+        val pendingState = buildPendingRotationState(newWrap, newDek, oldDek)
+        beforeRotationStepForTest?.invoke(RotationStep.STAGE_PENDING_WRAP)
+        store.pinKeyRotationPending = pendingState
+        beforeRotationStepForTest?.invoke(RotationStep.AFTER_STAGE_PENDING_WRAP)
+
+        return completeRotation(
+            oldPin = oldPin,
+            newPin = newPin,
+            oldDek = oldDek,
+            newDek = newDek,
+            newWrap = newWrap,
+            records = records,
+            legacySentinel = legacySentinel,
+        )
+    }
+
+    private fun completeRotation(
+        oldPin: String?,
+        newPin: String,
+        oldDek: ByteArray,
+        newDek: ByteArray,
+        newWrap: String,
+        records: List<PayloadRecord>,
+        legacySentinel: LegacySentinelDat?,
+    ): RotationOutcome {
+        try {
+            for (record in records) {
+                beforeRotationStepForTest?.invoke(RotationStep.BEFORE_REWRITE_RECORD)
+                if (!rotateOneRecord(record, oldPin, oldDek, newDek)) {
+                    newDek.fill(0)
+                    return RotationOutcome.FailedInFlight
+                }
+                beforeRotationStepForTest?.invoke(RotationStep.AFTER_REWRITE_RECORD)
+            }
+            if (legacySentinel != null && !legacySentinel.rotateKey(oldDek, newDek)) {
+                newDek.fill(0)
+                return RotationOutcome.FailedInFlight
+            }
+
+            beforeRotationStepForTest?.invoke(RotationStep.BEFORE_VERIFY_ALL)
+            if (!allPayloadsReadableWith(records, legacySentinel, newDek)) {
+                Timber.w("Rotation verification failed; keeping old wrap and pending state")
+                newDek.fill(0)
+                return RotationOutcome.FailedInFlight
+            }
+
+            beforeRotationStepForTest?.invoke(RotationStep.BEFORE_PROMOTE_WRAP)
+            val previous = store.pinKeyMaterial
+            if (previous != newWrap) {
+                if (!commitVerifiedWrap(newPin, newDek, previous, newWrap)) {
+                    newDek.fill(0)
+                    return RotationOutcome.FailedInFlight
+                }
+            }
+            markIfSealed()
+            beforeRotationStepForTest?.invoke(RotationStep.AFTER_PROMOTE_WRAP)
+            store.pinKeyRotationPending = ""
+            Timber.i("Payload data key rotation completed")
+            return RotationOutcome.Rotated(newDek)
+        } catch (e: CancellationException) {
+            newDek.fill(0)
+            throw e
+        } catch (e: Exception) {
+            Timber.w(e, "Payload data key rotation interrupted")
+            newDek.fill(0)
+            return RotationOutcome.FailedInFlight
+        }
+    }
+
+    private fun rotateOneRecord(
+        record: PayloadRecord,
+        oldPin: String?,
+        oldDek: ByteArray,
+        newDek: ByteArray,
+    ): Boolean {
+        for (attempt in 0 until 2) {
+            val raw = try {
+                record.readRaw()
+            } catch (e: Exception) {
+                Timber.w(e, "Could not read %s for rotation", record.name)
+                return false
+            } ?: return true
+
+            if (PayloadCipher.isModern(raw)) {
+                val alreadyNew = try {
+                    PayloadCipher.decrypt(raw, newDek, record.name)
+                    true
+                } catch (e: Exception) {
+                    false
+                }
+                if (alreadyNew) {
+                    record.markProtectedQuietly()
+                    record.dropBackupNotReadableWith(newDek)
+                    return true
+                }
+            }
+
+            val plain = try {
+                when {
+                    PayloadCipher.isModern(raw) -> PayloadCipher.decrypt(raw, oldDek, record.name)
+                    isLegacyOpenSslPayload(raw) -> {
+                        if (oldPin.isNullOrEmpty()) return false
+                        AESUtil.decryptSHA256(
+                            raw,
+                            CharSequenceX(oldPin),
+                            AESUtil.DefaultPBKDF2HMACSHA256Iterations,
+                        )
+                    }
+                    else -> raw
+                }
+            } catch (e: Exception) {
+                Timber.w(e, "Could not decrypt %s during rotation", record.name)
+                return false
+            }
+
+            try {
+                record.rewriteWithKey(raw, plain, newDek)
+                return true
+            } catch (e: PayloadChangedException) {
+                Timber.w("%s changed during rotation; retrying (%d)", record.name, attempt + 1)
+            } catch (e: Exception) {
+                Timber.w(e, "Could not rewrite %s under new data key", record.name)
+                return false
+            }
+        }
+        return false
+    }
+
+    private fun allPayloadsReadableWith(
+        records: List<PayloadRecord>,
+        legacySentinel: LegacySentinelDat?,
+        key: ByteArray,
+    ): Boolean {
+        for (record in records) {
+            val raw = try {
+                record.readRaw()
+            } catch (e: Exception) {
+                return false
+            } ?: continue
+            if (!PayloadCipher.isModern(raw)) return false
+            try {
+                PayloadCipher.decrypt(raw, key, record.name)
+            } catch (e: Exception) {
+                return false
+            }
+        }
+        if (legacySentinel != null && !legacySentinel.isReadableWith(key)) {
+            return false
+        }
+        return true
+    }
+
+    private fun resumePendingRotation(
+        pin: String,
+        records: List<PayloadRecord>,
+        legacySentinel: LegacySentinelDat?,
+    ): UnlockResult {
+        if (records.isEmpty() && store.hasModernPayloads()) {
+            Timber.w("Cannot resume pending key rotation without payload records")
+            return UnlockResult.Unavailable(UNAVAILABLE)
+        }
+        val pendingRaw = store.pinKeyRotationPending ?: ""
+        val parsed = parsePendingRotationState(pendingRaw)
+        if (parsed == null) {
+            Timber.w("Pending rotation state is malformed")
+            return UnlockResult.Unavailable(UNAVAILABLE)
+        }
+        val (pendingWrap, prevDekEnc) = parsed
+        val currentMaterial = store.pinKeyMaterial
+
+        if (currentMaterial == pendingWrap) {
+            val newDek = try {
+                openDek(pin, pendingWrap)
+            } catch (e: WrongPinException) {
+                throttle?.recordFailure()
+                return UnlockResult.WrongPin
+            } catch (e: SealKeyLostException) {
+                return keyLost()
+            } catch (e: SealDamagedException) {
+                return damaged()
+            } catch (e: SealRemovedException) {
+                return sealRemoved()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.w(e, "Promoted wrap could not be opened on resume")
+                return UnlockResult.Unavailable(UNAVAILABLE)
+            }
+            throttle?.reset()
+            val oldDek = try {
+                AesGcm.decrypt(newDek, prevDekEnc, ROTATION_PREV_DEK_AAD)
+            } catch (e: Exception) {
+                null
+            }
+            try {
+                val ok = access.payloadSession.withExclusivePayloadIo {
+                    if (oldDek != null) {
+                        for (record in records) {
+                            if (!rotateOneRecord(record, pin, oldDek, newDek)) return@withExclusivePayloadIo false
+                        }
+                        if (legacySentinel != null && !legacySentinel.rotateKey(oldDek, newDek)) {
+                            return@withExclusivePayloadIo false
+                        }
+                    }
+                    allPayloadsReadableWith(records, legacySentinel, newDek)
+                }
+                if (!ok) {
+                    newDek.fill(0)
+                    return UnlockResult.Unavailable(UNAVAILABLE)
+                }
+                store.pinKeyRotationPending = ""
+                install(pin, newDek)
+                markIfSealed()
+                markPayloadsCurrent()
+                upgradeExisting(records, allowWhilePaused = true)
+                return UnlockResult.Success
+            } finally {
+                oldDek?.fill(0)
+            }
+        }
+
+        var pendingFailure: Exception? = null
+        val newDek = try {
+            openDek(pin, pendingWrap)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            pendingFailure = e
+            null
+        }
+
+        if (newDek != null) {
+            val oldDek = try {
+                AesGcm.decrypt(newDek, prevDekEnc, ROTATION_PREV_DEK_AAD)
+            } catch (e: Exception) {
+                newDek.fill(0)
+                Timber.w(e, "Pending rotation prevDek did not verify")
+                return UnlockResult.Unavailable(UNAVAILABLE)
+            }
+            try {
+                throttle?.reset()
+                val outcome = access.payloadSession.withExclusivePayloadIo {
+                    completeRotation(
+                        oldPin = pin,
+                        newPin = pin,
+                        oldDek = oldDek,
+                        newDek = newDek,
+                        newWrap = pendingWrap,
+                        records = records,
+                        legacySentinel = legacySentinel,
+                    )
+                }
+                return when (outcome) {
+                    is RotationOutcome.Rotated -> {
+                        install(pin, outcome.newDek)
+                        markIfSealed()
+                        markPayloadsCurrent()
+                        upgradeExisting(records, allowWhilePaused = true)
+                        UnlockResult.Success
+                    }
+                    else -> UnlockResult.Unavailable(UNAVAILABLE)
+                }
+            } finally {
+                oldDek.fill(0)
+            }
+        }
+
+        if (!currentMaterial.isNullOrBlank()) {
+            val oldDek = try {
+                openDek(pin, currentMaterial)
+            } catch (e: WrongPinException) {
+                return when (pendingFailure) {
+                    is SealKeyLostException -> keyLost()
+                    is SealDamagedException -> damaged()
+                    is SealRemovedException -> sealRemoved()
+                    else -> {
+                        throttle?.recordFailure()
+                        UnlockResult.WrongPin
+                    }
+                }
+            } catch (e: SealKeyLostException) {
+                return keyLost()
+            } catch (e: SealDamagedException) {
+                return damaged()
+            } catch (e: SealRemovedException) {
+                return sealRemoved()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.w(e, "Old wrap could not be opened during rotation recovery")
+                return UnlockResult.Unavailable(UNAVAILABLE)
+            }
+
+            val allStillOld = access.payloadSession.withExclusivePayloadIo {
+                allPayloadsReadableWith(records, legacySentinel, oldDek)
+            }
+            if (allStillOld) {
+                store.pinKeyRotationPending = ""
+                throttle?.reset()
+                if (!isMaterialSealed(currentMaterial) && sealer.seals &&
+                    (records.isNotEmpty() || !store.hasModernPayloads())
+                ) {
+                    val outcome = access.payloadSession.withExclusivePayloadIo {
+                        rotateDataKey(
+                            oldPin = pin,
+                            newPin = pin,
+                            oldDek = oldDek,
+                            records = records,
+                            legacySentinel = legacySentinel,
+                            requireSealed = true,
+                        )
+                    }
+                    if (outcome is RotationOutcome.Rotated) {
+                        oldDek.fill(0)
+                        install(pin, outcome.newDek)
+                        markIfSealed()
+                        markPayloadsCurrent()
+                        upgradeExisting(records, allowWhilePaused = true)
+                        return UnlockResult.Success
+                    }
+                }
+                install(pin, oldDek)
+                markIfSealed()
+                markPayloadsCurrent()
+                upgradeExisting(records, allowWhilePaused = true)
+                return UnlockResult.Success
+            }
+            oldDek.fill(0)
+            return when (pendingFailure) {
+                is SealKeyLostException -> keyLost()
+                is SealDamagedException -> damaged()
+                is WrongPinException -> UnlockResult.Unavailable(ROTATION_NEEDS_NEW_PIN)
+                else -> UnlockResult.Unavailable(UNAVAILABLE)
+            }
+        }
+
+        return when (pendingFailure) {
+            is WrongPinException -> {
+                throttle?.recordFailure()
+                UnlockResult.WrongPin
+            }
+            is SealKeyLostException -> keyLost()
+            is SealDamagedException -> damaged()
+            is SealRemovedException -> sealRemoved()
+            else -> UnlockResult.Unavailable(UNAVAILABLE)
+        }
+    }
+
+    internal enum class RotationStep {
+        STAGE_PENDING_WRAP,
+        AFTER_STAGE_PENDING_WRAP,
+        BEFORE_REWRITE_RECORD,
+        AFTER_REWRITE_RECORD,
+        BEFORE_VERIFY_ALL,
+        BEFORE_PROMOTE_WRAP,
+        AFTER_PROMOTE_WRAP,
+    }
+
     companion object {
         internal const val WRAP_VERSION_V1 = 1
         internal const val WRAP_VERSION_V2 = 2
+        private const val ROTATION_STATE_VERSION = 1
         private const val KDF_ARGON2ID = "argon2id"
+        private val ROTATION_PREV_DEK_AAD =
+            "sentinel-pin-rotation\u0000v1\u0000prevDek".toByteArray(Charsets.UTF_8)
+        internal const val ROTATION_NEEDS_NEW_PIN =
+            "PIN change was interrupted. Enter your new PIN to finish."
         private const val SALT_LEN = 16
 
         internal fun pinWrapAad(
@@ -1028,6 +1717,9 @@ class PinVault(
          * Argon2id, so a test can save a wrap in that window.
          */
         internal var beforePinDeriveForTest: (() -> Unit)? = null
+
+        /** #818 test seam: invoked before each rotation checkpoint to simulate process death. */
+        internal var beforeRotationStepForTest: ((RotationStep) -> Unit)? = null
     }
 }
 
@@ -1035,9 +1727,12 @@ interface PinMaterialStore {
     var pinHash: String?
     var pinEnabled: Boolean?
     var pinKeyMaterial: String?
+    var pinKeyRotationPending: String?
+        get() = ""
+        set(_) {}
 
     fun isPinConfigured(): Boolean {
-        return !pinKeyMaterial.isNullOrBlank() || !pinHash.isNullOrBlank()
+        return !pinKeyMaterial.isNullOrBlank() || !pinKeyRotationPending.isNullOrBlank() || !pinHash.isNullOrBlank()
     }
 
     /** #790 tripwire input: payload files on disk are stored encrypted. */
@@ -1087,6 +1782,11 @@ class PrefsPinMaterialStore(private val prefs: PrefsUtil) : PinMaterialStore {
         set(value) {
             prefs.pinKeyMaterial = value ?: ""
         }
+    override var pinKeyRotationPending: String?
+        get() = prefs.pinKeyRotationPending
+        set(value) {
+            prefs.pinKeyRotationPending = value ?: ""
+        }
 
     override fun hasEncryptedPayloads(): Boolean = prefs.hasEncryptedPayloads()
 
@@ -1097,6 +1797,7 @@ class MemoryPinMaterialStore : PinMaterialStore {
     override var pinHash: String? = ""
     override var pinEnabled: Boolean? = false
     override var pinKeyMaterial: String? = ""
+    override var pinKeyRotationPending: String? = ""
     var payloads: List<PayloadRecord> = emptyList()
     override fun hasEncryptedPayloads(): Boolean = encryptedPayloadOnDisk(payloads)
     override fun hasModernPayloads(): Boolean = modernPayloadOnDisk(payloads)

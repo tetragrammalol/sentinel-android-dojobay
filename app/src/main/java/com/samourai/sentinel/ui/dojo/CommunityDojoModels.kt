@@ -10,6 +10,7 @@ import com.google.gson.annotations.SerializedName
 import com.google.gson.internal.bind.TypeAdapters
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonWriter
+import com.samourai.sentinel.core.DojoReportedVersion
 import com.samourai.sentinel.data.txfacts.TxFactsResolver
 import com.samourai.sentinel.helpers.toJSON
 import com.samourai.sentinel.ui.webview.ExplorerBinding
@@ -86,22 +87,56 @@ data class CommunityDojoNode(
 }
 
 /**
- * One community-list line: version, jurisdiction, online or offline,
- * then that Dojo's block explorer when its host ends in .onion.
- * The explorer goes through [ExplorerBinding.truncateExplorerLabel],
- * the same cut the Network Block Explorer row uses. A missing
- * explorer, or a clearnet one, shows no address.
+ * One community-list line: version, jurisdiction, then online or
+ * offline. The version is shown only when it passes the strict
+ * [DojoReportedVersion] shape check, so a directory cannot put bidi
+ * or control characters on the row (#733). The Dojo's block explorer
+ * is no longer part of this line; it has its own labelled line
+ * ([communityDojoExplorerLine]).
  */
 fun communityDojoSubtitle(node: CommunityDojoNode): String {
-    val explorer = node.payload?.explorer?.url
-        ?.takeIf { it.isNotBlank() && TxFactsResolver.isOnionHost(it) }
-        ?.let { ExplorerBinding.truncateExplorerLabel(it) }
     return listOfNotNull(
-        node.version?.takeIf { it.isNotBlank() }?.let { "v$it" },
+        DojoReportedVersion.parse(node.version?.trim())?.let { "v$it" },
         node.jurisdiction?.takeIf { it.isNotBlank() },
         if (node.isOnline) "online" else "offline",
-        explorer,
     ).joinToString(" • ")
+}
+
+/**
+ * #733: the labelled explorer line under the subtitle, for example
+ * "Explorer: rnyttli…xxxx.onion". When the explorer's parsed host is
+ * exactly mempool.space's onion service, the line names it:
+ * "Explorer: mempool.space (mempool…r6ad.onion)". The match is on the
+ * host alone; the explorer type a listing declares is not used. The
+ * shortened form comes from the 56-character onion name only, so a
+ * subdomain cannot change it. Null when the listing has no explorer or
+ * a clearnet one, as before.
+ */
+fun communityDojoExplorerLine(node: CommunityDojoNode): String? {
+    val url = node.payload?.explorer?.url?.takeIf { it.isNotBlank() } ?: return null
+    if (!TxFactsResolver.isOnionHost(url)) return null
+    val host = TxFactsResolver.normalizedHost(url)?.trimEnd('.')?.lowercase() ?: return null
+    val short = shortenOnionName(host) ?: return null
+    return if (TxFactsResolver.isMempoolOnionHost(url)) {
+        "Explorer: mempool.space ($short)"
+    } else {
+        "Explorer: $short"
+    }
+}
+
+/**
+ * Shortens the onion name of a parsed onion [host]: the last label
+ * before ".onion", never a subdomain in front of it.
+ */
+internal fun shortenOnionName(host: String): String? {
+    val name = host.trimEnd('.').lowercase()
+    if (!name.endsWith(".onion")) return null
+    val label = name.removeSuffix(".onion").substringAfterLast('.')
+    if (label.isEmpty()) return null
+    val head = 7
+    val tail = 4
+    if (label.length <= head + tail) return "$label.onion"
+    return label.take(head) + "…" + label.takeLast(tail) + ".onion"
 }
 
 @JsonAdapter(CommunityDojoPayloadAdapter::class)

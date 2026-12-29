@@ -60,6 +60,17 @@
             android:textSize="12sp"
             tools:text="v1.29.2 • Singapore • online" />
 
+        <!-- #733: the Dojo's block explorer, labelled, on its own line. Hidden when there is no onion explorer. -->
+        <TextView
+            android:id="@+id/communityDojoExplorer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textColor="#9A9A9A"
+            android:textSize="12sp"
+            android:visibility="gone"
+            tools:text="Explorer: mempool.space (mempool…r6ad.onion)"
+            tools:visibility="visible" />
+
         <!-- Who signed it: first 8 … last 8, as plain text. A tap on the row opens the pre-pair dialog. -->
         <TextView
             android:id="@+id/communityDojoSigner"

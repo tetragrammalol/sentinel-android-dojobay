@@ -1123,6 +1123,18 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
         // No Dojo version before Pair. Once paired, Sentinel shows the
         // version the Dojo itself reports (DojoReportedVersion).
         bindDetailRow(view, R.id.dojoPairingExplorerRow, R.id.dojoPairingExplorerValue, rows.explorer)
+        // #733: say what the explorer is for. Only an onion explorer is
+        // reached over Tor, so a clearnet one does not claim Tor.
+        val explorerNote = view.findViewById<TextView>(R.id.dojoPairingExplorerNote)
+        if (rows.explorer == null) {
+            explorerNote.visibility = View.GONE
+        } else {
+            explorerNote.setText(
+                if (TxFactsResolver.isOnionHost(rows.explorer)) R.string.dojo_pairing_explorer_note_tor
+                else R.string.dojo_pairing_explorer_note
+            )
+            explorerNote.visibility = View.VISIBLE
+        }
         val decision = networkDecision
         val appNetworkName = networkName(prefsUtil.testnet == true)
         val evidenceName = (declaredNetwork ?: NetworkClassifier.fromUrl(pairingUrl))

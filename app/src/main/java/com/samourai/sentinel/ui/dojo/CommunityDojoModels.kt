@@ -104,8 +104,8 @@ fun communityDojoSubtitle(node: CommunityDojoNode): String {
 /**
  * #733: the labelled explorer line under the subtitle, for example
  * "Explorer: rnyttli…xxxx.onion". When the explorer's parsed host is
- * exactly mempool.space's onion service, the line names it:
- * "Explorer: mempool.space (mempool…r6ad.onion)". The match is on the
+ * exactly [TxFactsResolver.MEMPOOL_ONION_HOST], the line also names
+ * that service. The match is on the
  * host alone; the explorer type a listing declares is not used. The
  * shortened form comes from the 56-character onion name only, so a
  * subdomain cannot change it. Null when the listing has no explorer or
@@ -117,7 +117,7 @@ fun communityDojoExplorerLine(node: CommunityDojoNode): String? {
     val host = TxFactsResolver.normalizedHost(url)?.trimEnd('.')?.lowercase() ?: return null
     val short = shortenOnionName(host) ?: return null
     return if (TxFactsResolver.normalizedHost(url)?.lowercase() == TxFactsResolver.MEMPOOL_ONION_HOST) {
-        "Explorer: mempool.space ($short)"
+        "Explorer: " + TxFactsResolver.MEMPOOL_DISPLAY_NAME + " (" + short + ")"
     } else {
         "Explorer: $short"
     }

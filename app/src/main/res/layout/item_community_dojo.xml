@@ -68,7 +68,7 @@
             android:textColor="#9A9A9A"
             android:textSize="12sp"
             android:visibility="gone"
-            tools:text="Explorer: mempool.space (mempool…r6ad.onion)"
+            tools:text="Explorer: rnyttli…xbcd.onion"
             tools:visibility="visible" />
 
         <!-- Who signed it: first 8 … last 8, as plain text. A tap on the row opens the pre-pair dialog. -->

@@ -400,7 +400,7 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
 
         val shareErrorLog = findPreference<Preference>("shareErrorLog")
         shareErrorLog?.setOnPreferenceClickListener {
-            val file = File("${requireActivity().cacheDir}/error_dump.log")
+            val file = File(File(requireActivity().cacheDir, "logs"), "error_dump.log")
 
             if (file.exists()) {
                 val intent = Intent()
@@ -412,6 +412,7 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                             requireContext(),
                             requireContext()
                                     .packageName + ".provider", file))
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 } else {
                     intent.putExtra(Intent.EXTRA_STREAM, Uri.fromFile(file))
                 }

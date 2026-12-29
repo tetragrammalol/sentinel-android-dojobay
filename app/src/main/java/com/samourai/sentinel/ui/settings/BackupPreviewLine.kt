@@ -143,8 +143,9 @@ private fun versionFieldOrNull(json: JSONObject): Int? {
  * the preview cannot claim "Version: -5" or "parallelism 2147483647".
  */
 
-/** The only format BackupCodec accepts when the field is present. */
-private const val PREVIEW_FORMAT_AES_GCM = 3
+/** Formats BackupCodec accepts when the field is present (3 = 6.0/6.1, 4 = AAD). */
+private const val PREVIEW_FORMAT_AES_GCM_V3 = 3
+private const val PREVIEW_FORMAT_AES_GCM_V4 = 4
 
 /** 9999-12-31T23:59:59.999Z; anything later is not a creation date. */
 private const val PREVIEW_MAX_TIME_MILLIS = 253_402_300_799_999L
@@ -159,7 +160,7 @@ private const val PREVIEW_MAX_PARALLELISM = 1
 internal fun previewVersionOrNull(version: Int?): Int? = version?.takeIf { it > 0 }
 
 internal fun previewFormatOrNull(format: Int?): Int? =
-    format?.takeIf { it == PREVIEW_FORMAT_AES_GCM }
+    format?.takeIf { it == PREVIEW_FORMAT_AES_GCM_V3 || it == PREVIEW_FORMAT_AES_GCM_V4 }
 
 /** Epoch millis after zero and no later than the end of year 9999. */
 internal fun previewTimeOrNull(time: Long?): Long? =
@@ -172,7 +173,7 @@ internal fun previewIterationsOrNull(iterations: Int?): Int? =
     iterations?.takeIf { it in 1..PREVIEW_MAX_ITERATIONS }
 
 internal fun previewParallelismOrNull(parallelism: Int?): Int? =
-    parallelism?.takeIf { it in 1..PREVIEW_MAX_PARALLELISM }
+    parallelism?.takeIf { it == PREVIEW_MAX_PARALLELISM || it == 4 }
 
 /** "N B" under 1 KiB, "N.N KB" above - Locale.US pins the decimal point. */
 internal fun blobSizeNote(base64Chars: Int): String {

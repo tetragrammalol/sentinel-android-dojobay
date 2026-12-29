@@ -45,7 +45,7 @@ public class AppUtil {
         context = ctx;
 
         if (instance == null) {
-            strReceiveQRFilename = context.getExternalCacheDir() + File.separator + "qr.png";
+            strReceiveQRFilename = new File(new File(context.getCacheDir(), "qr-share"), "qr.png").getAbsolutePath();
             instance = new AppUtil();
         }
 

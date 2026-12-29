@@ -79,7 +79,7 @@ internal class LegacySentinelDat(
                 "Old wallet file is encrypted but the data key is not unlocked"
             )
         }
-        PayloadCipher.decrypt(raw, key)
+        PayloadCipher.decrypt(raw, key, file.name)
     }
 
     /**
@@ -101,7 +101,7 @@ internal class LegacySentinelDat(
             val raw = file.readText()
             if (PayloadCipher.isModern(raw)) {
                 return@locked try {
-                    PayloadCipher.decrypt(raw, key)
+                    PayloadCipher.decrypt(raw, key, file.name)
                     discardTemp()
                 } catch (e: CancellationException) {
                     throw e
@@ -110,9 +110,9 @@ internal class LegacySentinelDat(
                     false
                 }
             }
-            val encrypted = PayloadCipher.encrypt(raw, key)
+            val encrypted = PayloadCipher.encrypt(raw, key, file.name)
             replaceContents(raw, encrypted) { text ->
-                text == encrypted && PayloadCipher.decrypt(text, key) == raw
+                text == encrypted && PayloadCipher.decrypt(text, key, file.name) == raw
             }
         } catch (e: CancellationException) {
             throw e
@@ -136,7 +136,7 @@ internal class LegacySentinelDat(
             if (!file.exists() || file.length() == 0L) return@locked true
             val raw = file.readText()
             if (!PayloadCipher.isModern(raw)) return@locked true
-            val plain = PayloadCipher.decrypt(raw, key)
+            val plain = PayloadCipher.decrypt(raw, key, file.name)
             replaceContents(raw, plain) { it == plain }
         } catch (e: CancellationException) {
             throw e

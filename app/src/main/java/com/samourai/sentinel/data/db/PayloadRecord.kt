@@ -714,7 +714,7 @@ class PayloadRecord internal constructor(
             val key = access.dataKey?.copyOf()
             try {
                 if (key != null && key.isNotEmpty()) {
-                    return PayloadCipher.encrypt(value, key)
+                    return PayloadCipher.encrypt(value, key, name)
                 }
                 // A PIN-configured process writes with the data key. The previous
                 // format is still readable, but new bytes are not written that way.
@@ -745,7 +745,7 @@ class PayloadRecord internal constructor(
                             "Payload $name is encrypted but the data key is not unlocked"
                         )
                     }
-                    return PayloadCipher.decrypt(value, key)
+                    return PayloadCipher.decrypt(value, key, name)
                 } finally {
                     key?.fill(0)
                 }

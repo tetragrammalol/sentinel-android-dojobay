@@ -6,6 +6,9 @@ import com.samourai.sentinel.data.db.PayloadRecord
 import com.samourai.sentinel.data.db.PayloadRecordIo
 import com.samourai.sentinel.util.Hash
 import com.samourai.wallet.crypto.AESUtil
+import com.samourai.wallet.crypto.Argon2Kdf
+import org.bouncycastle.util.encoders.Base64
+import org.junit.Assert.assertArrayEquals
 import com.samourai.wallet.crypto.AesGcm
 import com.samourai.wallet.crypto.AuthTagException
 import com.samourai.wallet.util.CharSequenceX
@@ -570,6 +573,148 @@ class PinKeyRotationTest {
         val verified = PinVault(store, access, sealer, marker).verify(PIN_A)
         assertTrue(verified is UnlockResult.Unavailable)
         assertFalse(store.pinKeyRotationPending.isNullOrBlank())
+    }
+
+    @Test
+    fun rotatedWritesBindFileNameAndV2PinWrapAad() {
+        for (mode in listOf("seal", "change-sealed", "change-unsealed", "resume")) {
+            tempDir.listFiles()?.forEach { it.deleteRecursively() }
+            clearAccess()
+            val store = MemoryPinMaterialStore()
+            val unsealed = mode == "change-unsealed"
+            val sealer = TestKeystoreSealer(failing = mode == "seal" || mode == "resume" || unsealed)
+            val marker = MemorySealMarker()
+            val records = makeRecords()
+            val legacyDat = makeLegacyDat()
+
+            PinVault(store, access, sealer, marker).enable(PIN_A)
+            val oldDek = access.dataKey!!.copyOf()
+            try {
+                // Start from v1 payloads to verify that rotation upgrades and binds them.
+                val files = listOf(records[0].file, records[1].file, legacyDat.file)
+                val contents = listOf(COLLECTIONS_PLAIN, DOJO_PLAIN, LEGACY_DAT_PLAIN)
+                for (i in files.indices) {
+                    files[i].writeText(
+                        PayloadCipher.PREFIX_V1 + Base64.toBase64String(
+                            AesGcm.encrypt(oldDek, contents[i].toByteArray(StandardCharsets.UTF_8))
+                        )
+                    )
+                }
+
+                clearAccess()
+                if (!unsealed) sealer.failing = false
+                val pin = if (mode.startsWith("change")) PIN_B else PIN_A
+
+                if (mode == "resume") {
+                    PinVault.beforeRotationStepForTest = { step ->
+                        if (step == PinVault.RotationStep.AFTER_REWRITE_RECORD) {
+                            throw SimulatedProcessDeath()
+                        }
+                    }
+                    try {
+                        PinVault(store, access, sealer, marker).unlock(PIN_A, records, legacyDat)
+                        fail("expected simulated crash")
+                    } catch (_: SimulatedProcessDeath) {
+                        // expected
+                    } finally {
+                        PinVault.beforeRotationStepForTest = null
+                    }
+                    val pending = JSONObject(store.pinKeyRotationPending!!)
+                    val pendingDek = assertPinWrapAad(pending.getString("wrap"), pin, sealer)
+                    try {
+                        assertPayloadAad(files[0], contents[0], pendingDek)
+                    } finally {
+                        pendingDek.fill(0)
+                    }
+                    clearAccess()
+                }
+
+                val vault = PinVault(store, access, sealer, marker)
+                val result = if (mode.startsWith("change")) {
+                    vault.changePin(PIN_A, PIN_B, records, legacyDat)
+                } else {
+                    vault.unlock(PIN_A, records, legacyDat)
+                }
+                assertEquals(mode, UnlockResult.Success, result)
+                val newDek = assertPinWrapAad(store.pinKeyMaterial!!, pin, sealer)
+                try {
+                    assertFalse(mode, newDek.contentEquals(oldDek))
+                    assertArrayEquals(access.dataKey, newDek)
+                    assertEquals(mode, !unsealed, JSONObject(store.pinKeyMaterial!!).getBoolean("sealed"))
+                    for (i in files.indices) {
+                        assertPayloadAad(files[i], contents[i], newDek)
+                    }
+                } finally {
+                    newDek.fill(0)
+                }
+            } finally {
+                oldDek.fill(0)
+            }
+        }
+    }
+
+    private fun assertPayloadAad(file: File, plain: String, key: ByteArray) {
+        val raw = file.readText()
+        assertTrue(file.name, raw.startsWith(PayloadCipher.PREFIX))
+        val blob = Base64.decode(raw.removePrefix(PayloadCipher.PREFIX))
+        val aad = ("sentinel-payload\u0000v2\u0000" + file.name).toByteArray(StandardCharsets.UTF_8)
+        assertEquals(plain, String(AesGcm.decrypt(key, blob, aad), StandardCharsets.UTF_8))
+        expectAuthenticationFailure {
+            AesGcm.decrypt(key, blob)
+        }
+        expectAuthenticationFailure {
+            AesGcm.decrypt(
+                key,
+                blob,
+                "sentinel-payload\u0000v2\u0000other.payload".toByteArray(StandardCharsets.UTF_8),
+            )
+        }
+    }
+
+    private fun assertPinWrapAad(material: String, pin: String, sealer: TestKeystoreSealer): ByteArray {
+        val json = JSONObject(material)
+        assertEquals(2, json.getInt("v"))
+        val sealed = json.getBoolean("sealed")
+        val stored = Base64.decode(json.getString("wrap"))
+        val inner = if (sealed) sealer.open(stored) else stored
+        val chars = pin.toCharArray()
+        val kek = try {
+            Argon2Kdf.derive(
+                chars,
+                Base64.decode(json.getString("salt")),
+                json.getInt("memoryKiB"),
+                json.getInt("iterations"),
+                json.getInt("parallelism"),
+                AesGcm.KEY_LEN,
+            )
+        } finally {
+            chars.fill('\u0000')
+        }
+        fun aad(flag: Boolean): ByteArray = listOf(
+            "sentinel-pin-wrap",
+            "v=2",
+            "kdf=" + json.getString("kdf"),
+            "m=" + json.getInt("memoryKiB"),
+            "t=" + json.getInt("iterations"),
+            "p=" + json.getInt("parallelism"),
+            "sealed=" + flag,
+        ).joinToString("\u0000").toByteArray(StandardCharsets.UTF_8)
+        try {
+            expectAuthenticationFailure { AesGcm.decrypt(kek, inner) }
+            expectAuthenticationFailure { AesGcm.decrypt(kek, inner, aad(!sealed)) }
+            return AesGcm.decrypt(kek, inner, aad(sealed))
+        } finally {
+            kek.fill(0)
+        }
+    }
+
+    private fun expectAuthenticationFailure(action: () -> ByteArray) {
+        try {
+            action()
+            fail("ciphertext authenticated without the expected AAD")
+        } catch (_: AuthTagException) {
+            // expected
+        }
     }
 
     private fun legacyHash(pin: String): String =

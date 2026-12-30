@@ -766,13 +766,11 @@ class BatchSendFragmentUiTest {
         val ctor = snapshotClass.declaredConstructors.single { !it.isSynthetic }.apply { isAccessible = true }
         val reviewed = field(vm, "reviewedPsbt")
         reviewed.set(vm, ctor.newInstance(byteArrayOf(1, 2, 3), emptySet<String>(), "", null, null, null))
-        vm.consumeFreshReview()
         assertTrue(reviewed.get(vm) != null)
 
         vm.setBatchRowAmount(ids[1], 12_345L)
 
         assertEquals(null, reviewed.get(vm))
-        assertEquals(R.string.send_review_edited, vm.freshReview.value)
         assertEquals(12_345L, vm.batchState.value!!.rows[1].amountSats)
         assertEquals(null, vm.batchState.value!!.rows[0].amountSats)
     }

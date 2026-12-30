@@ -89,6 +89,7 @@ internal data class SendDraft(
 }
 
 internal sealed interface DraftRestoreChange {
+    object AlreadyPreparedForSigning : DraftRestoreChange
     object SomeCoinsUnavailable : DraftRestoreChange
     object AllCoinsUnavailable : DraftRestoreChange
     data class PaymentAddressSwapped(val displayName: String) : DraftRestoreChange

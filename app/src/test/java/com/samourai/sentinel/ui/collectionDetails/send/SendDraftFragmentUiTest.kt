@@ -602,4 +602,196 @@ class SendDraftFragmentUiTest {
         idle()
         assertNull(SendDraftStore.current())
     }
+
+    private fun preparedDraft(collection: PubKeyCollection, exported: Boolean, batch: Boolean = false): SendDraft {
+        val payments = mutableListOf(
+            DraftPayment(
+                address = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+                amountSats = 420_000L,
+                label = "Invoice",
+            ),
+        )
+        if (batch) {
+            payments.add(
+                DraftPayment(
+                    address = "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3",
+                    amountSats = 30_000L,
+                    label = "Second invoice",
+                ),
+            )
+        }
+        return SendDraft(
+            sourceCollectionId = collection.id,
+            sourceCollectionName = collection.collectionLabel,
+            fromPubKey = zpubA,
+            fromPubLabel = "Deposit",
+            isBatchMode = batch,
+            payments = payments,
+            psbtExportedOrShared = exported,
+        )
+    }
+
+    @Test
+    fun restoredPreparedDraftWarnsAcrossSaveCyclesUntilCleared() {
+        val collection = makeCollection("col-a", "Everyday", zpubA)
+        val warning = "This transaction was already prepared for signing and may have been broadcast elsewhere. Check before paying again."
+
+        // Creating the review prepares a PSBT, even before it is exported.
+        val initial = launchFragment(collection)
+        initial.requireView().findViewById<EditText>(R.id.btcAddress)
+            .setText("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+        initial.requireView().findViewById<EditText>(R.id.btcEditText).setText("0.00420000")
+        settle()
+        @Suppress("UNCHECKED_CAST")
+        val psbt = SendViewModel::class.java.getDeclaredField("_psbt").apply { isAccessible = true }
+            .get(initial.viewModel) as MutableLiveData<String>
+        psbt.value = "70736274"
+        idle()
+        destroyController()
+        assertTrue(SendDraftStore.current()!!.psbtExportedOrShared)
+
+        repeat(3) { cycle ->
+            val fragment = launchFragment(collection)
+            val root = fragment.requireView()
+            assertEquals(View.VISIBLE, root.findViewById<View>(R.id.draftRestoreSummaryBar).visibility)
+            assertEquals(warning, root.findViewById<TextView>(R.id.draftRestoreSummaryText).text.toString())
+            assertFalse(warning.contains("bc1"))
+            assertFalse(warning.contains("0.0042"))
+            assertFalse(warning.contains("BTC"))
+            assertTrue(fragment.viewModel.captureDraft(
+                collection.id, collection.collectionLabel, "", DraftFeeChoice.Preset(DraftFeePreset.NORMAL),
+            ).psbtExportedOrShared)
+
+            if (cycle == 0) {
+                shot(fragment, "exported-warning")
+                root.findViewById<View>(R.id.draftRestoreDismissBtn).performClick()
+                idle()
+                assertEquals(View.GONE, root.findViewById<View>(R.id.draftRestoreSummaryBar).visibility)
+            }
+            root.findViewById<EditText>(R.id.destinationLabelEditText).setText("Edited " + cycle)
+            settle()
+            destroyController()
+            assertTrue(SendDraftStore.current()!!.psbtExportedOrShared)
+        }
+
+        val last = launchFragment(collection)
+        last.requireView().findViewById<MaterialToolbar>(R.id.sendAppBar).menu
+            .performIdentifierAction(R.id.action_clear_draft, 0)
+        settle()
+        assertEquals(View.GONE, last.requireView().findViewById<View>(R.id.draftRestoreSummaryBar).visibility)
+        assertNull(SendDraftStore.current())
+        last.requireView().findViewById<EditText>(R.id.btcAddress)
+            .setText("bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3")
+        settle()
+        destroyController()
+        assertFalse(SendDraftStore.current()!!.psbtExportedOrShared)
+        val fresh = launchFragment(collection)
+        assertEquals(View.GONE, fresh.requireView().findViewById<View>(R.id.draftRestoreSummaryBar).visibility)
+    }
+
+    @Test
+    fun restoredDraftWithoutPreparedTransactionShowsNoWarning() {
+        val collection = makeCollection("col-a", "Everyday", zpubA)
+        for (batch in listOf(false, true)) {
+            assertTrue(SendDraftStore.save(preparedDraft(collection, false, batch), SendDraftStore.currentGeneration()))
+            val fragment = launchFragment(collection)
+            val root = fragment.requireView()
+            assertEquals(View.GONE, root.findViewById<View>(R.id.draftRestoreSummaryBar).visibility)
+            assertTrue(fragment.viewModel.draftRestoreChanges.value.orEmpty().isEmpty())
+            destroyController()
+            assertFalse(SendDraftStore.current()!!.psbtExportedOrShared)
+        }
+
+        assertTrue(SendDraftStore.save(preparedDraft(collection, true, true), SendDraftStore.currentGeneration()))
+        val batch = launchFragment(collection)
+        assertEquals(
+            batch.getString(R.string.send_draft_already_prepared),
+            batch.requireView().findViewById<TextView>(R.id.draftRestoreSummaryText).text.toString(),
+        )
+        assertEquals(View.VISIBLE, batch.requireView().findViewById<View>(R.id.draftRestoreSummaryBar).visibility)
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h720dp-xxhdpi")
+    fun preparedDraftWarningRemainsReadableAtLargeFontSize() {
+        val collection = makeCollection("col-a", "Everyday", zpubA)
+        @Suppress("DEPRECATION")
+        fun setScale(scale: Float) {
+            val resources = org.robolectric.RuntimeEnvironment.getApplication().resources
+            val config = android.content.res.Configuration(resources.configuration)
+            config.fontScale = scale
+            resources.updateConfiguration(config, resources.displayMetrics)
+        }
+        try {
+            var normalTextSize = 0f
+            for (scale in listOf(1f, 2f)) {
+                destroyController()
+                setScale(scale)
+                val draft = preparedDraft(collection, true).copy(pinnedOutpoints = setOf("33".repeat(32) + ":0"))
+                assertTrue(SendDraftStore.save(draft, SendDraftStore.currentGeneration()))
+                val fragment = launchFragment(collection)
+                val root = fragment.requireActivity().window.decorView
+                val width = root.width
+                val height = root.height
+                root.measure(
+                    View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
+                )
+                root.layout(0, 0, width, height)
+                settle()
+
+                val view = fragment.requireView()
+                val bar = view.findViewById<ViewGroup>(R.id.draftRestoreSummaryBar)
+                val text = view.findViewById<TextView>(R.id.draftRestoreSummaryText)
+                val dismiss = view.findViewById<TextView>(R.id.draftRestoreDismissBtn)
+                assertEquals(View.VISIBLE, bar.visibility)
+                if (scale == 1f) {
+                    normalTextSize = text.textSize
+                } else {
+                    assertTrue("Font did not increase: " + text.textSize + " vs " + normalTextSize, text.textSize > normalTextSize * 1.4f)
+                }
+                for (t in listOf(text, dismiss)) {
+                    val layout = t.layout
+                    assertNotNull(layout)
+                    assertTrue(t.width > 0 && t.height > 0)
+                    assertTrue(t.left >= 0 && t.right <= bar.width)
+                    assertTrue(t.top >= 0 && t.bottom <= bar.height)
+                    assertTrue(
+                        "Clipped text: " + t.text,
+                        layout.height <= t.height - t.compoundPaddingTop - t.compoundPaddingBottom + 1,
+                    )
+                    for (line in 0 until layout.lineCount) assertEquals(0, layout.getEllipsisCount(line))
+                    assertEquals(t.text.length, layout.getLineEnd(layout.lineCount - 1))
+                }
+                assertTrue(text.right <= dismiss.left)
+                shot(fragment, if (scale == 1f) "exported-warning-normal" else "exported-warning-large-font")
+            }
+        } finally {
+            destroyController()
+            setScale(1f)
+        }
+    }
+
+    @Test
+    fun restoringExternalAddressesDropsPlantedReviewedSnapshot() {
+        val collection = makeCollection("col-a", "Everyday", zpubA)
+        for (batch in listOf(false, true)) {
+            val fragment = launchFragment(collection)
+            val vm = fragment.viewModel
+            val snapshotClass = Class.forName(SendViewModel::class.java.name + "\$ReviewedPsbt")
+            val ctor = snapshotClass.declaredConstructors.single { !it.isSynthetic }.apply { isAccessible = true }
+            val reviewed = SendViewModel::class.java.getDeclaredField("reviewedPsbt").apply { isAccessible = true }
+            val planted = ctor.newInstance(byteArrayOf(1, 2, 3), emptySet<String>(), "", null, null, null)
+            reviewed.set(vm, planted)
+            assertTrue(reviewed.get(vm) === planted)
+
+            val draft = preparedDraft(collection, false, batch)
+            assertTrue(draft.payments.all { it.ownTarget == null })
+            vm.restoreDraft(draft)
+
+            assertNull("Restoring external addresses must drop the reviewed snapshot (batch=$batch)", reviewed.get(vm))
+            destroyController()
+            SendDraftStore.resetForTest()
+        }
+    }
 }

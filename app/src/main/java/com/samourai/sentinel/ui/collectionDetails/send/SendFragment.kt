@@ -3777,6 +3777,8 @@ class SendFragment : Fragment() {
         }
         val lines = changes.map { change ->
             when (change) {
+                DraftRestoreChange.AlreadyPreparedForSigning ->
+                    getString(R.string.send_draft_already_prepared)
                 DraftRestoreChange.SomeCoinsUnavailable ->
                     getString(R.string.send_draft_coins_some_unavailable)
                 DraftRestoreChange.AllCoinsUnavailable ->

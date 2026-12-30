@@ -3374,6 +3374,9 @@ class SendViewModel : ViewModel() {
         clearOwnFreshness()
 
         psbtExportedOrShared = draft.psbtExportedOrShared
+        if (draft.psbtExportedOrShared) {
+            appendDraftRestoreChange(DraftRestoreChange.AlreadyPreparedForSigning)
+        }
         acceptedFoldedFeeSats = draft.acceptedFoldedFeeSats
         pendingDraftFoldedFeeSats = draft.acceptedFoldedFeeSats
 

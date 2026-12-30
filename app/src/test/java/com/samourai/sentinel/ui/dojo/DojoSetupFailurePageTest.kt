@@ -263,6 +263,16 @@ class DojoSetupFailurePageTest {
         fail(sheet)
         assertFalse("sheet closes as before", sheet.dialog?.isShowing == true)
     }
+    private fun recreateHost() {
+        // Restore into a new activity with the theme already set, as the
+        // manifest does for the app's own activities.
+        val saved = Bundle()
+        controller.saveInstanceState(saved).pause().stop().destroy()
+        controller = activities.track(Robolectric.buildActivity(AppCompatActivity::class.java))
+        controller.get().setTheme(R.style.AppThemeV3)
+        controller.setup(saved)
+    }
+
     private fun field(sheet: DojoConfigureBottomSheet, name: String) =
         DojoConfigureBottomSheet::class.java.getDeclaredField(name).apply { isAccessible = true }
 
@@ -367,7 +377,7 @@ class DojoSetupFailurePageTest {
         settle()
         assertNotNull(activity.supportFragmentManager.findFragmentByTag("dojo_setup_change_network_confirm"))
 
-        controller.recreate()
+        recreateHost()
         settle()
         val restored = controller.get()
         val restoredSheet = restored.supportFragmentManager.findFragmentByTag("dojo_configure") as DojoConfigureBottomSheet
@@ -385,7 +395,7 @@ class DojoSetupFailurePageTest {
         fail(sheet)
         sheet.requireView().findViewById<Button>(R.id.dojoSetupFailureChangeNetwork).performClick()
         settle()
-        controller.recreate()
+        recreateHost()
         settle()
         val fm = controller.get().supportFragmentManager
         val confirm = fm.findFragmentByTag("dojo_setup_change_network_confirm") as ConfirmBottomSheet

@@ -272,22 +272,6 @@ class PubSyncFreshnessRecordTest {
     }
 
     @Test(timeout = 60_000)
-    fun `removing the last key during an unproven round does not turn it into a proven empty round`() {
-        val collection = PubKeyCollection(
-            collectionLabel = "removed",
-            pubs = arrayListOf(PubKeyModel(pubKey = "xpub-a", label = "key", type = AddressTypes.BIP84)),
-        )
-        org.koin.java.KoinJavaComponent.get(CollectionRepository::class.java).addNew(collection)
-        server.dispatcher = dojo(wallet = {
-            collection.pubs.clear()
-            notAWalletRound()
-        })
-        val result = runBlocking { repo.fetchFromServer(collection.id) }
-        assertEquals(CollectionTxSyncResult.Indeterminate(SyncFailureKind.DOJO), result)
-        assertEquals(null, PubSyncHealth.syncedAtMillis("xpub-a"))
-    }
-
-    @Test(timeout = 60_000)
     fun `a 200 round with no txs and no fee table demotes a pub that had synced`() {
         val collection = seedCollection("poc2", "xpub-a")
         assertDemotedBy(

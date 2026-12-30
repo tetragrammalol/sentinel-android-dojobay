@@ -108,6 +108,8 @@ class ExplorerWebViewActivity : SentinelActivity() {
 
     override fun onCreateAdmitted(savedInstanceState: Bundle?) {
         binding = ActivityExplorerWebViewBinding.inflate(layoutInflater)
+        // Assign before any early return so onDestroy always releases this WebView.
+        pageView = binding.webView
         val view = binding.root
         setContentView(view)
 
@@ -140,7 +142,6 @@ class ExplorerWebViewActivity : SentinelActivity() {
             return
         }
 
-        pageView = binding.webView
         pageView.setBackgroundColor(0)
 
         // #580: Safe Browsing is not started for this screen, and it is
@@ -598,6 +599,8 @@ class ExplorerWebViewActivity : SentinelActivity() {
         if (browserClearFailed) {
             // The WebView is still usable: route again, which clears first.
             binding.payNymStatus.visibility = View.GONE
+            // PayNym shows its WebView itself once the page is drawn.
+            if (!payNym) pageView.visibility = View.VISIBLE
             beginRouting()
             return
         }
@@ -747,7 +750,7 @@ class ExplorerWebViewActivity : SentinelActivity() {
         blockedDialog?.dismiss()
         blockedDialog = null
         // Bounced by the session gate before the view is inflated (#694).
-        if (::pageView.isInitialized) {
+        if (::binding.isInitialized) {
             if (!rendererGone) {
                 pageView.stopLoading()
                 pageView.destroy()

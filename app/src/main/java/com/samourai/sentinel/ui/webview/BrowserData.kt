@@ -118,14 +118,18 @@ internal object BrowserData {
             CookieManager.getInstance().flush()
         }
         step("DOM storage") { WebStorage.getInstance().deleteAllData() }
-        step("form and HTTP auth data") {
-            val db = WebViewDatabase.getInstance(context)
-            db.clearFormData()
-            db.clearHttpAuthUsernamePassword()
+        step("HTTP auth data") {
+            WebViewDatabase.getInstance(context).clearHttpAuthUsernamePassword()
         }
         var temporary: WebView? = null
         step("cache") {
-            val view = live ?: WebView(context).also { temporary = it }
+            val view = live ?: run {
+                val created = WebView(context)
+                temporary = created
+                created.settings.allowContentAccess = false
+                created.settings.allowFileAccess = false
+                created
+            }
             view.clearCache(true)
             view.clearHistory()
             view.clearFormData()

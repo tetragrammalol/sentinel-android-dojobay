@@ -224,6 +224,29 @@ class SendFragment : Fragment() {
             setBalance(mCollection!!.pubs[findFirstNonAddressPubkey()-1])
         viewModel.refreshUnsyncedPubs()
         super.onResume()
+        val batch = viewModel.batchState.value
+        if (view != null && _fragmentSpendBinding != null && batch?.isBatchMode == true) {
+            refreshingBatchOnResume = true
+            try {
+                renderBatchSendState(batch)
+                renderBalanceCheck(viewModel.balanceCheck.value)
+                renderSmallChangeOffer(viewModel.smallChangeOffer.value)
+            } finally {
+                refreshingBatchOnResume = false
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState?.containsKey(KEY_BATCH_SCAN_TARGET_ROW) == true) {
+            batchScanTargetRowId = savedInstanceState.getLong(KEY_BATCH_SCAN_TARGET_ROW)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        batchScanTargetRowId?.let { outState.putLong(KEY_BATCH_SCAN_TARGET_ROW, it) }
     }
 
     fun setIndexPubSelector(index: Int) {
@@ -749,9 +772,10 @@ class SendFragment : Fragment() {
      * per tag, the same guard the coin picker already uses. isAdded
      * covers the permission dialog outliving the fragment.
      */
-    private fun showScanner(requestKey: String) {
+    private fun showScanner(requestKey: String, targetRowId: Long? = null) {
         if (!isAdded) return
         if (parentFragmentManager.findFragmentByTag(TAG_SCAN) != null) return
+        batchScanTargetRowId = targetRowId
         CameraFragmentBottomSheet.newInstance(requestKey)
             .show(parentFragmentManager, TAG_SCAN)
     }
@@ -2437,11 +2461,16 @@ class SendFragment : Fragment() {
     private var lastRenderedBatchMode = false
     private var renderingBatchRows = false
     private var batchScanTargetRowId: Long? = null
+    private var lastRenderedBatchStreetMode: Boolean? = null
+    private var refreshingBatchOnResume = false
 
     private fun resolveBatchScanTargetRowId(): Long? {
         val state = viewModel.batchState.value ?: return null
         val explicit = batchScanTargetRowId
-        if (explicit != null && state.rows.any { it.id == explicit }) return explicit
+        if (explicit != null) {
+            // Never move a scan to another payment if its target was removed.
+            return explicit.takeIf { id -> state.rows.any { it.id == id } }
+        }
         return state.rows.firstOrNull { it.address.isBlank() }?.id ?: state.rows.lastOrNull()?.id
     }
 
@@ -2775,6 +2804,8 @@ class SendFragment : Fragment() {
             val maxComputed = viewModel.batchMaxComputedSats.value
             val validation = viewModel.batchValidation.value
             val street = prefsUtil.streetMode == true
+            val streetChanged = lastRenderedBatchStreetMode != street
+            lastRenderedBatchStreetMode = street
 
             state.rows.forEachIndexed { idx, row ->
                 val existing = existingById[row.id]
@@ -2803,13 +2834,44 @@ class SendFragment : Fragment() {
                         }
                     })
                     amtEdit.addTextChangedListener(object : android.text.TextWatcher {
+                        private var displayed = amtEdit.text?.toString().orEmpty()
+                        private var inserted = ""
+
                         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                            if (renderingBatchRows) return
+                            inserted = s?.subSequence(start, start + count)?.toString().orEmpty()
+                        }
                         override fun afterTextChanged(s: android.text.Editable?) {
+                            val previous = displayed
+                            var text = s?.toString().orEmpty()
+                            displayed = text
                             if (renderingBatchRows) return
                             val rid = v.tag as? Long ?: return
-                            val text = s?.toString()?.trim().orEmpty()
-                            if (text == "••••••") return
+
+                            if (previous.contains('•') || text.contains('•')) {
+                                // Treat the first edit like gaining focus on a masked field,
+                                // which clears the mask and lets the new input start fresh.
+                                val replacement = if (previous.contains('•')) inserted.replace("•", "") else previous
+                                renderingBatchRows = true
+                                try {
+                                    s?.replace(0, s.length, replacement)
+                                    text = s?.toString().orEmpty()
+                                    displayed = text
+                                    if (replacement == text) {
+                                        amtEdit.setSelection(text.length)
+                                    }
+                                } finally {
+                                    renderingBatchRows = false
+                                }
+                                // Deleting only the mask, or pasting mask characters,
+                                // keeps the stored amount and the reviewed transaction.
+                                if (!previous.contains('•') || text.isEmpty()) return
+                                if (text.contains('•')) return
+                            }
+
+                            text = text.trim()
+                            if (text.contains('•')) return
                             val parsed = parseBtcToSatsOrNull(text)
                             val cur = viewModel.batchState.value?.rows?.firstOrNull { it.id == rid }
                             if (cur != null && (parsed != cur.amountSats || cur.isMax)) {
@@ -2818,7 +2880,7 @@ class SendFragment : Fragment() {
                         }
                     })
                     amtEdit.setOnFocusChangeListener { _, hasFocus ->
-                        if (hasFocus && !renderingBatchRows && amtEdit.text?.toString() == "••••••") {
+                        if (hasFocus && !renderingBatchRows && amtEdit.text?.toString()?.contains('•') == true) {
                             renderingBatchRows = true
                             try {
                                 amtEdit.setText("")
@@ -2911,8 +2973,7 @@ class SendFragment : Fragment() {
                 }
 
                 scanBtn.setOnClickListener {
-                    batchScanTargetRowId = row.id
-                    showScanner(REQUEST_SCAN_PAYMENT)
+                    showScanner(REQUEST_SCAN_PAYMENT, row.id)
                 }
 
                 walletBtn.setOnClickListener {
@@ -2964,9 +3025,16 @@ class SendFragment : Fragment() {
                     effectiveSats != null -> MonetaryUtil.getInstance().getBTCDecimalFormat(effectiveSats)
                     else -> ""
                 }
-                if (!amountEdit.hasFocus() || row.isMax) {
-                    if (amountEdit.text?.toString().orEmpty() != formattedAmount) {
-                        amountEdit.setText(formattedAmount)
+                val refreshAmountPrivacy =
+                    (street && (streetChanged || refreshingBatchOnResume)) ||
+                    (!street && (streetChanged || amountEdit.text?.toString()?.contains('•') == true))
+                if (!amountEdit.hasFocus() || row.isMax || refreshAmountPrivacy) {
+                    // A focused field starts empty, as it does when focus moves to a masked field.
+                    val amountText =
+                        if (street && effectiveSats != null && amountEdit.hasFocus() && !row.isMax) ""
+                        else formattedAmount
+                    if (amountEdit.text?.toString().orEmpty() != amountText) {
+                        amountEdit.setText(amountText)
                     }
                 }
 
@@ -2985,7 +3053,8 @@ class SendFragment : Fragment() {
                             )
                         else -> ""
                     }
-                    if (!fiatEdit.hasFocus() || row.isMax || street) {
+                    if (!fiatEdit.hasFocus() || row.isMax || street ||
+                        fiatEdit.text?.toString() == "••••••") {
                         if (fiatEdit.text?.toString().orEmpty() != fiatText) {
                             fiatEdit.setText(fiatText)
                         }
@@ -3300,7 +3369,7 @@ class SendFragment : Fragment() {
     }
 
     private fun parseBtcToSatsOrNull(text: String): Long? {
-        if (text.isEmpty()) return null
+        if (text.isEmpty() || text.contains('•')) return null
         return try {
             val bd = java.math.BigDecimal(text)
             if (bd <= java.math.BigDecimal.ZERO) return null
@@ -3748,6 +3817,7 @@ class SendFragment : Fragment() {
         private const val REQUEST_SCAN_PAYMENT = "send_scan_payment"
         private const val REQUEST_SCAN_ADDRESS = "send_scan_address"
         private const val TAG_SCAN = "scan_address"
+        private const val KEY_BATCH_SCAN_TARGET_ROW = "batch_scan_target_row"
         private const val REQ_CODE_SAVE_PSBT = 1
         private const val REQ_CODE_SAVE_TXT = 2
         // The fee slider's scale: slider value = (sat/vB - 1) * this.

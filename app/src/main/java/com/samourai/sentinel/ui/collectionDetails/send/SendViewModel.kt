@@ -2978,7 +2978,7 @@ class SendViewModel : ViewModel() {
         val key = currentSourcePubKey?.pubKey ?: return false
         val xpub = com.samourai.wallet.util.XPUB(key)
         xpub.decode()
-        (xpub.child + HARDENED_ACCOUNT_OFFSET) == POSTMIX_ACCOUNT_INDEX_VM
+        (xpub.child + HARDENED_ACCOUNT_OFFSET) == TransactionComposer.POSTMIX_ACCOUNT_INDEX
     } catch (_: Exception) {
         false
     }
@@ -3704,7 +3704,6 @@ class SendViewModel : ViewModel() {
 
     private companion object BatchVmConstants {
         const val HARDENED_ACCOUNT_OFFSET = 2147483648L
-        const val POSTMIX_ACCOUNT_INDEX_VM = 2147483646L + 2147483648L
     }
 
     private class ReviewedPsbt(

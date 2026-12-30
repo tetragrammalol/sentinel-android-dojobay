@@ -34,6 +34,7 @@ class PayloadSession {
     private val ioDepth = ThreadLocal<Int>()
     private val bypass = ThreadLocal<Int>()
     private var generation = 0
+    private var locked = false
 
     @Volatile
     private var refreshPending = false
@@ -115,25 +116,56 @@ class PayloadSession {
      * [allowingPayloadIo], and restores the prior pause state in finally.
      */
     internal fun <T> withExclusivePayloadIo(waitMs: Long = writeHoldBoundMs, block: () -> T): T {
+        val ownDepth = ioDepth.get() ?: 0
+        val ownOps = if (ownDepth > 0) 1 else 0
         var pausedByUs = false
-        synchronized(monitor) {
-            if (!isPaused) {
-                isPaused = true
-                pausedByUs = true
+        var startGen = 0
+        var heldOp = false
+        try {
+            synchronized(monitor) {
                 val deadline = System.currentTimeMillis() + waitMs
-                while (operations.get() > 0 && System.currentTimeMillis() < deadline) {
+                while (true) {
+                    if (!isPaused) {
+                        isPaused = true
+                        pausedByUs = true
+                        startGen = generation
+                    }
+                    if (operations.get() <= ownOps) break
                     val left = deadline - System.currentTimeMillis()
                     if (left <= 0L) break
                     monitor.wait(left.coerceAtMost(250L))
                 }
+                if (ownDepth > 0) {
+                    ioDepth.set(ownDepth + 1)
+                } else {
+                    operations.incrementAndGet()
+                    ioDepth.set(1)
+                }
+                heldOp = true
             }
-        }
-        try {
             return allowingPayloadIo(block)
         } finally {
-            if (pausedByUs) {
+            if (heldOp) {
+                val depth = ioDepth.get() ?: 0
+                if (depth > 1) {
+                    ioDepth.set(depth - 1)
+                } else {
+                    ioDepth.remove()
+                }
                 synchronized(monitor) {
-                    isPaused = false
+                    if (depth <= 1) {
+                        if (operations.decrementAndGet() < 0) operations.set(0)
+                    }
+                    if (pausedByUs && generation == startGen && !locked) {
+                        isPaused = false
+                    }
+                    monitor.notifyAll()
+                }
+            } else if (pausedByUs) {
+                synchronized(monitor) {
+                    if (generation == startGen && !locked) {
+                        isPaused = false
+                    }
                     monitor.notifyAll()
                 }
             }
@@ -205,6 +237,7 @@ class PayloadSession {
         synchronized(monitor) {
             generation++
             isPaused = false
+            locked = false
             listeners = jobs.toList()
             monitor.notifyAll()
         }
@@ -227,6 +260,7 @@ class PayloadSession {
         synchronized(monitor) {
             generation++
             isPaused = false
+            locked = false
             operations.set(0)
             refreshPending = false
             monitor.notifyAll()
@@ -239,8 +273,9 @@ class PayloadSession {
         val gen: Int
         val notify: List<Job>
         synchronized(monitor) {
-            if (!isPaused) {
+            if (!locked) {
                 isPaused = true
+                locked = true
                 generation++
             }
             gen = generation

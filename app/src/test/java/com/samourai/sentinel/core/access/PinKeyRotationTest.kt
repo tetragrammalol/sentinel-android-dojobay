@@ -52,6 +52,9 @@ class PinKeyRotationTest {
     @After
     fun tearDown() {
         PinVault.beforeRotationStepForTest = null
+        PinVault.beforePinDeriveForTest = null
+        PinVault.onRotationOldDekForTest = null
+        access.payloadSession.resetState()
         clearAccess()
         AccessFactory.setClockForTest(null)
         tempDir.deleteRecursively()
@@ -651,6 +654,302 @@ class PinKeyRotationTest {
                 oldDek.fill(0)
             }
         }
+    }
+
+    // --- 7. Regression tests for review findings (C-1, H-1, M-1, L-2) ---
+
+    @Test
+    fun pinChangeWithLeftoverLegacyOpenSslPayloadUpgradesFirstAndRecoversFromMidRotationCrash() {
+        val store = MemoryPinMaterialStore()
+        val sealer = TestKeystoreSealer()
+        val marker = MemorySealMarker()
+        val records = makeRecords()
+        val legacyDat = makeLegacyDat()
+
+        PinVault(store, access, sealer, marker).enable(PIN_A)
+        records[0].writeToFile(COLLECTIONS_PLAIN)
+        // Simulate a leftover legacy OpenSSL payload from an earlier partial migration.
+        val legacyEncrypted = AESUtil.encryptSHA256(
+            DOJO_PLAIN,
+            CharSequenceX(PIN_A),
+            AESUtil.DefaultPBKDF2HMACSHA256Iterations,
+        )
+        records[1].file.writeText(legacyEncrypted)
+
+        // Crash right after record 0 is rewritten under newDek (record 1 not yet rotated to newDek).
+        var rewrites = 0
+        PinVault.beforeRotationStepForTest = { step ->
+            if (step == PinVault.RotationStep.AFTER_REWRITE_RECORD) {
+                rewrites++
+                if (rewrites == 1) throw SimulatedProcessDeath()
+            }
+        }
+        try {
+            PinVault(store, access, sealer, marker).changePin(PIN_A, PIN_B, records, legacyDat)
+            fail("expected simulated crash")
+        } catch (_: SimulatedProcessDeath) {
+            // expected
+        } finally {
+            PinVault.beforeRotationStepForTest = null
+        }
+
+        // Process restarts; unlocking with PIN_B must complete rotation with no lockout.
+        clearAccess()
+        val resume = PinVault(store, access, sealer, marker).unlock(PIN_B, records, legacyDat)
+        assertEquals(UnlockResult.Success, resume)
+        assertTrue(store.pinKeyRotationPending.isNullOrBlank())
+        val newDek = access.dataKey!!.copyOf()
+        try {
+            assertEquals(COLLECTIONS_PLAIN, PayloadCipher.decrypt(records[0].file.readText(), newDek, records[0].name))
+            assertEquals(DOJO_PLAIN, PayloadCipher.decrypt(records[1].file.readText(), newDek, records[1].name))
+        } finally {
+            newDek.fill(0)
+        }
+    }
+
+    @Test
+    fun pinChangeRefusesRotationWhenLegacyOpenSslPayloadCannotBeUpgraded() {
+        val store = MemoryPinMaterialStore()
+        val sealer = TestKeystoreSealer()
+        val marker = MemorySealMarker()
+        val records = makeRecords()
+        val legacyDat = makeLegacyDat()
+
+        PinVault(store, access, sealer, marker).enable(PIN_A)
+        val oldWrap = store.pinKeyMaterial!!
+        records[0].writeToFile(COLLECTIONS_PLAIN)
+        // Legacy payload encrypted with an unknown PIN cannot be upgraded under PIN_A.
+        val unopenableLegacy = AESUtil.encryptSHA256(
+            DOJO_PLAIN,
+            CharSequenceX("999999"),
+            AESUtil.DefaultPBKDF2HMACSHA256Iterations,
+        )
+        records[1].file.writeText(unopenableLegacy)
+
+        val result = PinVault(store, access, sealer, marker).changePin(PIN_A, PIN_B, records, legacyDat)
+        assertTrue("must refuse to start rotation", result is UnlockResult.Unavailable)
+        assertTrue("must not stage pending rotation", store.pinKeyRotationPending.isNullOrBlank())
+        assertEquals("must keep old wrap untouched", oldWrap, store.pinKeyMaterial)
+
+        // Old PIN still unlocks cleanly and reads record 0.
+        clearAccess()
+        assertEquals(UnlockResult.Success, PinVault(store, access, sealer, marker).unlock(PIN_A, records, legacyDat))
+        assertEquals(COLLECTIONS_PLAIN, PayloadCipher.decrypt(records[0].file.readText(), access.dataKey!!, records[0].name))
+    }
+
+    @Test
+    fun enableRotationRefusesWhenLegacyOpenSslPayloadCannotBeUpgraded() {
+        val store = MemoryPinMaterialStore()
+        val sealer = TestKeystoreSealer()
+        val marker = MemorySealMarker()
+        val records = makeRecords()
+        val legacyDat = makeLegacyDat()
+
+        PinVault(store, access, sealer, marker).enable(PIN_A)
+        val oldWrap = store.pinKeyMaterial!!
+        records[0].writeToFile(COLLECTIONS_PLAIN)
+        val unopenableLegacy = AESUtil.encryptSHA256(
+            DOJO_PLAIN,
+            CharSequenceX("999999"),
+            AESUtil.DefaultPBKDF2HMACSHA256Iterations,
+        )
+        records[1].file.writeText(unopenableLegacy)
+
+        try {
+            PinVault(store, access, sealer, marker).enable(PIN_B, records, legacyDat)
+            fail("expected failure when legacy payload cannot be upgraded")
+        } catch (_: IllegalStateException) {
+            // expected
+        }
+        assertTrue("must not stage pending rotation", store.pinKeyRotationPending.isNullOrBlank())
+        assertEquals("must keep old wrap untouched", oldWrap, store.pinKeyMaterial)
+    }
+
+    @Test
+    fun idleLockDuringWithExclusivePayloadIoWaitsStaysPausedAndClearsPromptly() {
+        val session = access.payloadSession
+        session.resetState()
+        val enteredBlock = CountDownLatch(1)
+        val releaseBlock = CountDownLatch(1)
+        val cleared = AtomicBoolean(false)
+        val clearLatch = CountDownLatch(1)
+        val workerError = AtomicReference<Throwable?>(null)
+
+        val worker = Thread {
+            try {
+                session.withExclusivePayloadIo {
+                    enteredBlock.countDown()
+                    assertTrue(releaseBlock.await(5, TimeUnit.SECONDS))
+                }
+            } catch (t: Throwable) {
+                workerError.set(t)
+            }
+        }
+        worker.start()
+        assertTrue(enteredBlock.await(5, TimeUnit.SECONDS))
+
+        // Idle lock arrives while exclusive payload IO is running.
+        session.lock {
+            cleared.set(true)
+            clearLatch.countDown()
+        }
+        // Clear must wait while withExclusivePayloadIo holds an active operation.
+        Thread.sleep(50)
+        assertFalse("idle lock must wait for exclusive payload IO to finish", cleared.get())
+
+        releaseBlock.countDown()
+        worker.join(5_000)
+        assertEquals(null, workerError.get())
+
+        assertTrue("deferred idle lock must clear promptly after exit", clearLatch.await(2, TimeUnit.SECONDS))
+        assertTrue(cleared.get())
+        assertTrue("session must remain paused after idle lock", session.isPaused)
+    }
+
+    @Test
+    fun idleLockDuringEnableRotationDoesNotCorruptOldDekOrLeaveKeyInstalled() {
+        val store = MemoryPinMaterialStore()
+        val sealer = TestKeystoreSealer()
+        val marker = MemorySealMarker()
+        val records = makeRecords()
+        val legacyDat = makeLegacyDat()
+
+        PinVault(store, access, sealer, marker).enable(PIN_A)
+        records[0].writeToFile(COLLECTIONS_PLAIN)
+        records[1].writeToFile(DOJO_PLAIN)
+
+        val clearLatch = CountDownLatch(1)
+        val lockFired = AtomicBoolean(false)
+        PinVault.beforePinDeriveForTest = {
+            if (lockFired.compareAndSet(false, true)) {
+                access.payloadSession.lock {
+                    access.clearDataKey()
+                    clearLatch.countDown()
+                }
+            }
+        }
+
+        PinVault(store, access, sealer, marker).enable(PIN_B, records, legacyDat)
+        assertTrue("idle lock should have fired during wrapDek", lockFired.get())
+        assertTrue("deferred idle lock must clear promptly", clearLatch.await(2, TimeUnit.SECONDS))
+        assertTrue("session must remain paused after idle lock", access.payloadSession.isPaused)
+        assertEquals("new key must not stay installed on a locked session", null, access.dataKey)
+        assertTrue("rotation must complete cleanly without corrupting prevDek", store.pinKeyRotationPending.isNullOrBlank())
+
+        // Fresh unlock with PIN_B succeeds and reads all payloads.
+        access.payloadSession.resume()
+        assertEquals(UnlockResult.Success, PinVault(store, access, sealer, marker).unlock(PIN_B, records, legacyDat))
+        assertEquals(COLLECTIONS_PLAIN, PayloadCipher.decrypt(records[0].file.readText(), access.dataKey!!, records[0].name))
+        assertEquals(DOJO_PLAIN, PayloadCipher.decrypt(records[1].file.readText(), access.dataKey!!, records[1].name))
+    }
+
+    @Test
+    fun rotationDoesNotCompleteWhileOldKeyBackupRemainsAndRecoversWhenDeletionWorks() {
+        val store = MemoryPinMaterialStore()
+        val sealer = TestKeystoreSealer()
+        val marker = MemorySealMarker()
+        val blockBackupDelete = AtomicBoolean(false)
+        val io = object : NoOpSyncIo() {
+            override fun syncDirectory(dir: File) {
+                if (blockBackupDelete.get()) throw IOException("simulated dir sync failure")
+            }
+            override fun delete(file: File): Boolean {
+                if (blockBackupDelete.get() && file.name.endsWith(".bak")) return false
+                return file.delete()
+            }
+        }
+        val records = makeRecords(io)
+        val legacyDat = makeLegacyDat()
+
+        PinVault(store, access, sealer, marker).enable(PIN_A)
+        val oldDek = access.dataKey!!.copyOf()
+        try {
+            // Write twice so collections.payload.bak exists encrypted under oldDek.
+            records[0].writeToFile(COLLECTIONS_PLAIN)
+            records[0].writeToFile(COLLECTIONS_NEWER)
+            records[1].writeToFile(DOJO_PLAIN)
+            val bakFile = File(tempDir, "collections.payload.bak")
+            assertTrue("precondition: old-key .bak exists", bakFile.exists())
+
+            blockBackupDelete.set(true)
+            val result = PinVault(store, access, sealer, marker).changePin(PIN_A, PIN_B, records, legacyDat)
+            assertTrue("rotation must not report success while old-key .bak remains", result is UnlockResult.Unavailable)
+            assertFalse("pinKeyRotationPending must stay set until .bak is removed", store.pinKeyRotationPending.isNullOrBlank())
+
+            // Once deletion/sync recovers, unlocking with PIN_B finishes rotation and removes old-key .bak.
+            blockBackupDelete.set(false)
+            clearAccess()
+            val resume = PinVault(store, access, sealer, marker).unlock(PIN_B, records, legacyDat)
+            assertEquals(UnlockResult.Success, resume)
+            assertTrue(store.pinKeyRotationPending.isNullOrBlank())
+            assertFalse("old-key .bak must be removed", bakFile.exists() && bakFile.length() > 0)
+            assertEquals(COLLECTIONS_NEWER, PayloadCipher.decrypt(records[0].file.readText(), access.dataKey!!, records[0].name))
+        } finally {
+            oldDek.fill(0)
+        }
+    }
+
+    @Test
+    fun normalUnlockSweepsLeftoverOldKeyBackup() {
+        val store = MemoryPinMaterialStore()
+        val sealer = TestKeystoreSealer()
+        val marker = MemorySealMarker()
+        val records = makeRecords()
+        val legacyDat = makeLegacyDat()
+
+        PinVault(store, access, sealer, marker).enable(PIN_A)
+        records[0].writeToFile(COLLECTIONS_PLAIN)
+        records[1].writeToFile(DOJO_PLAIN)
+
+        // Plant a leftover .bak encrypted with a retired key beside the valid primary.
+        val retiredKey = ByteArray(AesGcm.KEY_LEN).also { SecureRandom().nextBytes(it) }
+        val bakFile = File(tempDir, "collections.payload.bak")
+        bakFile.writeText(PayloadCipher.encrypt(COLLECTIONS_PLAIN, retiredKey, records[0].name))
+        retiredKey.fill(0)
+        assertTrue(bakFile.exists())
+
+        clearAccess()
+        assertEquals(UnlockResult.Success, PinVault(store, access, sealer, marker).unlock(PIN_A, records, legacyDat))
+        assertFalse("normal unlock must sweep old-key .bak", bakFile.exists() && bakFile.length() > 0)
+    }
+
+    @Test
+    fun oldDataKeyBufferIsZeroedAfterUnlockChangePinAndEnableRotation() {
+        val store = MemoryPinMaterialStore()
+        val sealer = TestKeystoreSealer(failing = true)
+        val marker = MemorySealMarker()
+        val records = makeRecords()
+        val legacyDat = makeLegacyDat()
+        val zeroKey = ByteArray(AesGcm.KEY_LEN)
+
+        // 1. Unlock rotation (unsealed -> sealed).
+        PinVault(store, access, sealer, marker).enable(PIN_A)
+        records[0].writeToFile(COLLECTIONS_PLAIN)
+        records[1].writeToFile(DOJO_PLAIN)
+        clearAccess()
+        sealer.failing = false
+
+        var observedOldDek: ByteArray? = null
+        PinVault.onRotationOldDekForTest = { observedOldDek = it }
+        assertEquals(UnlockResult.Success, PinVault(store, access, sealer, marker).unlock(PIN_A, records, legacyDat))
+        assertTrue("unlock rotation must capture oldDek", observedOldDek != null)
+        assertArrayEquals("oldDek must be zeroed after unlock rotation", zeroKey, observedOldDek)
+
+        // 2. changePin rotation.
+        observedOldDek = null
+        val beforeChangeAccessKey = access.dataKey!!
+        assertEquals(UnlockResult.Success, PinVault(store, access, sealer, marker).changePin(PIN_A, PIN_B, records, legacyDat))
+        assertTrue("changePin must capture oldDek", observedOldDek != null)
+        assertArrayEquals("oldDek must be zeroed after changePin", zeroKey, observedOldDek)
+        assertArrayEquals("previous access.dataKey must be zeroed after changePin", zeroKey, beforeChangeAccessKey)
+
+        // 3. enable rotation.
+        observedOldDek = null
+        val beforeEnableAccessKey = access.dataKey!!
+        PinVault(store, access, sealer, marker).enable(PIN_A, records, legacyDat)
+        assertTrue("enable rotation must capture oldDek", observedOldDek != null)
+        assertArrayEquals("oldDek copy must be zeroed after enable rotation", zeroKey, observedOldDek)
+        assertArrayEquals("previous access.dataKey must be zeroed after enable rotation", zeroKey, beforeEnableAccessKey)
     }
 
     private fun assertPayloadAad(file: File, plain: String, key: ByteArray) {

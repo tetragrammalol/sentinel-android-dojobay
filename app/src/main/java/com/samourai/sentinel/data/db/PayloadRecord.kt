@@ -695,7 +695,19 @@ class PayloadRecord internal constructor(
             } catch (e: SecurityException) {
                 Timber.w(e, "Could not remove old-key leftovers of $name")
             }
-            return !tempFile.exists()
+            return !tempFile.exists() && !hasBackupNotReadableWith(key)
+        }
+    }
+
+    private fun hasBackupNotReadableWith(key: ByteArray): Boolean {
+        if (!backupFile.exists() || backupFile.length() == 0L) return false
+        return try {
+            PayloadCipher.decrypt(backupFile.readText(), key, name)
+            false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            true
         }
     }
 

@@ -83,22 +83,40 @@ class PinVault(
             val canRotate = records.isNotEmpty()
             if (canRotate && store.pinKeyRotationPending.isNullOrBlank()) {
                 val oldPin = access.pin ?: pin
+                val wasPaused = access.payloadSession.isPaused
                 val outcome = access.payloadSession.withExclusivePayloadIo {
-                    rotateDataKey(
-                        oldPin = oldPin,
-                        newPin = pin,
-                        oldDek = current,
-                        records = records,
-                        legacySentinel = legacySentinel,
-                        requireSealed = store.isWrapSealed(),
-                    )
+                    val liveKey = access.dataKey
+                    if (liveKey == null || liveKey.isEmpty()) {
+                        throw IllegalStateException("data key cleared before rotation")
+                    }
+                    val oldDek = liveKey.copyOf()
+                    try {
+                        if (!ensureNoLegacyOpenSslPayloads(records, oldPin, oldDek)) {
+                            throw IllegalStateException("legacy payload could not be upgraded before key rotation")
+                        }
+                        rotateDataKey(
+                            oldPin = oldPin,
+                            newPin = pin,
+                            oldDek = oldDek,
+                            records = records,
+                            legacySentinel = legacySentinel,
+                            requireSealed = store.isWrapSealed(),
+                        )
+                    } finally {
+                        oldDek.fill(0)
+                    }
                 }
                 when (outcome) {
                     is RotationOutcome.Rotated -> {
                         markIfSealed()
                         store.pinEnabled = true
-                        install(pin, outcome.newDek)
                         throttle?.reset()
+                        if (!wasPaused && access.payloadSession.isPaused) {
+                            outcome.newDek.fill(0)
+                            access.setPinProtected(true)
+                        } else {
+                            install(pin, outcome.newDek)
+                        }
                         return
                     }
                     is RotationOutcome.NotStarted -> {
@@ -296,21 +314,31 @@ class PinVault(
             }
             try {
                 throttle?.reset()
+                val wasPaused = access.payloadSession.isPaused
                 val outcome = access.payloadSession.withExclusivePayloadIo {
-                    rotateDataKey(
-                        oldPin = currentPin,
-                        newPin = newPin,
-                        oldDek = oldDek,
-                        records = records,
-                        legacySentinel = legacySentinel,
-                        requireSealed = store.isWrapSealed(),
-                    )
+                    if (!ensureNoLegacyOpenSslPayloads(records, currentPin, oldDek)) {
+                        RotationOutcome.NotStarted
+                    } else {
+                        rotateDataKey(
+                            oldPin = currentPin,
+                            newPin = newPin,
+                            oldDek = oldDek,
+                            records = records,
+                            legacySentinel = legacySentinel,
+                            requireSealed = store.isWrapSealed(),
+                        )
+                    }
                 }
                 return when (outcome) {
                     is RotationOutcome.Rotated -> {
                         markIfSealed()
                         store.pinEnabled = true
-                        install(newPin, outcome.newDek)
+                        if (!wasPaused && access.payloadSession.isPaused) {
+                            outcome.newDek.fill(0)
+                            access.setPinProtected(true)
+                        } else {
+                            install(newPin, outcome.newDek)
+                        }
                         markPayloadsCurrent()
                         UnlockResult.Success
                     }
@@ -712,6 +740,10 @@ class PinVault(
             record.markProtectedQuietly()
             if (!record.dropUnprotectedLeftovers()) {
                 Timber.w("Leftover copy of %s not removed yet", record.name)
+            }
+            val activeKey = access.dataKey
+            if (activeKey != null && !record.dropBackupNotReadableWith(activeKey)) {
+                Timber.w("Old-key backup of %s not removed yet", record.name)
             }
             return Upgrade.DONE
         }
@@ -1273,6 +1305,74 @@ class PinVault(
         }
     }
 
+    private fun ensureNoLegacyOpenSslPayloads(
+        records: List<PayloadRecord>,
+        oldPin: String?,
+        oldDek: ByteArray,
+    ): Boolean {
+        for (record in records) {
+            var upgraded = false
+            for (attempt in 0 until 2) {
+                val raw = try {
+                    record.readRaw()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.w(e, "Could not read %s before key rotation", record.name)
+                    return false
+                }
+                if (raw == null || !isLegacyOpenSslPayload(raw)) {
+                    upgraded = true
+                    break
+                }
+                if (oldPin.isNullOrEmpty()) {
+                    Timber.w("Cannot upgrade legacy %s before key rotation without current PIN", record.name)
+                    return false
+                }
+                val plain = try {
+                    AESUtil.decryptSHA256(
+                        raw,
+                        CharSequenceX(oldPin),
+                        AESUtil.DefaultPBKDF2HMACSHA256Iterations,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.w(e, "Could not decrypt legacy %s before key rotation", record.name)
+                    return false
+                }
+                try {
+                    record.rewriteWithKey(raw, plain, oldDek)
+                    upgraded = true
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: PayloadChangedException) {
+                    Timber.w("%s changed during pre-rotation upgrade; retrying (%d)", record.name, attempt + 1)
+                } catch (e: Exception) {
+                    Timber.w(e, "Could not upgrade legacy %s before key rotation", record.name)
+                    return false
+                }
+            }
+            if (!upgraded) return false
+        }
+        return !hasLegacyOpenSslPayload(records)
+    }
+
+    private fun hasLegacyOpenSslPayload(records: List<PayloadRecord>): Boolean {
+        for (record in records) {
+            val raw = try {
+                record.readRaw()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return true
+            } ?: continue
+            if (isLegacyOpenSslPayload(raw)) return true
+        }
+        return false
+    }
+
     private fun rotateDataKey(
         oldPin: String,
         newPin: String,
@@ -1281,6 +1381,11 @@ class PinVault(
         legacySentinel: LegacySentinelDat?,
         requireSealed: Boolean,
     ): RotationOutcome {
+        onRotationOldDekForTest?.invoke(oldDek)
+        if (oldPin != newPin && hasLegacyOpenSslPayload(records)) {
+            Timber.w("Refusing to start key rotation while legacy OpenSSL payloads remain")
+            return RotationOutcome.NotStarted
+        }
         val newDek = ByteArray(AesGcm.KEY_LEN)
         do {
             random.nextBytes(newDek)
@@ -1356,6 +1461,11 @@ class PinVault(
             beforeRotationStepForTest?.invoke(RotationStep.BEFORE_VERIFY_ALL)
             if (!allPayloadsReadableWith(records, legacySentinel, newDek)) {
                 Timber.w("Rotation verification failed; keeping old wrap and pending state")
+                newDek.fill(0)
+                return RotationOutcome.FailedInFlight
+            }
+            if (!records.all { it.dropBackupNotReadableWith(newDek) }) {
+                Timber.w("Old-key backup leftovers could not be removed; keeping pending rotation")
                 newDek.fill(0)
                 return RotationOutcome.FailedInFlight
             }
@@ -1518,7 +1628,8 @@ class PinVault(
                             return@withExclusivePayloadIo false
                         }
                     }
-                    allPayloadsReadableWith(records, legacySentinel, newDek)
+                    allPayloadsReadableWith(records, legacySentinel, newDek) &&
+                        records.all { it.dropBackupNotReadableWith(newDek) }
                 }
                 if (!ok) {
                     newDek.fill(0)
@@ -1720,6 +1831,10 @@ class PinVault(
 
         /** #818 test seam: invoked before each rotation checkpoint to simulate process death. */
         internal var beforeRotationStepForTest: ((RotationStep) -> Unit)? = null
+
+        /** #818 test seam: observes the oldDek buffer passed into rotation to verify zeroing. */
+        @Volatile
+        internal var onRotationOldDekForTest: ((ByteArray) -> Unit)? = null
     }
 }
 

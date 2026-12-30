@@ -223,18 +223,40 @@ class NoDojoCardHomeTest {
         return android.graphics.Rect(xy[0], xy[1], xy[0] + view.width, xy[1] + view.height)
     }
 
+    // A write reports completion before the repository posts its update.
+    // Wait for the whole background job and deliver its update to Home.
+    private fun awaitCollectionWrites() {
+        val looper = shadowOf(Looper.getMainLooper())
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+        fun idle() = com.samourai.sentinel.util.dataBaseJob.children.all { it.isCompleted }
+        while (true) {
+            looper.idle()
+            if (idle()) {
+                looper.idle()
+                if (idle()) return
+            }
+            assertTrue("background collection writes did not finish", System.nanoTime() < deadline)
+            Thread.sleep(5)
+        }
+    }
+
     private fun publish(home: HomeActivity, count: Int) {
         val repository = GlobalContext.get().get<CollectionRepository>()
+        awaitCollectionWrites()
         val current = repository.collectionsSnapshot()
-        val items = if (count == 0) arrayListOf<com.samourai.sentinel.data.PubKeyCollection>() else {
-            if (current.isEmpty()) {
-                listOf("Savings", "Everyday", "Travel", "Gifts", "Family", "Archive", "Books", "Music")
-                    .take(count).forEach {
-                        repository.addNew(com.samourai.sentinel.data.PubKeyCollection(collectionLabel = it))
-                    }
-            }
-            ArrayList(repository.collectionsSnapshot())
+        if (count == 0) {
+            // Make the stored list empty too, so a later repository update
+            // cannot bring the previous collections back.
+            if (current.isNotEmpty()) repository.reset()
+        } else if (current.isEmpty()) {
+            listOf("Savings", "Everyday", "Travel", "Gifts", "Family", "Archive", "Books", "Music")
+                .take(count).forEach {
+                    repository.addNew(com.samourai.sentinel.data.PubKeyCollection(collectionLabel = it))
+                }
         }
+        awaitCollectionWrites()
+        val items = repository.collectionsSnapshot()
+        assertEquals(count, items.size)
         repository.collectionsLiveData.value = items
         val list = home.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.collectionRecyclerView)
         val deadline = System.currentTimeMillis() + 5000
@@ -243,6 +265,8 @@ class NoDojoCardHomeTest {
             if (list.adapter?.itemCount == items.size && (items.isEmpty() || list.childCount > 0)) break
             Thread.sleep(10)
         } while (System.currentTimeMillis() < deadline)
+        assertEquals("Home list did not show the published collections", items.size, list.adapter?.itemCount)
+        awaitCollectionWrites()
         list.itemAnimator = null
         settle()
         list.layoutManager?.scrollToPosition(0)
@@ -457,6 +481,27 @@ class NoDojoCardHomeTest {
         val state = com.samourai.sentinel.core.SyncStateBus.syncState.value
         assertTrue("unexpected sync state: " + state, state !is com.samourai.sentinel.core.SyncState.Failed)
         assertEquals(View.GONE, home.findViewById<View>(R.id.syncStatusBanner).visibility)
+    }
+
+    @Test
+    fun `a repository update after clearing collections keeps the welcome text visible`() {
+        val home = launchHome()
+        (home.supportFragmentManager.findFragmentByTag("home_dojo_setup_sheet") as DojoConfigureBottomSheet).dismiss()
+        settle()
+        publish(home, 8)
+        val welcome = home.findViewById<View>(R.id.welcomeMessage)
+        val list = home.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.collectionRecyclerView)
+        assertEquals(View.GONE, welcome.visibility)
+
+        publish(home, 0)
+        val repository = GlobalContext.get().get<CollectionRepository>()
+        repository.sync()
+        awaitCollectionWrites()
+        settle()
+
+        assertEquals(0, repository.collectionsSnapshot().size)
+        assertEquals(0, list.adapter?.itemCount)
+        assertEquals(View.VISIBLE, welcome.visibility)
     }
 
     private fun assertFalseCompat(a: android.graphics.Rect, b: android.graphics.Rect) {

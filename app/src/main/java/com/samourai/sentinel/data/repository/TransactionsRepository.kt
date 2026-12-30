@@ -703,6 +703,10 @@ class TransactionsRepository {
                 } else {
                     CollectionTxSyncResult.Fetched(newTransactions.size)
                 }
+            } else if (collection.pubs.isEmpty()) {
+                // A collection with no keys made no request and has nothing
+                // to sync. This is not a Dojo error; keep any stored rows.
+                txOutcome = CollectionTxSyncResult.ProvenEmpty
             } else {
                 // #226: the body parsed (balances were written above) but
                 // carried no txs and no fee table. That is a Dojo response

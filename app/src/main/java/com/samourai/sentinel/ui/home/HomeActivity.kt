@@ -252,6 +252,15 @@ class HomeActivity : SentinelActivity() {
         model.getFiatBalance().observe(this) { applyBalanceDisplayMode() }
 
         binding.fab.setBackgroundResource(R.drawable.background_gradient);
+        // The welcome text shares the area behind the floating New button.
+        // Follow the button as the sync banner appears, grows or disappears.
+        val welcomeClearanceListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updateWelcomeClearance()
+        }
+        binding.bottomStack.addOnLayoutChangeListener(welcomeClearanceListener)
+        binding.fab.addOnLayoutChangeListener(welcomeClearanceListener)
+        (binding.welcomeMessage.parent as View).addOnLayoutChangeListener(welcomeClearanceListener)
+        binding.welcomeMessage.addOnLayoutChangeListener(welcomeClearanceListener)
 
         binding.fab.setOnClickListener {
             // #432: the FAB ask stays - this door leads to the xpub sheet,
@@ -787,6 +796,25 @@ class HomeActivity : SentinelActivity() {
         if (welcomeParams.topMargin != top) {
             welcomeParams.topMargin = top
             binding.welcomeMessage.layoutParams = welcomeParams
+        }
+    }
+
+    private fun updateWelcomeClearance() {
+        val welcome = binding.welcomeMessage
+        val parent = welcome.parent as View
+        val fab = binding.fab
+        val text = welcome.getChildAt(0) ?: return
+        if (parent.height <= 0 || fab.height <= 0) return
+        val parentLocation = IntArray(2)
+        val fabLocation = IntArray(2)
+        parent.getLocationInWindow(parentLocation)
+        fab.getLocationInWindow(fabLocation)
+        val bottomMargin = (welcome.layoutParams as ViewGroup.MarginLayoutParams).bottomMargin
+        val availableBottom = parentLocation[1] + parent.height - bottomMargin
+        val gap = (8 * resources.displayMetrics.density + 0.5f).toInt()
+        val clearance = (availableBottom - fabLocation[1] + gap).coerceAtLeast(0)
+        if (text.paddingBottom != clearance) {
+            text.setPaddingRelative(text.paddingStart, text.paddingTop, text.paddingEnd, clearance)
         }
     }
 

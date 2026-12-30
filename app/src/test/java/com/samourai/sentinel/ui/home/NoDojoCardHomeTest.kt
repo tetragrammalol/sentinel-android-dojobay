@@ -58,6 +58,7 @@ import java.util.concurrent.Executor
 class NoDojoCardHomeTest {
 
     private val activities = LiveActivities()
+    private var allowBanner = false
     private lateinit var prefs: PrefsUtil
     private lateinit var access: AccessFactory
     private lateinit var db: SentinelRoomDb
@@ -73,6 +74,7 @@ class NoDojoCardHomeTest {
         AccessFactory.resetProcessStateForTest()
         setAdmitted(true)
         access.updatePin()
+        com.samourai.sentinel.core.SyncStateBus.syncState.value = com.samourai.sentinel.core.SyncState.Idle
         prefs = PrefsUtil(app)
         prefs.pinHash = ""
         prefs.pinKeyMaterial = ""
@@ -119,6 +121,7 @@ class NoDojoCardHomeTest {
         try {
             activities.closeAll()
         } finally {
+            com.samourai.sentinel.core.SyncStateBus.syncState.value = com.samourai.sentinel.core.SyncState.Idle
             AccessFactory.resetProcessStateForTest()
             if (this::db.isInitialized) db.close()
             if (GlobalContext.getOrNull() != null) stopKoin()
@@ -149,6 +152,14 @@ class NoDojoCardHomeTest {
     private fun card(home: HomeActivity): View = home.findViewById(R.id.noDojoCard)
 
     private fun shot(home: HomeActivity, name: String) {
+        settle()
+        if (!allowBanner) {
+            assertEquals(
+                "unpaired Home screenshot has no unexpected sync error",
+                View.GONE,
+                home.findViewById<View>(R.id.syncStatusBanner).visibility,
+            )
+        }
         val dir = System.getenv("DOJO_223_SHOTS_DIR")?.let { File(it).apply { mkdirs() } } ?: return
         val decor = home.window.decorView
         if (decor.width <= 0 || decor.height <= 0) return
@@ -171,7 +182,7 @@ class NoDojoCardHomeTest {
             "No Dojo connected",
             home.findViewById<android.widget.TextView>(R.id.noDojoCardText).text.toString(),
         )
-        shot(home, "v2-04-home-no-dojo-card")
+        shot(home, "v3-04-home-no-dojo-card")
     }
 
     @Test
@@ -276,6 +287,9 @@ class NoDojoCardHomeTest {
                     }
                 }
                 assertFalseCompat(bounds(label), bounds(action))
+                if ((c as android.widget.LinearLayout).orientation == android.widget.LinearLayout.VERTICAL) {
+                    assertEquals("stacked text starts together", textStart(label), textStart(action), 1.0f)
+                }
             }
 
             publish(home, 0)
@@ -283,7 +297,7 @@ class NoDojoCardHomeTest {
             checkCard(35)
             assertEquals(bounds(welcome).left, bounds(c).left)
             assertEquals(bounds(welcome).right, bounds(c).right)
-            shot(home, if (large) "v2-06-home-empty-large-font" else "v2-04-home-no-dojo-card")
+            shot(home, if (large) "v3-06-home-empty-large-font" else "v3-04-home-no-dojo-card")
 
             publish(home, 8)
             assertEquals(View.GONE, welcome.visibility)
@@ -293,7 +307,7 @@ class NoDojoCardHomeTest {
             val icon = first.findViewById<View>(R.id.rvItemCollectionIcon)
             assertEquals(bounds(icon).left, bounds(c).left)
             assertTrue(bounds(c).bottom <= bounds(first).top)
-            shot(home, if (large) "v2-07-home-collections-large-font" else "v2-05-home-collections")
+            shot(home, if (large) "v3-07-home-collections-large-font" else "v3-05-home-collections")
 
             // The list still scrolls with the app bar, and rows stay below the card.
             val originTop = bounds(content).top
@@ -329,6 +343,120 @@ class NoDojoCardHomeTest {
         } finally {
             if (large) org.robolectric.RuntimeEnvironment.setFontScale(1.0f)
         }
+    }
+
+
+    private fun textStart(view: android.widget.TextView): Float {
+        val layout = view.layout
+        assertNotNull(layout)
+        return view.left + view.totalPaddingLeft + layout.getPrimaryHorizontal(0)
+    }
+
+    @Test
+    fun `the stacked card aligns its text on the first layout pass`() = checkFirstStackedLayout(false)
+
+    @Test
+    fun `the stacked card aligns its text on the first layout pass in RTL`() = checkFirstStackedLayout(true)
+
+    private fun checkFirstStackedLayout(rtl: Boolean) {
+        org.robolectric.RuntimeEnvironment.setFontScale(2.0f)
+        try {
+            val home = launchHome()
+            val root = android.view.LayoutInflater.from(home).inflate(R.layout.activity_home, null)
+            val fresh = root.findViewById<NoDojoCardLayout>(R.id.noDojoCard)
+            fresh.visibility = View.VISIBLE
+            if (rtl) fresh.layoutDirection = View.LAYOUT_DIRECTION_RTL
+            val density = home.resources.displayMetrics.density
+            val label = fresh.findViewById<android.widget.TextView>(R.id.noDojoCardText)
+            val action = fresh.findViewById<android.widget.TextView>(R.id.noDojoCardConnect)
+
+            fun layOut(widthDp: Int) {
+                fresh.measure(
+                    View.MeasureSpec.makeMeasureSpec((widthDp * density).toInt(), View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                )
+                fresh.layout(0, 0, fresh.measuredWidth, fresh.measuredHeight)
+            }
+
+            layOut(290)
+            assertEquals(android.widget.LinearLayout.VERTICAL, fresh.orientation)
+            assertEquals("first stacked layout", textStart(label), textStart(action), 1.0f)
+
+            // Switching back and forth must also align in a single pass.
+            layOut(900)
+            assertEquals(android.widget.LinearLayout.HORIZONTAL, fresh.orientation)
+            val params = action.layoutParams as android.view.ViewGroup.MarginLayoutParams
+            assertEquals(0, params.leftMargin)
+            assertEquals(0, params.rightMargin)
+            layOut(290)
+            assertEquals(android.widget.LinearLayout.VERTICAL, fresh.orientation)
+            assertEquals("stacked again", textStart(label), textStart(action), 1.0f)
+        } finally {
+            org.robolectric.RuntimeEnvironment.setFontScale(1.0f)
+        }
+    }
+
+    @Test
+    fun `the end of the welcome text can scroll clear of the New button at a large font size`() {
+        org.robolectric.RuntimeEnvironment.setFontScale(2.0f)
+        try {
+            val home = launchHome()
+            (home.supportFragmentManager.findFragmentByTag("home_dojo_setup_sheet") as DojoConfigureBottomSheet).dismiss()
+            publish(home, 0)
+            val welcome = home.findViewById<androidx.core.widget.NestedScrollView>(R.id.welcomeMessage)
+            val text = welcome.getChildAt(0) as android.widget.TextView
+            val fab = home.findViewById<View>(R.id.fab)
+
+            fun checkEnd(name: String?) {
+                welcome.scrollTo(0, text.height)
+                settle()
+                val lastLineBottom = bounds(text).top + text.totalPaddingTop +
+                    text.layout.getLineBottom(text.layout.lineCount - 1)
+                assertTrue(
+                    "end of welcome text " + lastLineBottom + " is above New " + bounds(fab),
+                    lastLineBottom <= bounds(fab).top,
+                )
+                assertTrue("end of welcome text is visible", lastLineBottom <= bounds(welcome).bottom)
+                if (name != null) {
+                    allowBanner = home.findViewById<View>(R.id.syncStatusBanner).visibility == View.VISIBLE &&
+                        name.endsWith("-banner")
+                    try {
+                        shot(home, name)
+                    } finally {
+                        allowBanner = false
+                    }
+                }
+            }
+
+            checkEnd("v3-08-home-empty-large-font-scrolled")
+
+            // Pulling to refresh while no Dojo is paired shows a real banner,
+            // which moves the New button up over the welcome text.
+            welcome.scrollTo(0, 0)
+            com.samourai.sentinel.core.SyncStateBus.syncState.value =
+                com.samourai.sentinel.core.SyncState.Failed("No server configured.", retryable = false)
+            settle()
+            checkEnd("v3-09-home-empty-large-font-scrolled-banner")
+        } finally {
+            org.robolectric.RuntimeEnvironment.setFontScale(1.0f)
+        }
+    }
+
+    @Test
+    fun `a collection without keys does not report a Dojo error while no Dojo is paired`() {
+        val home = launchHome()
+        (home.supportFragmentManager.findFragmentByTag("home_dojo_setup_sheet") as DojoConfigureBottomSheet).dismiss()
+        publish(home, 8)
+        val repository = GlobalContext.get().get<CollectionRepository>()
+        val transactions = GlobalContext.get().get<TransactionsRepository>()
+        val result = kotlinx.coroutines.runBlocking {
+            transactions.fetchFromServer(repository.collectionsSnapshot().first().id)
+        }
+        assertEquals(com.samourai.sentinel.data.repository.CollectionTxSyncResult.ProvenEmpty, result)
+        settle()
+        val state = com.samourai.sentinel.core.SyncStateBus.syncState.value
+        assertTrue("unexpected sync state: " + state, state !is com.samourai.sentinel.core.SyncState.Failed)
+        assertEquals(View.GONE, home.findViewById<View>(R.id.syncStatusBanner).visibility)
     }
 
     private fun assertFalseCompat(a: android.graphics.Rect, b: android.graphics.Rect) {

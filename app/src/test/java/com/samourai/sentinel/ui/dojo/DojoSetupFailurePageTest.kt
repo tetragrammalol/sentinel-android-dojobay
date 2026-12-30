@@ -187,7 +187,7 @@ class DojoSetupFailurePageTest {
         assertEquals("The Dojo didn't answer.", reason.text.toString())
         assertEquals(View.VISIBLE, root.findViewById<View>(R.id.dojoSetupFailureChangeNetwork).visibility)
         assertNull(prefs.apiEndPoint)
-        shot(sheet, "v2-01-failure-page")
+        shot(sheet, "v3-01-failure-page")
     }
 
     @Test
@@ -196,7 +196,7 @@ class DojoSetupFailurePageTest {
         fail(sheet, PairingFailureReason.UNKNOWN)
         val reason = sheet.requireView().findViewById<TextView>(R.id.dojoSetupFailureReason)
         assertEquals(View.GONE, reason.visibility)
-        shot(sheet, "v2-02-failure-page-no-reason")
+        shot(sheet, "v3-02-failure-page-no-reason")
     }
 
     @Test
@@ -205,7 +205,7 @@ class DojoSetupFailurePageTest {
         fail(sheet, PairingFailureReason.TOR_NOT_CONNECTED)
         val reason = sheet.requireView().findViewById<TextView>(R.id.dojoSetupFailureReason)
         assertEquals("Tor isn't connected.", reason.text.toString())
-        shot(sheet, "v2-03-failure-page-tor")
+        shot(sheet, "v3-03-failure-page-tor")
     }
 
     @Test
@@ -275,7 +275,7 @@ class DojoSetupFailurePageTest {
             val firstBody = root.findViewById<TextView>(R.id.textView42)
             val firstButton = root.findViewById<Button>(R.id.connect_dojo)
             assertNotNull(firstTitle)
-            shot(sheet, "v2-00-first-setup-page$suffix")
+            shot(sheet, "v3-00-first-setup-page$suffix")
             fun rel(v: View) = box(v).apply { offset(-box(root).left, -box(root).top) }
             val title = rel(firstTitle)
             val divider = rel(firstDivider)
@@ -284,7 +284,7 @@ class DojoSetupFailurePageTest {
 
             fail(sheet)
             settle()
-            if (large) shot(sheet, "v2-01-failure-page-large-font")
+            if (large) shot(sheet, "v3-01-failure-page-large-font")
             val ft = root.findViewById<TextView>(R.id.dojoSetupFailureTitle)
             val fd = root.findViewById<View>(R.id.dojoSetupFailureDivider)
             val fr = root.findViewById<TextView>(R.id.dojoSetupFailureReason)

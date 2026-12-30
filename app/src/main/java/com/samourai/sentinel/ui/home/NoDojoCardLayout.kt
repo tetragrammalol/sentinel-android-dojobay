@@ -31,8 +31,10 @@ class NoDojoCardLayout @JvmOverloads constructor(
             val labelWidth = android.text.Layout.getDesiredWidth(label.text, label.paint) +
                 label.compoundPaddingLeft + label.compoundPaddingRight
             val actionParams = action.layoutParams as LayoutParams
-            val needed = labelWidth + gap + action.measuredWidth +
-                actionParams.leftMargin + actionParams.rightMargin
+            // The stacked offset is only for alignment; do not let it change
+            // whether the two items fit side by side.
+            val actionMargins = if (stacked) 0 else actionParams.leftMargin + actionParams.rightMargin
+            val needed = labelWidth + gap + action.measuredWidth + actionMargins
             val stack = needed > available
             if (stack != stacked) {
                 stacked = stack
@@ -55,6 +57,9 @@ class NoDojoCardLayout @JvmOverloads constructor(
                     action.gravity = Gravity.CENTER
                     actionParams.marginStart = 0
                 }
+                // Relative margins are resolved before measuring. Resolve the
+                // change now so this same layout pass places the action correctly.
+                actionParams.resolveLayoutDirection(layoutDirection)
             }
         }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)

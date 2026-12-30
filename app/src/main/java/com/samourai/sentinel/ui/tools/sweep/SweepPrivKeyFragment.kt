@@ -59,6 +59,7 @@ import com.samourai.sentinel.ui.SentinelActivity
 import com.samourai.sentinel.ui.adapters.CollectionsAdapter
 import com.samourai.sentinel.ui.adapters.PubkeysAdapter
 import com.samourai.sentinel.ui.utils.AndroidUtil
+import com.samourai.sentinel.ui.utils.enableRevealToggle
 import com.samourai.sentinel.ui.utils.PermissionResult
 import com.samourai.sentinel.ui.utils.permissionResultOf
 import com.samourai.sentinel.ui.utils.PrefsUtil
@@ -452,6 +453,7 @@ class SweepKeyEntryFragment : Fragment() {
         scanBtn = view.findViewById(R.id.scanPrivKey)
         startSweepBtn = view.findViewById(R.id.sweepStartBtn)
         textPrivKey = view.findViewById(R.id.textPrivateKey)
+        textPrivKey.enableRevealToggle(textPrivKey.editText!!)
 
         parentFragmentManager.setFragmentResultListener(REQUEST_SCAN_PRIVKEY, viewLifecycleOwner) { _, bundle ->
             val decoded = bundle.getString(ScanPrivKeyFragment.RESULT_TEXT) ?: return@setFragmentResultListener

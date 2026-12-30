@@ -30,7 +30,7 @@
         android:layout_marginEnd="16dp"
         android:ems="10"
         android:hint="Private Key"
-        android:inputType="textPassword"
+        app:endIconMode="custom"
         app:hintTextColor="@color/md_grey_100"
         app:layout_constraintEnd_toEndOf="@+id/scanPrivKey"
         app:layout_constraintStart_toStartOf="parent"
@@ -41,7 +41,9 @@
             android:id="@+id/importPasswordInput"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:imeOptions="flagNoPersonalizedLearning"
             android:importantForAutofill="no"
+            android:inputType="textPassword|textNoSuggestions"
             android:saveEnabled="false"
             android:maxLines="2"/>
     </com.google.android.material.textfield.TextInputLayout>

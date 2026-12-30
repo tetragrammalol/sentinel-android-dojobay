@@ -640,6 +640,61 @@ class LabelSaveWarningTest {
         assertEquals("Independent label", otherText)
     }
 
+    @Test
+    fun delayedTransactionFailureAfterANewerUiSaveShowsNoWarning() {
+        val sheet = storedTx()
+        val daoType = com.samourai.sentinel.data.db.dao.LabelEntryDao::class.java
+        val original = db.labelEntryDao()
+        val enteredOlder = java.util.concurrent.CountDownLatch(1)
+        val releaseOlder = java.util.concurrent.CountDownLatch(1)
+        val failedOlder = java.util.concurrent.CountDownLatch(1)
+        val proxy = java.lang.reflect.Proxy.newProxyInstance(
+            daoType.classLoader, arrayOf(daoType),
+        ) { _, method, args ->
+            val entry = args?.firstOrNull()
+            if (method.name == "upsert" &&
+                entry is com.samourai.sentinel.data.db.entity.LabelEntry &&
+                entry.label == "Older delayed label"
+            ) {
+                enteredOlder.countDown()
+                releaseOlder.await(15, java.util.concurrent.TimeUnit.SECONDS)
+                throw IllegalStateException("delayed failure")
+            }
+            try {
+                method.invoke(original, *(args ?: emptyArray()))
+            } catch (e: java.lang.reflect.InvocationTargetException) {
+                throw e.cause ?: e
+            }
+        }
+        val field = LabelRepository::class.java.getDeclaredField("entryDao\$delegate")
+        field.isAccessible = true
+        val previous = field.get(labels)
+        val tree = object : Timber.Tree() {
+            override fun log(priority: Int, tag: String?, message: String, t: Throwable?) {
+                if (message.startsWith("User label could not be saved")) failedOlder.countDown()
+            }
+        }
+        Timber.plant(tree)
+        try {
+            field.set(labels, lazyOf(proxy))
+            saveTx(sheet, "Older delayed label")
+            until { enteredOlder.count == 0L }
+            saveTx(sheet, "Newer label")
+            until { txRow()?.label == "Newer label" }
+            settle()
+            releaseOlder.countDown()
+            until { failedOlder.count == 0L }
+            settle()
+            assertTrue(warnings().isEmpty())
+            assertEquals("Newer label", txRow()?.label)
+            assertTrue(txEditors(sheet).isEmpty())
+        } finally {
+            releaseOlder.countDown()
+            field.set(labels, previous)
+            Timber.uproot(tree)
+        }
+    }
+
     private fun appText(id: Int): String =
         ApplicationProvider.getApplicationContext<Application>().getString(id)
     private fun editMessage() = appText(R.string.label_save_failed)
@@ -854,6 +909,7 @@ class LabelSaveWarningTest {
 
 class LabelWarningHostActivity : SentinelActivity() {
     override fun onCreateAdmitted(savedInstanceState: Bundle?) {
+        setTheme(R.style.AppThemeV3)
         setContentView(FrameLayout(this))
     }
 }

@@ -763,7 +763,8 @@ class SendDraftFragmentUiTest {
                     for (line in 0 until layout.lineCount) assertEquals(0, layout.getEllipsisCount(line))
                     assertEquals(t.text.length, layout.getLineEnd(layout.lineCount - 1))
                 }
-                assertTrue(text.right <= dismiss.left)
+                if (scale == 1f) assertTrue(text.right <= dismiss.left)
+                else assertTrue(text.bottom <= dismiss.top)
                 shot(fragment, if (scale == 1f) "exported-warning-normal" else "exported-warning-large-font")
             }
         } finally {
@@ -789,7 +790,8 @@ class SendDraftFragmentUiTest {
             assertTrue(draft.payments.all { it.ownTarget == null })
             vm.restoreDraft(draft)
 
-            assertNull("Restoring external addresses must drop the reviewed snapshot (batch=$batch)", reviewed.get(vm))
+            assertNull("Restoring external addresses must drop the reviewed snapshot (batch=" + batch + ")", reviewed.get(vm))
+            settle()
             destroyController()
             SendDraftStore.resetForTest()
         }

@@ -3790,7 +3790,16 @@ class SendFragment : Fragment() {
             }
         }
         fragmentSpendBinding.draftRestoreSummaryText.text = lines.joinToString("\n")
-        fragmentSpendBinding.draftRestoreSummaryBar.visibility = VISIBLE
+        val summaryBar = fragmentSpendBinding.draftRestoreSummaryBar
+        val largeText = resources.configuration.fontScale >= 1.5f
+        summaryBar.orientation = if (largeText) android.widget.LinearLayout.VERTICAL else android.widget.LinearLayout.HORIZONTAL
+        summaryBar.gravity = if (largeText) android.view.Gravity.END else android.view.Gravity.CENTER_VERTICAL
+        val summaryText = fragmentSpendBinding.draftRestoreSummaryText
+        val summaryParams = summaryText.layoutParams as android.widget.LinearLayout.LayoutParams
+        summaryParams.width = if (largeText) android.view.ViewGroup.LayoutParams.MATCH_PARENT else 0
+        summaryParams.weight = if (largeText) 0f else 1f
+        summaryText.layoutParams = summaryParams
+        summaryBar.visibility = VISIBLE
         updateDraftBannerContainerVisibility()
     }
 

@@ -830,6 +830,18 @@
     <string name="explorer_analysis_base" translatable="false">This opens %1$s, a third party. It fetches the blockchain data from the %2$s API (third-party servers). %2$s learns which transaction you looked up, and can link lookups made in the same session.</string>
     <string name="explorer_analysis_base_paired" translatable="false">This opens %1$s, a third party. It fetches the blockchain data from the %2$s API (third-party servers), bypassing your paired explorer. %2$s learns which transaction you looked up, and can link lookups made in the same session.</string>
     <string name="explorer_analysis_direct" translatable="false">This load does not go over Tor, so %1$s and %2$s also see your IP address.</string>
+    <!-- #904: the analysis site's own Android app. None of these may say
+         that Sentinel's Tor protects a lookup made by another app. -->
+    <string name="explorer_analysis_in_app" translatable="false">Open in the %1$s app</string>
+    <string name="explorer_analysis_in_sentinel" translatable="false">Open in Sentinel</string>
+    <string name="explorer_handoff_title" translatable="false">Another app</string>
+    <string name="explorer_handoff_base" translatable="false">This sends the transaction ID to the %1$s app. The app uses its own network settings, not Sentinel\'s: it may connect over Tor or directly, to your own server or to %2$s. Sentinel cannot tell which. The app also keeps a scan history on this device.</string>
+    <string name="explorer_handoff_tor" translatable="false">Sentinel\'s Tor connection does not cover this lookup.</string>
+    <string name="explorer_handoff_unsent" translatable="false">Sentinel would not make this lookup without Tor. The app may still connect without it.</string>
+    <string name="explorer_handoff_testnet" translatable="false">This is a testnet transaction, and the link does not say so. The app must be on the same network to find it.</string>
+    <string name="explorer_handoff_failed" translatable="false">Could not open the %1$s app. Opening in Sentinel instead.</string>
+    <string name="explorer_app_untrusted_title" translatable="false">App not verified</string>
+    <string name="explorer_app_untrusted_message" translatable="false">The %1$s app on this device is not signed with the key %1$s publishes, so it may not be the real app. Nothing was sent to it. You can open the analysis in Sentinel instead.</string>
     <string name="explorer_third_party_title" translatable="false">Third party</string>
     <string name="explorer_third_party_base" translatable="false">This opens a third party. %1$s learns which transaction or address you looked up, and can link lookups made in the same session.</string>
     <string name="explorer_third_party_tor" translatable="false">Your IP address stays hidden: this load goes over Tor.</string>

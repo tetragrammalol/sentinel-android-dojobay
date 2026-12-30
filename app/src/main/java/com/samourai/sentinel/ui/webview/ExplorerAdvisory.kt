@@ -67,6 +67,32 @@ object ExplorerAdvisory {
         return listOf(fill(base, site, api), detail).joinToString(" ")
     }
 
+    /**
+     * #904: handing the transaction to the installed [app]. That app
+     * picks its own server and route, which Sentinel cannot see, so
+     * nothing here says the lookup is protected. [decision] is what
+     * Sentinel's own view would do with the same lookup: [tor] and
+     * [unsent] say what the handoff gives up. When that view would
+     * load directly there is nothing to give up. [testnet] is null on
+     * mainnet: the link does not name a network.
+     */
+    fun handoffMessage(
+        app: String,
+        api: String,
+        decision: ExplorerLoadDecision,
+        base: String,
+        tor: String,
+        unsent: String,
+        testnet: String?,
+    ): String {
+        val detail = when (transport(decision)) {
+            Transport.TOR -> tor
+            Transport.DIRECT -> null
+            Transport.UNSENT -> unsent
+        }
+        return listOfNotNull(fill(base, app, api), detail, testnet).joinToString(" ")
+    }
+
     private fun fill(template: String, vararg values: String): String {
         var out = template
         values.forEachIndexed { index, value ->

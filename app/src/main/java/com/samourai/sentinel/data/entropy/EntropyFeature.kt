@@ -40,7 +40,8 @@ const val ENTROPY_FEATURE_ENABLED = true
  * deep link can set (Copexit/am-i-exposed src/hooks/useHashRouting.ts).
  * The Privacy row's visible action opens it, and only after the
  * third-party advisory, including when a paired explorer is bound.
- * Every other lookup stays on the bound explorer.
+ * With the site's Android app installed, the user picks that app or
+ * the page (#904). Every other lookup stays on the bound explorer.
  *
  * The engine's counts (1496 / 426,833 / 9,934,563 / 277,006,192)
  * are what that site's local entropy reports too. Agreement

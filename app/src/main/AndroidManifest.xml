@@ -30,6 +30,13 @@
         android:name="android.hardware.camera"
         android:required="false" />
 
+    <!-- #904: Android 11+ hides other apps. Analyze externally may ask
+         about this one package only: whether it is installed, and who
+         signed it. Same name as AnalysisApp.PACKAGE. -->
+    <queries>
+        <package android:name="exposed.ami.app" />
+    </queries>
+
     <!-- #695: allowBackup=false is not enough on Android 12+ to
          stop device-to-device transfers. dataExtractionRules
          disable cloud backup and D2D transfer on API 31+, and

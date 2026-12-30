@@ -206,6 +206,38 @@ class ExplorerOptionsTest {
     }
 
     @Test
+    fun `a dismissed handoff returns when Sentinel's own route gives up more`() {
+        val direct = ExplorerOptions.Privacy.DIRECT
+        val tor = ExplorerOptions.Privacy.TOR
+        val unsent = ExplorerOptions.Privacy.UNSENT
+        ExplorerOptions.Privacy.values().forEach { route ->
+            assertTrue(ExplorerOptions.shouldShowHandoff(null, route))
+            assertFalse(ExplorerOptions.shouldShowHandoff(route, route))
+        }
+        // Accepted while Sentinel would load directly: Tor is more to give up.
+        assertTrue(ExplorerOptions.shouldShowHandoff(direct, tor))
+        assertTrue(ExplorerOptions.shouldShowHandoff(direct, unsent))
+        assertTrue(ExplorerOptions.shouldShowHandoff(tor, unsent))
+        assertFalse(ExplorerOptions.shouldShowHandoff(tor, direct))
+        assertFalse(ExplorerOptions.shouldShowHandoff(unsent, tor))
+        assertFalse(ExplorerOptions.shouldShowHandoff(unsent, direct))
+    }
+
+    @Test
+    fun `the handoff is remembered apart from the page, and testnet apart from mainnet`() {
+        val main = ExplorerOptions.handoffKey(testnet = false)
+        val test = ExplorerOptions.handoffKey(testnet = true)
+        assertEquals("app:exposed.ami.app", main)
+        assertEquals("app:exposed.ami.app:testnet", test)
+        val stored = mapOf(
+            ExplorerRepository.AM_I_EXPOSED_NAME to ExplorerOptions.Privacy.DIRECT,
+            main to ExplorerOptions.Privacy.TOR,
+            test to ExplorerOptions.Privacy.UNSENT,
+        )
+        assertEquals(stored, ExplorerOptions.decodeDismissals(ExplorerOptions.encodeDismissals(stored)))
+    }
+
+    @Test
     fun `dismissal prefs round trip and ignore a broken line`() {
         val stored = mapOf(
             ExplorerBinding.CHOICE_MEMPOOL_ONION to ExplorerOptions.Privacy.TOR,

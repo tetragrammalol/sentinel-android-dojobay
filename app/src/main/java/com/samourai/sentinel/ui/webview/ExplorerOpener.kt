@@ -6,6 +6,8 @@ import android.content.Intent
 import android.view.LayoutInflater
 import android.widget.CheckBox
 import android.widget.TextView
+import android.widget.Toast
+import androidx.annotation.StringRes
 import androidx.webkit.WebViewFeature
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.samourai.sentinel.R
@@ -27,10 +29,15 @@ import org.koin.java.KoinJavaComponent.get
  * "Don't show again" is per option and remembers the route. A worse
  * route (Tor no longer carrying the load) asks again. The Tor or IP
  * sentence is the same decision the WebView will use for that URL.
+ *
+ * External analysis can also go to the site's own Android app (#904).
+ * That is another app with its own network settings, so it has its own
+ * warning and its own "Don't show again".
  */
 class ExplorerOpener(
     private val context: Context,
     private val repository: ExplorerRepository = get(ExplorerRepository::class.java),
+    private val analysisApp: AnalysisApp = AnalysisApp(context),
     private val launch: (url: String, title: String?) -> Unit = { url, title ->
         startExplorer(context, url, title)
     },
@@ -48,18 +55,108 @@ class ExplorerOpener(
     }
 
     /**
-     * Privacy row: open the external analysis page for this tx.
+     * Privacy row, and the unbound dialog: analyze this tx externally.
      * Always advisory-gated, including when a paired explorer is
-     * bound. The page is a third party and its script fetches the
-     * transaction from the public API inside this same WebView.
+     * bound. With the site's Android app installed, and signed with
+     * its published key, the user picks the app or the page (#904).
+     * Without it this is the page.
      */
     fun openExternalAnalysis(txid: String) {
         val clean = txid.trim()
         if (clean.isEmpty() || !canShowDialog()) return
-        val url = ExplorerRepository.AM_I_EXPOSED_TX_PREFIX + clean
-        confirmAnalysis(url) {
-            launch(url, clean)
+        when (analysisApp.status(clean)) {
+            AnalysisApp.Status.READY -> chooseAnalysis(clean)
+            AnalysisApp.Status.UNAVAILABLE -> openAnalysisPage(clean)
+            AnalysisApp.Status.UNTRUSTED -> explainUntrustedApp(clean)
         }
+    }
+
+    /**
+     * The analysis page in Sentinel's own WebView. The page is a third
+     * party and its script fetches the transaction from the public API
+     * inside this same WebView.
+     */
+    private fun openAnalysisPage(txid: String) {
+        val url = ExplorerRepository.AM_I_EXPOSED_TX_PREFIX + txid
+        confirmAnalysis(url) {
+            launch(url, txid)
+        }
+    }
+
+    private fun chooseAnalysis(txid: String) {
+        val options = listOf<Pair<String, () -> Unit>>(
+            context.getString(
+                R.string.explorer_analysis_in_app,
+                ExplorerRepository.AM_I_EXPOSED_NAME,
+            ) to { confirmHandoff(txid) },
+            context.getString(R.string.explorer_analysis_in_sentinel) to { openAnalysisPage(txid) },
+        )
+        MaterialAlertDialogBuilder(context)
+            .setTitle(R.string.explorer_analyze_action)
+            .setItems(options.map { it.first }.toTypedArray()) { _, which -> options[which].second() }
+            .setNegativeButton(R.string.explorer_close, null)
+            .show()
+    }
+
+    /**
+     * The warning before the other app gets the txid. Sentinel's Tor
+     * does not reach that app, so this never says the lookup is
+     * protected. It asks again when Sentinel's own route is one the
+     * accepted warning did not cover.
+     */
+    private fun confirmHandoff(txid: String) {
+        val decision = currentLoadDecision(ExplorerRepository.AM_I_EXPOSED_TX_PREFIX + txid)
+        val testnet = repository.facts().appIsTestnet
+        val key = ExplorerOptions.handoffKey(testnet)
+        val message = ExplorerAdvisory.handoffMessage(
+            app = ExplorerRepository.AM_I_EXPOSED_NAME,
+            api = TxFactsResolver.MEMPOOL_DISPLAY_NAME,
+            decision = decision,
+            base = context.getString(R.string.explorer_handoff_base),
+            tor = context.getString(R.string.explorer_handoff_tor),
+            unsent = context.getString(R.string.explorer_handoff_unsent),
+            testnet = if (testnet) context.getString(R.string.explorer_handoff_testnet) else null,
+        )
+        showAdvisory(
+            message = message,
+            key = key,
+            decision = decision,
+            onContinue = { handOff(txid) },
+            title = R.string.explorer_handoff_title,
+            suppressed = repository.handoffSuppressed(key, decision),
+        )
+    }
+
+    /** An app that is gone or will not start falls back to the page. */
+    private fun handOff(txid: String) {
+        when (analysisApp.open(txid)) {
+            AnalysisApp.Status.READY -> Unit
+            AnalysisApp.Status.UNAVAILABLE -> {
+                val text = context.getString(
+                    R.string.explorer_handoff_failed,
+                    ExplorerRepository.AM_I_EXPOSED_NAME,
+                )
+                Toast.makeText(context, text, Toast.LENGTH_LONG).show()
+                openAnalysisPage(txid)
+            }
+            AnalysisApp.Status.UNTRUSTED -> explainUntrustedApp(txid)
+        }
+    }
+
+    /** Wrong signing key: the app gets nothing. The page is still offered. */
+    private fun explainUntrustedApp(txid: String) {
+        if (!canShowDialog()) return
+        MaterialAlertDialogBuilder(context)
+            .setTitle(R.string.explorer_app_untrusted_title)
+            .setMessage(
+                context.getString(
+                    R.string.explorer_app_untrusted_message,
+                    ExplorerRepository.AM_I_EXPOSED_NAME,
+                )
+            )
+            .setPositiveButton(R.string.explorer_analysis_in_sentinel) { _, _ -> openAnalysisPage(txid) }
+            .setNegativeButton(R.string.explorer_close, null)
+            .show()
     }
 
     /**
@@ -174,9 +271,11 @@ class ExplorerOpener(
         key: String,
         decision: ExplorerLoadDecision,
         onContinue: () -> Unit,
+        @StringRes title: Int = R.string.explorer_third_party_title,
+        suppressed: Boolean = repository.advisorySuppressed(key, decision),
     ) {
         if (!canShowDialog()) return
-        if (repository.advisorySuppressed(key, decision)) {
+        if (suppressed) {
             onContinue()
             return
         }
@@ -190,7 +289,7 @@ class ExplorerOpener(
         body.findViewById<TextView>(R.id.explorer_advisory_message).text = message
         val check = body.findViewById<CheckBox>(R.id.explorer_advisory_dont_show)
         builder
-            .setTitle(R.string.explorer_third_party_title)
+            .setTitle(title)
             .setView(body)
             .setPositiveButton(R.string.explorer_third_party_continue) { _, _ ->
                 if (check.isChecked) repository.rememberAdvisory(key, privacy)

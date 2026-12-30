@@ -165,6 +165,44 @@ class ExplorerAdvisoryTest {
         }
     }
 
+    @Test
+    fun `handing off to the app never says Sentinel protects the lookup`() {
+        val base =
+            "This sends the transaction ID to the %1\$s app. The app uses its own network settings, not Sentinel's: it may connect over Tor or directly, to your own server or to %2\$s. Sentinel cannot tell which. The app also keeps a scan history on this device."
+        val overTor = "Sentinel's Tor connection does not cover this lookup."
+        val refused = "Sentinel would not make this lookup without Tor. The app may still connect without it."
+        val testnet = "This is a testnet transaction, and the link does not say so. The app must be on the same network to find it."
+        val strings = source(
+            "app/src/main/res/values/strings.xml",
+            "src/main/res/values/strings.xml",
+        ).replace("\\'", "'")
+        listOf(base, overTor, refused, testnet).forEach { assertTrue(it, strings.contains(">$it<")) }
+
+        val opening =
+            "This sends the transaction ID to the am-i.exposed app. The app uses its own network settings, not Sentinel's: it may connect over Tor or directly, to your own server or to mempool.space. Sentinel cannot tell which. The app also keeps a scan history on this device."
+        ExplorerLoadDecision.values().forEach { decision ->
+            fun text(network: String?) = ExplorerAdvisory.handoffMessage(
+                app = "am-i.exposed",
+                api = "mempool.space",
+                decision = decision,
+                base = base,
+                tor = overTor,
+                unsent = refused,
+                testnet = network,
+            )
+            val expected = when (ExplorerAdvisory.transport(decision)) {
+                ExplorerAdvisory.Transport.TOR -> "$opening $overTor"
+                ExplorerAdvisory.Transport.DIRECT -> opening
+                ExplorerAdvisory.Transport.UNSENT -> "$opening $refused"
+            }
+            assertEquals(expected, text(null))
+            assertEquals("$expected $testnet", text(testnet))
+            // The page's lines are about Sentinel's own load.
+            assertFalse(expected.contains("stays hidden"))
+            assertFalse(expected.contains("goes over Tor"))
+        }
+    }
+
     private fun analyze(decision: ExplorerLoadDecision, base: String, direct: String): String =
         ExplorerAdvisory.analysisMessage(
             site = "am-i.exposed",

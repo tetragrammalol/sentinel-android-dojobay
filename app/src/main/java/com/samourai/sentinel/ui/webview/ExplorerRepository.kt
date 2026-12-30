@@ -102,6 +102,13 @@ class ExplorerRepository {
             ExplorerOptions.privacyOf(decision),
         )
 
+    /** #904: the same for a handoff to another app. */
+    fun handoffSuppressed(key: String, decision: ExplorerLoadDecision): Boolean =
+        !ExplorerOptions.shouldShowHandoff(
+            advisoryDismissals()[key],
+            ExplorerOptions.privacyOf(decision),
+        )
+
     /**
      * Label for the paired row in Settings. The truncated published
      * URL when that explorer would actually be used; null when the

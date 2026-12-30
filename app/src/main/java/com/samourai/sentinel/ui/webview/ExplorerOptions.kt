@@ -169,6 +169,32 @@ object ExplorerOptions {
         return privacyRank(current) < privacyRank(accepted)
     }
 
+    /**
+     * #904: key for the warning before another app gets a lookup. It is
+     * not the WebView's key, so neither one silences the other. Testnet
+     * has its own, because that warning says more.
+     */
+    fun handoffKey(testnet: Boolean): String =
+        "app:" + AnalysisApp.PACKAGE + if (testnet) ":testnet" else ""
+
+    /**
+     * [shouldShowAdvisory] for a handoff to another app, whose route is
+     * unknown. Both values are the route Sentinel itself would have
+     * used, so the order is the other way round: the handoff gives up
+     * nothing when that is a direct load, more when it is Tor, and most
+     * when Sentinel would not have connected at all.
+     */
+    fun shouldShowHandoff(accepted: Privacy?, current: Privacy): Boolean {
+        if (accepted == null) return true
+        return handoffCost(current) > handoffCost(accepted)
+    }
+
+    private fun handoffCost(ownRoute: Privacy): Int = when (ownRoute) {
+        Privacy.DIRECT -> 0
+        Privacy.TOR -> 1
+        Privacy.UNSENT -> 2
+    }
+
     fun encodeDismissals(map: Map<String, Privacy>): String =
         map.entries
             .sortedBy { it.key }

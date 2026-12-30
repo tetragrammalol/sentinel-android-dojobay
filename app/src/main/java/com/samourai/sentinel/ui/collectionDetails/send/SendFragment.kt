@@ -2766,13 +2766,44 @@ class SendFragment : Fragment() {
                         }
                     })
                     amtEdit.addTextChangedListener(object : android.text.TextWatcher {
+                        private var displayed = amtEdit.text?.toString().orEmpty()
+                        private var inserted = ""
+
                         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                            if (renderingBatchRows) return
+                            inserted = s?.subSequence(start, start + count)?.toString().orEmpty()
+                        }
                         override fun afterTextChanged(s: android.text.Editable?) {
+                            val previous = displayed
+                            var text = s?.toString().orEmpty()
+                            displayed = text
                             if (renderingBatchRows) return
                             val rid = v.tag as? Long ?: return
-                            val text = s?.toString()?.trim().orEmpty()
-                            if (text == "••••••") return
+
+                            if (previous.contains('•') || text.contains('•')) {
+                                // Treat the first edit like gaining focus on a masked field,
+                                // which clears the mask and lets the new input start fresh.
+                                val replacement = if (previous.contains('•')) inserted.replace("•", "") else previous
+                                renderingBatchRows = true
+                                try {
+                                    s?.replace(0, s.length, replacement)
+                                    text = s?.toString().orEmpty()
+                                    displayed = text
+                                    if (replacement == text) {
+                                        amtEdit.setSelection(text.length)
+                                    }
+                                } finally {
+                                    renderingBatchRows = false
+                                }
+                                // Deleting only the mask, or pasting mask characters,
+                                // keeps the stored amount and the reviewed transaction.
+                                if (!previous.contains('•') || text.isEmpty()) return
+                                if (text.contains('•')) return
+                            }
+
+                            text = text.trim()
+                            if (text.contains('•')) return
                             val parsed = parseBtcToSatsOrNull(text)
                             val cur = viewModel.batchState.value?.rows?.firstOrNull { it.id == rid }
                             if (cur != null && (parsed != cur.amountSats || cur.isMax)) {
@@ -2781,7 +2812,7 @@ class SendFragment : Fragment() {
                         }
                     })
                     amtEdit.setOnFocusChangeListener { _, hasFocus ->
-                        if (hasFocus && !renderingBatchRows && amtEdit.text?.toString() == "••••••") {
+                        if (hasFocus && !renderingBatchRows && amtEdit.text?.toString()?.contains('•') == true) {
                             renderingBatchRows = true
                             try {
                                 amtEdit.setText("")
@@ -2928,10 +2959,14 @@ class SendFragment : Fragment() {
                 }
                 val refreshAmountPrivacy =
                     (street && (streetChanged || refreshingBatchOnResume)) ||
-                    (!street && amountEdit.text?.toString() == "••••••")
+                    (!street && (streetChanged || amountEdit.text?.toString()?.contains('•') == true))
                 if (!amountEdit.hasFocus() || row.isMax || refreshAmountPrivacy) {
-                    if (amountEdit.text?.toString().orEmpty() != formattedAmount) {
-                        amountEdit.setText(formattedAmount)
+                    // A focused field starts empty, as it does when focus moves to a masked field.
+                    val amountText =
+                        if (street && effectiveSats != null && amountEdit.hasFocus() && !row.isMax) ""
+                        else formattedAmount
+                    if (amountEdit.text?.toString().orEmpty() != amountText) {
+                        amountEdit.setText(amountText)
                     }
                 }
 
@@ -3266,7 +3301,7 @@ class SendFragment : Fragment() {
     }
 
     private fun parseBtcToSatsOrNull(text: String): Long? {
-        if (text.isEmpty()) return null
+        if (text.isEmpty() || text.contains('•')) return null
         return try {
             val bd = java.math.BigDecimal(text)
             if (bd <= java.math.BigDecimal.ZERO) return null

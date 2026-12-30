@@ -544,12 +544,12 @@ class BatchSendFragmentUiTest {
         val changeBefore = text(R.id.balanceCheckChangeRow)
         assertTrue(amountBefore.contains("0.0004"))
 
-        // The focused amount must be masked as well.
+        // The focused amount is hidden and cleared, as when focusing a masked field.
         firstAmount.requestFocus()
         assertTrue(firstAmount.hasFocus())
         stopAndResume { prefs.streetMode = true }
 
-        assertEquals("••••••", firstAmount.text.toString())
+        assertEquals("", firstAmount.text.toString())
         assertEquals("••••••", secondAmount.text.toString())
         assertEquals("••••••", firstFiat.text.toString())
         assertTrue(!firstFiat.isEnabled)
@@ -773,5 +773,134 @@ class BatchSendFragmentUiTest {
         assertEquals(null, reviewed.get(vm))
         assertEquals(12_345L, vm.batchState.value!!.rows[1].amountSats)
         assertEquals(null, vm.batchState.value!!.rows[0].amountSats)
+    }
+
+    private fun plantBatchReview(vm: SendViewModel): java.lang.reflect.Field {
+        val snapshotClass = Class.forName(SendViewModel::class.java.name + "\$ReviewedPsbt")
+        val ctor = snapshotClass.declaredConstructors.single { !it.isSynthetic }.apply { isAccessible = true }
+        val reviewed = field(vm, "reviewedPsbt")
+        reviewed.set(vm, ctor.newInstance(byteArrayOf(1, 2, 3), emptySet<String>(), "", null, null, null))
+        return reviewed
+    }
+
+    private fun openBatchWithAmounts(): SendFragment {
+        val fragment = openBatch()
+        val vm = fragment.viewModel
+        val ids = vm.batchState.value!!.rows.map { it.id }
+        vm.setBatchRowAmount(ids[0], 40_000L)
+        vm.setBatchRowAmount(ids[1], 30_000L)
+        settle()
+        return fragment
+    }
+
+    @Test
+    fun typingAfterResumeEnablesStreetModeReplacesFocusedMaskedAmount() {
+        val fragment = openBatchWithAmounts()
+        val vm = fragment.viewModel
+        val amount = rows(fragment).getChildAt(0).findViewById<android.widget.EditText>(R.id.batchRowAmount)
+        amount.requestFocus()
+        assertTrue(amount.hasFocus())
+        val reviewed = plantBatchReview(vm)
+        val snapshot = reviewed.get(vm)
+
+        stopAndResume { prefs.streetMode = true }
+
+        assertTrue(amount.hasFocus())
+        assertEquals("", amount.text.toString())
+        assertEquals(listOf(40_000L, 30_000L, null), vm.batchState.value!!.rows.map { it.amountSats })
+        assertTrue(reviewed.get(vm) === snapshot)
+
+        amount.append("1")
+        settle()
+        assertEquals("1", amount.text.toString())
+        assertEquals(listOf(100_000_000L, 30_000L, null), vm.batchState.value!!.rows.map { it.amountSats })
+        assertEquals(null, reviewed.get(vm))
+
+        stopAndResume { prefs.streetMode = false }
+        assertEquals("1.00000000", amount.text.toString())
+    }
+
+    @Test
+    fun disablingStreetModeRestoresFocusedAmountsHiddenWithoutEditing() {
+        val fragment = openBatchWithAmounts()
+        val vm = fragment.viewModel
+        val first = rows(fragment).getChildAt(0).findViewById<android.widget.EditText>(R.id.batchRowAmount)
+        val second = rows(fragment).getChildAt(1).findViewById<android.widget.EditText>(R.id.batchRowAmount)
+        val firstBefore = first.text.toString()
+        val secondBefore = second.text.toString()
+        val reviewed = plantBatchReview(vm)
+        val snapshot = reviewed.get(vm)
+
+        first.requestFocus()
+        stopAndResume { prefs.streetMode = true }
+        assertTrue(first.hasFocus())
+        assertEquals("", first.text.toString())
+
+        stopAndResume { prefs.streetMode = false }
+        assertTrue(first.hasFocus())
+        assertEquals(firstBefore, first.text.toString())
+
+        // Gaining focus on an already masked field clears it in the same way.
+        stopAndResume { prefs.streetMode = true }
+        assertEquals("••••••", second.text.toString())
+        second.requestFocus()
+        assertTrue(second.hasFocus())
+        assertEquals("", second.text.toString())
+
+        stopAndResume { prefs.streetMode = false }
+        assertTrue(second.hasFocus())
+        assertEquals(secondBefore, second.text.toString())
+        assertEquals(listOf(40_000L, 30_000L, null), vm.batchState.value!!.rows.map { it.amountSats })
+        assertTrue(reviewed.get(vm) === snapshot)
+    }
+
+    @Test
+    fun editingResidualMaskReplacesItAndMaskCharactersAreNotAmounts() {
+        val fragment = openBatchWithAmounts()
+        val vm = fragment.viewModel
+        val first = rows(fragment).getChildAt(0).findViewById<android.widget.EditText>(R.id.batchRowAmount)
+        val second = rows(fragment).getChildAt(1).findViewById<android.widget.EditText>(R.id.batchRowAmount)
+        first.requestFocus()
+        stopAndResume { prefs.streetMode = true }
+        val reviewed = plantBatchReview(vm)
+        val snapshot = reviewed.get(vm)
+
+        // Seed a displayed mask without treating it as a user edit.
+        fun showMask(edit: android.widget.EditText) {
+            val rendering = field(fragment, "renderingBatchRows")
+            rendering.setBoolean(fragment, true)
+            try {
+                edit.setText("••••••")
+            } finally {
+                rendering.setBoolean(fragment, false)
+            }
+        }
+
+        showMask(first)
+        first.text.delete(5, 6)
+        settle()
+        assertEquals("", first.text.toString())
+        assertEquals(40_000L, vm.batchState.value!!.rows[0].amountSats)
+        assertTrue(reviewed.get(vm) === snapshot)
+
+        first.append("••••••")
+        settle()
+        assertEquals("", first.text.toString())
+        assertEquals(40_000L, vm.batchState.value!!.rows[0].amountSats)
+        assertTrue(reviewed.get(vm) === snapshot)
+
+        showMask(first)
+        first.text.insert(2, "2")
+        settle()
+        assertEquals("2", first.text.toString())
+        assertEquals(listOf(200_000_000L, 30_000L, null), vm.batchState.value!!.rows.map { it.amountSats })
+        assertEquals(null, reviewed.get(vm))
+
+        // Even if a masked value remains visible, disabling Street Mode restores the stored amount.
+        showMask(first)
+        stopAndResume { prefs.streetMode = false }
+        assertEquals("2.00000000", first.text.toString())
+        assertEquals("0.00030000", second.text.toString())
+        assertEquals(listOf(200_000_000L, 30_000L, null), vm.batchState.value!!.rows.map { it.amountSats })
     }
 }

@@ -31,7 +31,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import java.text.DecimalFormat
 
-class UtxoDetailsActivity : SentinelActivity() {
+class UtxoDetailsActivity : SentinelActivity(), com.samourai.sentinel.ui.LabelRetryTarget {
 
     private val repository: CollectionRepository by inject(CollectionRepository::class.java)
     private var collection: PubKeyCollection? = null
@@ -210,10 +210,40 @@ class UtxoDetailsActivity : SentinelActivity() {
         binding.utxoDetailsLabel.text = shown ?: getString(R.string.utxo_label_empty_hint)
     }
 
-    private fun showLabelDialog(txid: String, vout: Int) {
+    private var labelRetryDialog: androidx.appcompat.app.AlertDialog? = null
+    private var labelRetryInput: EditText? = null
+
+    override val labelRetryActivity: android.app.Activity?
+        get() = this
+
+    override fun canReopenLabelEditor(): Boolean =
+        !isFinishing && !isDestroyed && labelRetryDialog?.isShowing != true
+
+    override fun reopenLabelEditor(text: String) {
+        val parts = idx?.split(":") ?: return
+        val txid = parts.getOrNull(0) ?: return
+        val vout = parts.getOrNull(1)?.toIntOrNull() ?: return
+        if (canReopenLabelEditor()) showLabelDialog(txid, vout, retryText = text)
+    }
+
+    override fun closeLabelRetryEditor() {
+        labelRetryInput?.text?.clear()
+        labelRetryDialog?.dismiss()
+        labelRetryDialog = null
+        labelRetryInput = null
+    }
+
+    private fun showLabelDialog(txid: String, vout: Int, retryText: String? = null) {
         val marked = coinMarked
-        val prefill = if (marked) CoinLabel.userPart(storedLabel) else (currentLabelText ?: "")
+        val prefill = retryText ?: if (marked) CoinLabel.userPart(storedLabel) else (currentLabelText ?: "")
         val input = EditText(this).apply {
+            if (retryText != null) {
+                isSaveEnabled = false
+                isSaveFromParentEnabled = false
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                }
+            }
             hint = if (marked) {
                 getString(R.string.utxo_label_badbank_hint)
             } else {
@@ -227,7 +257,7 @@ class UtxoDetailsActivity : SentinelActivity() {
             setPadding(pad, pad / 2, pad, 0)
             addView(input)
         }
-        MaterialAlertDialogBuilder(this)
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle(getString(R.string.utxo_label_dialog_title))
             .setView(container)
             .setPositiveButton("Save") { _, _ ->
@@ -240,12 +270,36 @@ class UtxoDetailsActivity : SentinelActivity() {
                 if (LabelEdit.isNoOp(text, storedLabel, storedOrigin, currentLabelText, marked)) {
                     return@setPositiveButton
                 }
+                val network = labelRepository.currentNetwork()
+                val warnings = com.samourai.sentinel.ui.LabelSaveWarnings
+                val token = warnings.token()
                 lifecycleScope.launch {
-                    labelRepository.setLabel(txid, vout, text, markBadbank = marked)
+                    if (com.samourai.sentinel.ui.trySaveUserLabel {
+                            labelRepository.setLabel(txid, vout, text, markBadbank = marked)
+                        }) {
+                        warnings.editSaved(this@UtxoDetailsActivity)
+                    } else {
+                        warnings.editFailed(token, this@UtxoDetailsActivity, text, network)
+                    }
                 }
             }
             .setNegativeButton("Cancel", null)
             .show()
+        if (retryText != null) {
+            if (this.window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE != 0 ||
+                com.samourai.sentinel.ui.views.screenshotsBlocked(prefsUtil.displaySecure, prefsUtil.hideAsTasks)) {
+                dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            }
+            labelRetryDialog = dialog
+            labelRetryInput = input
+            dialog.setOnDismissListener {
+                input.text.clear()
+                if (labelRetryDialog === dialog) {
+                    labelRetryDialog = null
+                    labelRetryInput = null
+                }
+            }
+        }
     }
 
     private fun isBlocked(): Boolean {

@@ -132,12 +132,20 @@ internal object IdleSecretWatch {
  * is left in place.
  */
 internal fun lockIdleSecrets(access: AccessFactory) {
-    val expected = access.secretGeneration()
-    access.payloadSession.lock {
-        if (access.clearSecretsIfGeneration(expected)) {
-            // A PIN offered for unlock and not yet taken is still in memory.
-            PinHandoff.clear()
-            concealDojoMemory()
+    try {
+        val expected = access.secretGeneration()
+        access.payloadSession.lock {
+            if (access.clearSecretsIfGeneration(expected)) {
+                // A PIN offered for unlock and not yet taken is still in memory.
+                PinHandoff.clear()
+                concealDojoMemory()
+            }
+        }
+    } finally {
+        try {
+            com.samourai.sentinel.ui.LabelSaveWarnings.onLocked()
+        } catch (e: Exception) {
+            // Clearing a warning must never prevent the wallet from locking.
         }
     }
 }

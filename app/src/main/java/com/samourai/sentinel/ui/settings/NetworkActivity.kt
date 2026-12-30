@@ -867,7 +867,18 @@ class NetworkActivity : SentinelActivity() {
      * Tor on the next launch whenever the user's own toggle is on.
      */
     private fun performNetworkSwitch(targetIsTestnet: Boolean) {
-        applyConfirmedNetworkSwitch(this, prefsUtil, dojoUtility, targetIsTestnet)
+        // The process survives the relaunch; drop in-memory skips so
+        // the other network (and a later switch back) starts clean.
+        RecentlyPaidOwnAddresses.reset()
+        prefsUtil.testnet = targetIsTestnet
+        dojoUtility.clearDojo()
+        SentinelTorManager.stop()
+        startActivity(Intent(applicationContext, HomeActivity::class.java).apply {
+            // #528: CLEAR_TASK is ignored unless NEW_TASK is set too.
+            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK or Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        })
+        finish()
     }
 
     /**

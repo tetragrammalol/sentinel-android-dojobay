@@ -52,9 +52,6 @@ import com.samourai.sentinel.ui.utils.PermissionResult
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.utils.permissionResultOf
 import com.samourai.sentinel.ui.utils.shouldAdmitScan
-import com.samourai.sentinel.ui.settings.NetworkSwitch
-import com.samourai.sentinel.ui.settings.applyConfirmedNetworkSwitch
-import com.samourai.sentinel.ui.views.ConfirmBottomSheet
 import com.samourai.sentinel.ui.views.GenericBottomSheet
 import com.samourai.sentinel.ui.views.applyScannerScreenshotPolicy
 import com.samourai.sentinel.ui.views.hideUntrustedOverlays
@@ -667,6 +664,9 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
         // #231: the page-selected callback dies with the pager's view.
         pagerCallback?.let { binding.pager.unregisterOnPageChangeCallback(it) }
         pagerCallback = null
+        // The failed pairing details live only while this view shows the
+        // failure page. A recreated view never gets them back.
+        if (failurePageShown) clearFailedPairingDetails()
         super.onDestroyView()
     }
 
@@ -1578,10 +1578,10 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
         waitingForTurnOnTorReady = false
         dismissPairingConfirmDialog()
         communityDojoList()?.dismissAllowingStateLoss()
-        payload = ""
+        // The failed pairing details stay in memory while this page is
+        // open, so Try again can retry the same Dojo. They are never
+        // saved, and they are cleared when the page is left.
         payloadPassed = null
-        pendingSnapshot.discard()
-        pendingSignerPin.discard()
         failurePageShown = true
         failureReason = reason
         renderFailurePage()
@@ -1609,53 +1609,34 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
             b.dojoSetupFailureReason.text = getString(reasonText)
             b.dojoSetupFailureReason.visibility = View.VISIBLE
         }
-        // Change network only while the keys have not fixed the network,
-        // the same rule as the Network page's Bitcoin Network row (#208).
-        val switchable = NetworkSwitch.rowState(
-            prefsUtil.testnet == true,
-            SentinelState.isNetworkEstablished(),
-        ) is NetworkSwitch.Row.Switchable
-        b.dojoSetupFailureChangeNetwork.visibility = if (switchable) View.VISIBLE else View.GONE
     }
 
     private fun setUpFailurePage() {
         binding.dojoSetupFailureTryAgain.setOnClickListener { onFailureTryAgain() }
-        binding.dojoSetupFailureChangeNetwork.setOnClickListener { onFailureChangeNetwork() }
+        binding.dojoSetupFailureChooseAnother.setOnClickListener { onFailureChooseAnotherDojo() }
+        // The longer label wraps onto a second line at large font sizes
+        // instead of being cut off.
+        binding.dojoSetupFailureChooseAnother.setSingleLine(false)
+        binding.dojoSetupFailureChooseAnother.maxLines = 2
+        binding.dojoSetupFailureChooseAnother.ellipsize = null
         binding.dojoSetupFailureNotNow.setOnClickListener {
             // Not now closes the sheet. A cancel fires nothing (#159).
+            clearFailedPairingDetails()
             dismiss()
-        }
-        // Register for every view, including a restored one, so a
-        // confirmation answered after recreation is not lost.
-        val fm = parentFragmentManager
-        fm.setFragmentResultListener(CHANGE_NETWORK_REQUEST_KEY, viewLifecycleOwner) { _, bundle ->
-            fm.clearFragmentResult(CHANGE_NETWORK_REQUEST_KEY)
-            if (!bundle.getBoolean(ConfirmBottomSheet.RESULT_CONFIRMED)) return@setFragmentResultListener
-            if (!failurePageShown) return@setFragmentResultListener
-            val host = activity ?: return@setFragmentResultListener
-            val again = NetworkSwitch.rowState(
-                prefsUtil.testnet == true,
-                SentinelState.isNetworkEstablished(),
-            )
-            if (again !is NetworkSwitch.Row.Switchable) return@setFragmentResultListener
-            applyConfirmedNetworkSwitch(host, prefsUtil, dojoUtil, again.targetIsTestnet)
         }
     }
 
-    /**
-     * Try again: back to the first page, so the user picks a Dojo and
-     * confirms again. The failed pairing's state is cleared in full and
-     * the old pairing is never resent.
-     */
-    private fun onFailureTryAgain() {
-        if (!failurePageShown) return
-        failurePageShown = false
-        failureReason = PairingFailureReason.UNKNOWN
+    /** Drops the failed pairing details held in memory for Try again. */
+    private fun clearFailedPairingDetails() {
         payload = ""
         payloadPassed = null
         pendingSnapshot.discard()
         pendingSignerPin.discard()
         pickedFromList = false
+    }
+
+    /** Resets the failed attempt's connect state so a new attempt starts clean. */
+    private fun resetFailedAttemptState() {
         connectStarted = false
         torOffShown = false
         waitingForTurnOnTorReady = false
@@ -1673,41 +1654,54 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
         pairingAckGate.rearmAfterFailure()
         dismissPairingConfirmDialog()
         communityDojoList()?.dismissAllowingStateLoss()
+    }
+
+    /**
+     * Try again: retries the same Dojo when its details are still held in
+     * memory. The retry goes back to the connect page and opens the same
+     * pre-pair confirmation again, so the network and chain checks are
+     * recomputed and shown, and nothing is sent until the user taps Pair.
+     * The Tor gate then runs again at the Pair tap. If the details are
+     * gone (for example after recreation, which never restores them) or
+     * no longer validate, Try again falls back to choosing a Dojo.
+     * Nothing is retried without this tap.
+     */
+    private fun onFailureTryAgain() {
+        if (!failurePageShown) return
+        val held = payload
+        if (held.isBlank() || ImportLimits.exceedsSensitivePaste(held) || !dojoUtil.validate(held)) {
+            onFailureChooseAnotherDojo()
+            return
+        }
+        failurePageShown = false
+        failureReason = PairingFailureReason.UNKNOWN
+        resetFailedAttemptState()
         renderFailurePage()
-        binding.pager.setCurrentItem(0, false)
+        // Latch before moving, so the page-selected callback does not
+        // start a second attempt.
+        connectStarted = true
+        binding.pager.setCurrentItem(2, false)
+        startTorAndPresentPairing()
         renderConnectPageState()
         applyPairingScanWindow()
     }
 
     /**
-     * Change network: the Network page's confirmation (#208), word for
-     * word, and its confirmed switch. Re-checked at tap time, since the
-     * keys may have fixed the network since the page was drawn.
+     * Choose another Dojo: back to the first page, so the user picks a
+     * Dojo and confirms again. The failed pairing details are cleared
+     * and the old pairing is never resent.
      */
-    private fun onFailureChangeNetwork() {
+    private fun onFailureChooseAnotherDojo() {
         if (!failurePageShown) return
-        val row = NetworkSwitch.rowState(
-            prefsUtil.testnet == true,
-            SentinelState.isNetworkEstablished(),
-        )
-        if (row !is NetworkSwitch.Row.Switchable) {
-            renderFailurePage()
-            return
-        }
-        val fm = parentFragmentManager
-        if (fm.findFragmentByTag(CHANGE_NETWORK_TAG) != null) return
-        val targetName = getString(
-            if (row.targetIsTestnet) R.string.network_testnet else R.string.network_mainnet
-        )
-        ConfirmBottomSheet.newInstance(
-            label = getString(R.string.network_switch_confirm_title, targetName),
-            message = getString(R.string.network_switch_confirm_message, targetName),
-            positiveText = getString(R.string.network_switch_confirm_positive),
-            negativeText = "Cancel",
-            requestKey = CHANGE_NETWORK_REQUEST_KEY,
-        ).show(fm, CHANGE_NETWORK_TAG)
+        failurePageShown = false
+        failureReason = PairingFailureReason.UNKNOWN
+        clearFailedPairingDetails()
+        resetFailedAttemptState()
+        renderFailurePage()
+        binding.pager.setCurrentItem(0, false)
+        renderConnectPageState()
+        applyPairingScanWindow()
     }
-
 
 
 
@@ -1842,8 +1836,6 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
 
         private const val STATE_FAILURE_SHOWN = "dojo_setup_failure_shown"
         private const val STATE_FAILURE_REASON = "dojo_setup_failure_reason"
-        private const val CHANGE_NETWORK_TAG = "dojo_setup_change_network_confirm"
-        private const val CHANGE_NETWORK_REQUEST_KEY = "dojo_setup_change_network_result"
 
         /**
          * [pairingScan] is true when this sheet's camera will scan a

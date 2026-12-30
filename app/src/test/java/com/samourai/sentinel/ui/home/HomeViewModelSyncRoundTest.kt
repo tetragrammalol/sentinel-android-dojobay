@@ -62,6 +62,7 @@ class HomeViewModelSyncRoundTest {
     private lateinit var db: SentinelRoomDb
     private lateinit var store: ViewModelStore
     private val seen = ArrayList<String>()
+    private var model: HomeViewModel? = null
 
     @Before
     fun setUp() {
@@ -114,26 +115,25 @@ class HomeViewModelSyncRoundTest {
                 },
             )
         }
-        shadowOf(Looper.getMainLooper()).idle()
+        // An earlier test class may already have left a dropped post on the bus.
+        resetSyncStateBus()
         seen.clear()
     }
 
     @After
     fun tearDown() {
-        // #682: syncState is the process-wide SyncStateBus since #679. A
-        // round ending just as this method's awaits exit can leave its
-        // terminal postValue queued on the main looper; Robolectric drops
-        // it at the method boundary and LiveData's pending-post flag
-        // sticks, muting every later post in the process. The CI flake
-        // saw the next test read a stale mid-round Syncing for 5 s.
-        // Drain the queue, then park the bus so no test inherits
-        // another's round - live or pending.
-        shadowOf(Looper.getMainLooper()).idle()
-        SyncStateBus.syncState.value = SyncState.Idle
-        if (this::store.isInitialized) store.clear()
-        server.shutdown()
-        if (this::db.isInitialized) db.close()
-        if (GlobalContext.getOrNull() != null) stopKoin()
+        // #682: stop this test's ViewModel before parking the process-wide
+        // bus. Cancelling a round can itself post a terminal state, and a
+        // post left queued when Robolectric ends the test mutes later posts.
+        try {
+            if (this::store.isInitialized) store.clear()
+            awaitViewModelStopped(model)
+        } finally {
+            resetSyncStateBus()
+            server.shutdown()
+            if (this::db.isInitialized) db.close()
+            if (GlobalContext.getOrNull() != null) stopKoin()
+        }
     }
 
     @Test(timeout = 20_000)
@@ -217,6 +217,39 @@ class HomeViewModelSyncRoundTest {
         assertEquals(0, server.requestCount)
     }
 
+    @Test(timeout = 20_000)
+    fun resetRestoresSyncUpdatesAfterAnEarlierTestDroppedAPendingPost() {
+        val bus = SyncStateBus.syncState
+        val previous = SyncState.Success(1L)
+        val poster = Thread { bus.postValue(previous) }
+        poster.start()
+        poster.join()
+
+        // Simulate Robolectric dropping the callback at the end of a test.
+        val live = androidx.lifecycle.LiveData::class.java
+        val runnable = live.getDeclaredField("mPostValueRunnable")
+            .apply { isAccessible = true }.get(bus) as Runnable
+        val arch = Class.forName("androidx.arch.core.executor.ArchTaskExecutor")
+        val executor = arch.getMethod("getInstance").invoke(null)
+        val defaultExecutor = arch.getDeclaredField("mDefaultTaskExecutor")
+            .apply { isAccessible = true }.get(executor)
+        val handler = defaultExecutor.javaClass.getDeclaredField("mMainHandler")
+            .apply { isAccessible = true }.get(defaultExecutor) as android.os.Handler
+        handler.removeCallbacks(runnable)
+        SyncStateBus.syncState.value = SyncState.Idle
+
+        resetSyncStateBus()
+        assertEquals(SyncState.Idle, bus.value)
+
+        // Deliver another post and make sure no leftover callback erases it.
+        val next = SyncState.WaitingForTor(0)
+        val again = Thread { bus.postValue(next) }
+        again.start()
+        again.join()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(next, bus.value)
+    }
+
     private fun seed(vararg collections: PubKeyCollection) {
         val repo = org.koin.java.KoinJavaComponent.get(CollectionRepository::class.java)
         collections.forEach { repo.addNew(it) }
@@ -265,6 +298,7 @@ class HomeViewModelSyncRoundTest {
                 }
             },
         )[HomeViewModel::class.java]
+        model = vm
         val deadline = System.currentTimeMillis() + 5_000
         val repo = org.koin.java.KoinJavaComponent.get(CollectionRepository::class.java)
         while (!repo.isPayloadLoaded() && System.currentTimeMillis() < deadline) {

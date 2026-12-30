@@ -26,6 +26,20 @@ import com.samourai.sentinel.data.db.dao.UtxoDao
 import com.samourai.sentinel.data.repository.CollectionRepository
 import com.samourai.sentinel.data.repository.ExchangeRateRepository
 import com.samourai.sentinel.data.repository.FeeRepository
+import com.samourai.sentinel.core.SentinelState
+import com.samourai.sentinel.core.hd.HD_Account
+import com.samourai.sentinel.ui.dojo.DojoPairing
+import com.samourai.wallet.segwit.SegwitAddress
+import com.samourai.wallet.segwit.bech32.Bech32UtilGeneric
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.bitcoinj.core.Coin
+import org.bitcoinj.core.Transaction
+import org.bitcoinj.core.TransactionInput
+import org.bitcoinj.core.TransactionOutput
+import org.bouncycastle.util.encoders.Hex
 import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.wallet.util.XPUB
@@ -67,6 +81,7 @@ class SendDraftFragmentUiTest {
     private lateinit var zpubA: String
     private lateinit var zpubB: String
     private val utxosLive = MutableLiveData<List<Utxo>>(emptyList())
+    private lateinit var dojoUtility: DojoUtility
     private var controller: ActivityController<SendHostActivity>? = null
 
     @Before
@@ -116,7 +131,7 @@ class SendDraftFragmentUiTest {
                     single { CollectionRepository() }
                     single { ApiService() }
                     single { SentinelCollectionStore() }
-                    single { DojoUtility() }
+                    single { DojoUtility().also { dojoUtility = it } }
                     single { ExchangeRateRepository() }
                     single { FeeRepository() }
                     single<UtxoDao> { utxoDao }
@@ -175,16 +190,21 @@ class SendDraftFragmentUiTest {
         )
     }
 
-    private fun launchFragment(collection: PubKeyCollection): SendFragment {
+    private fun launchFragment(
+        collection: PubKeyCollection,
+        onBeforeStart: ((SendFragment) -> Unit)? = null,
+    ): SendFragment {
         destroyController()
         val c = Robolectric.buildActivity(SendHostActivity::class.java)
         controller = c
         c.get().setTheme(R.style.AppThemeV3)
-        val activity = c.setup().get()
+        val activity = c.create().get()
         val fragment = SendFragment().apply { mCollection = collection }
         activity.supportFragmentManager.beginTransaction()
             .replace(SendHostActivity.CONTAINER_ID, fragment, "send")
             .commitNow()
+        onBeforeStart?.invoke(fragment)
+        c.start().postCreate(null).resume().visible()
         settle()
         return fragment
     }
@@ -218,7 +238,7 @@ class SendDraftFragmentUiTest {
 
     @Test
     fun allSendTextFieldsDisableAndroidViewStateSaving() {
-        val colA = makeCollection("col-a", "Everyday collection", zpubA)
+        val colA = makeCollection("col-a", "Everyday", zpubA)
         val fragment = launchFragment(colA)
         val root = fragment.requireView()
 
@@ -245,9 +265,55 @@ class SendDraftFragmentUiTest {
 
     @Test
     fun autoRestoresBatchDraftWithMaxRememberedAmountAndCoinRevalidationSummary() {
-        val colA = makeCollection("col-a", "Everyday collection", zpubA)
-        val u1 = Utxo(txHash = "11".repeat(32), txOutputN = 0, value = 200_000L)
-        val u2 = Utxo(txHash = "22".repeat(32), txOutputN = 1, value = 300_000L)
+        val colA = makeCollection("col-a", "Everyday", zpubA)
+        // Pair a fake Dojo serving prev-tx hex so compose runs on restore and recomputes Max.
+        val params = SentinelState.getNetworkParam()!!
+        val served = HashMap<String, String>()
+        fun makeFunded(value: Long, index: Int): Utxo {
+            val account = HD_Account(params, zpubA, "", 0)
+            val key = account.getChain(0).getAddressAt(index).ecKey
+            val address = SegwitAddress(key.pubKey, params).bech32AsString
+            val script = Bech32UtilGeneric.getInstance().computeScriptPubKey(address, params)
+            val funding = Transaction(params)
+            funding.addInput(TransactionInput(params, funding, byteArrayOf(0x51)))
+            funding.addOutput(TransactionOutput(params, funding, Coin.valueOf(value), script))
+            val hex = Hex.toHexString(funding.bitcoinSerialize())
+            val txid = funding.hash.toString()
+            served[txid] = hex
+            return Utxo(
+                idx = txid,
+                addr = address,
+                confirmations = 6,
+                script = Hex.toHexString(script),
+                txHash = txid,
+                txOutputN = 0,
+                value = value,
+                path = "m/0/$index",
+                pubKey = zpubA,
+            )
+        }
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val txid = request.path.orEmpty().substringAfter("/tx/").substringBefore("/hex")
+                val hex = served[txid]
+                return if (hex != null) {
+                    MockResponse().setBody("""{"status":"ok","data":"$hex"}""")
+                } else {
+                    MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+        prefs.enableTor = false
+        val baseUrl = server.url("/").toString()
+        prefs.apiEndPoint = baseUrl
+        prefs.apiEndPointTor = baseUrl
+        prefs.authorization = "test-jwt"
+        prefs.refreshToken = "test-refresh"
+        val u1 = makeFunded(200_000L, 0)
+        val u2 = makeFunded(300_000L, 1)
         utxosLive.value = listOf(u1, u2)
 
         val draft = SendDraft(
@@ -277,7 +343,7 @@ class SendDraftFragmentUiTest {
         )
         assertTrue(SendDraftStore.save(draft, SendDraftStore.currentGeneration()))
 
-        val fragment = launchFragment(colA)
+        val fragment = launchFragment(colA) { it.viewModel.dojoPaired = { true } }
         val root = fragment.requireView()
 
         // Batch mode restored with both payments and pre-Max remembered amount
@@ -290,6 +356,28 @@ class SendDraftFragmentUiTest {
         assertEquals("Savings top-up", rows[1].label)
         assertEquals(75_000L, rows[1].amountSats) // remembered pre-Max amount preserved!
         assertTrue(rows[1].isMax)
+
+        // Wait for async batch compose on Dispatchers.Default to recompute Max
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (fragment.viewModel.batchMaxComputedSats.value == null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(25)
+            idle()
+        }
+        settle()
+
+        // Max row recomputed and displayed both BTC and USD
+        val computedMax = fragment.viewModel.batchMaxComputedSats.value
+        assertNotNull(
+            "Expected Max row to recompute on restore (blocker=${fragment.viewModel.spendBlocker.value}, utxos=${fragment.viewModel.utxoPool.value?.size})",
+            computedMax,
+        )
+        assertTrue("Expected positive Max amount, got $computedMax", computedMax!! > 0L)
+        val batchList = root.findViewById<ViewGroup>(R.id.batchPaymentsList)
+        val maxRowView = batchList.getChildAt(1)
+        val maxBtcText = maxRowView.findViewById<EditText>(R.id.batchRowAmount).text.toString()
+        val maxFiatText = maxRowView.findViewById<EditText>(R.id.batchRowFiat).text.toString()
+        assertTrue("Expected non-empty BTC on restored Max row, got '$maxBtcText'", maxBtcText.isNotBlank())
+        assertTrue("Expected non-empty USD on restored Max row, got '$maxFiatText'", maxFiatText.isNotBlank())
 
         // Custom fee restored
         assertEquals("14", root.findViewById<EditText>(R.id.customFeeInput).text.toString())
@@ -311,11 +399,14 @@ class SendDraftFragmentUiTest {
         root.findViewById<View>(R.id.draftRestoreDismissBtn).performClick()
         idle()
         assertEquals(View.GONE, summaryBar.visibility)
+        } finally {
+            server.shutdown()
+        }
     }
 
     @Test
     fun otherCollectionShowsQuietBannerWithoutAmountAndLeavingEmptyKeepsOldDraft() {
-        val colA = makeCollection("col-a", "Everyday collection", zpubA)
+        val colA = makeCollection("col-a", "Everyday", zpubA)
         val colB = makeCollection("col-b", "Cold storage", zpubB)
 
         val draft = SendDraft(
@@ -346,7 +437,7 @@ class SendDraftFragmentUiTest {
         val otherBar = rootB.findViewById<View>(R.id.draftOtherCollectionBar)
         assertEquals(View.VISIBLE, otherBar.visibility)
         val otherText = rootB.findViewById<TextView>(R.id.draftOtherCollectionText).text.toString()
-        assertEquals("Unfinished payment in Everyday collection.", otherText)
+        assertEquals("Unfinished payment in Everyday.", otherText)
         assertFalse(otherText.contains("420"))
         assertFalse(otherText.contains("BTC"))
 
@@ -367,7 +458,7 @@ class SendDraftFragmentUiTest {
 
     @Test
     fun clearWithUndoAndLockWipesLiveFormAndBlocksUndoAndTeardownResave() {
-        val colA = makeCollection("col-a", "Everyday collection", zpubA)
+        val colA = makeCollection("col-a", "Everyday", zpubA)
         val fragment = launchFragment(colA)
         val root = fragment.requireView()
 
@@ -432,7 +523,7 @@ class SendDraftFragmentUiTest {
     @Test
     fun streetModeMasksRestoredAmountsWhileKeepingLabelsAddressesAndFeeVisible() {
         prefs.streetMode = true
-        val colA = makeCollection("col-a", "Everyday collection", zpubA)
+        val colA = makeCollection("col-a", "Everyday", zpubA)
         val draft = SendDraft(
             sourceCollectionId = colA.id,
             sourceCollectionName = colA.collectionLabel,
@@ -465,5 +556,50 @@ class SendDraftFragmentUiTest {
         assertEquals("11", root.findViewById<EditText>(R.id.customFeeInput).text.toString())
 
         shot(fragment, "03-restored-street-mode")
+    }
+
+    @Test
+    fun lockWipesStoppedLiveBatchFormUnderLockScreenAndTeardownCannotResave() {
+        val colA = makeCollection("col-a", "Everyday", zpubA)
+        val fragment = launchFragment(colA)
+        val root = fragment.requireView()
+
+        // Enter batch mode and fill both rows
+        root.findViewById<View>(R.id.addPaymentBtn).performClick()
+        settle()
+        val batchList = root.findViewById<ViewGroup>(R.id.batchPaymentsList)
+        assertEquals(2, batchList.childCount)
+        val row0 = batchList.getChildAt(0)
+        val row1 = batchList.getChildAt(1)
+        row0.findViewById<EditText>(R.id.batchRowAddress)
+            .setText("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+        row0.findViewById<EditText>(R.id.batchRowLabel).setText("Private invoice")
+        row1.findViewById<EditText>(R.id.batchRowAddress)
+            .setText("bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3")
+        row1.findViewById<EditText>(R.id.batchRowLabel).setText("Vault sweep")
+        settle()
+
+        // Simulate lock screen covering Send: pause + stop so viewLifecycleOwner is STOPPED
+        controller?.pause()?.stop()
+        idle()
+        assertNotNull("Draft should exist before lock", SendDraftStore.current())
+
+        // Wallet locks while Send is stopped underneath
+        lockIdleSecrets(access)
+        idle()
+
+        // Store is wiped AND live batch views underneath are synchronously emptied
+        assertNull(SendDraftStore.current())
+        assertEquals(0, batchList.childCount)
+        assertEquals(View.GONE, root.findViewById<View>(R.id.batchSectionContainer).visibility)
+        assertEquals("", root.findViewById<EditText>(R.id.btcAddress).text.toString())
+        assertEquals("", root.findViewById<EditText>(R.id.destinationLabelEditText).text.toString())
+        assertFalse(fragment.viewModel.isBatchMode())
+
+        // Tearing down the stopped activity after lock must NOT re-save anything
+        controller?.destroy()
+        controller = null
+        idle()
+        assertNull(SendDraftStore.current())
     }
 }

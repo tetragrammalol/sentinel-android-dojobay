@@ -1,6 +1,7 @@
 package com.samourai.sentinel.ui.collectionDetails.send
 
 import com.samourai.sentinel.data.Utxo
+import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -51,7 +52,6 @@ internal data class DraftPayment(
     fun hasContent(): Boolean =
         address.isNotBlank() ||
             (amountSats != null && amountSats > 0L) ||
-            isMax ||
             label.isNotBlank() ||
             ownTarget != null
 }
@@ -139,9 +139,25 @@ internal object SendDraftStore {
     private val lock = Any()
     @Volatile
     private var currentDraft: SendDraft? = null
+    private var scopeRef: WeakReference<Any>? = null
     private val generation = AtomicLong(0L)
     private val listeners: MutableSet<WipeListener> =
         Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<WipeListener, Boolean>()))
+
+    /**
+     * Bind the store to the owning Application instance. In production there is
+     * one Application per process; in tests each test gets a fresh Application,
+     * so switching scopes drops any draft left over from an earlier test.
+     */
+    fun bindScope(scope: Any) {
+        synchronized(lock) {
+            val prev = scopeRef
+            if (prev != null && prev.get() !== scope) {
+                currentDraft = null
+            }
+            scopeRef = WeakReference(scope)
+        }
+    }
 
     fun currentGeneration(): Long = generation.get()
 
@@ -218,6 +234,7 @@ internal object SendDraftStore {
     fun resetForTest() {
         synchronized(lock) {
             currentDraft = null
+            scopeRef = null
             generation.set(0L)
         }
         synchronized(listeners) {

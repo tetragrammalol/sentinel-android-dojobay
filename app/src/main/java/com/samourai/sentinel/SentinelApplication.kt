@@ -37,6 +37,7 @@ import com.samourai.sentinel.service.WebSocketHandler
 import com.samourai.sentinel.tor.SentinelTorManager
 import com.samourai.sentinel.tor.TorForegroundObserver
 import com.samourai.sentinel.ui.SentinelActivity
+import com.samourai.sentinel.ui.collectionDetails.send.SendDraftStore
 import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.home.HomeActivity
 import com.samourai.sentinel.ui.utils.PrefsUtil
@@ -67,6 +68,7 @@ class SentinelApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        SendDraftStore.bindScope(this)
 
         // #304: before any OkHttpClient. The leak warning is logged
         // later, on the pool thread, but the filter has to be in place

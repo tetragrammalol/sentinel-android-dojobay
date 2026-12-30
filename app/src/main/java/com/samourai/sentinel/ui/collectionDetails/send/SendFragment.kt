@@ -210,8 +210,10 @@ class SendFragment : Fragment() {
         // tap before the activity covers us is ignored, and a tap after
         // Back is a new broadcast.
         broadcastScreen.tryClose()
-        if (SendDraftStore.currentGeneration() != draftLockGeneration) {
+        if (!isHostSessionLocked() && SendDraftStore.currentGeneration() != draftLockGeneration) {
             draftLockGeneration = SendDraftStore.currentGeneration()
+            emptyFormForWipe()
+        } else if (isHostSessionLocked()) {
             emptyFormForWipe()
         } else {
             refreshOtherCollectionBanner()
@@ -526,8 +528,15 @@ class SendFragment : Fragment() {
                 return@observe
             }
             amountSats = sent
-            setBtcEdit(SatsAmount.formatBtc(sent))
-            setFiatFor(sent)
+            if (prefsUtil.streetMode == true) {
+                setBtcEdit("••••••")
+                if (prefsUtil.fiatDisabled != true) {
+                    setFiatEdit("••••••")
+                }
+            } else {
+                setBtcEdit(SatsAmount.formatBtc(sent))
+                setFiatFor(sent)
+            }
         }
 
         viewModel.minerFee.observe(viewLifecycleOwner) {
@@ -3317,6 +3326,8 @@ class SendFragment : Fragment() {
 
     private fun setUpDraftUi() {
         draftLockGeneration = SendDraftStore.currentGeneration()
+        context?.applicationContext?.let { SendDraftStore.bindScope(it) }
+        draftLockGeneration = SendDraftStore.currentGeneration()
         SendDraftStore.registerWipeListener(draftWipeListener)
 
         fragmentSpendBinding.draftOtherCollectionOpenBtn.setOnClickListener {
@@ -3609,7 +3620,13 @@ class SendFragment : Fragment() {
 
     private fun onDraftStoreWiped(reason: SendDraftStore.WipeReason, gen: Long) {
         val action = {
-            draftLockGeneration = gen
+            // Keep draftLockGeneration stale on lock so teardown under the lock
+            // screen can never re-save; onResume re-syncs once unlocked.
+            draftLockGeneration = if (reason == SendDraftStore.WipeReason.LOCK || isHostSessionLocked()) {
+                -1L
+            } else {
+                gen
+            }
             mainHandler.removeCallbacks(clearUndoHideRunnable)
             clearUndoDraft = null
             clearUndoGeneration = -1L
@@ -3646,11 +3663,40 @@ class SendFragment : Fragment() {
             fragmentSpendBinding.destinationLabelEditText.setText("")
             fragmentSpendBinding.btcEditText.setText("")
             fragmentSpendBinding.fiatEditText.setText("")
+            wipeBatchRowsImmediately()
         } finally {
             restoringDraftUi = false
         }
         applyDraftFeeChoice(DraftFeeChoice.Preset(DraftFeePreset.NORMAL))
         updateClearMenuVisibility()
+    }
+
+    /**
+     * #763: wipe batch row EditTexts synchronously without waiting for LiveData
+     * (which does not deliver while STOPPED under the lock screen) or collapse animations.
+     */
+    private fun wipeBatchRowsImmediately() {
+        if (_fragmentSpendBinding == null) return
+        stopBatchMotionInPlace()
+        val compose = fragmentSpendBinding.fragmentComposeTx
+        val container = compose.batchPaymentsList
+        renderingBatchRows = true
+        try {
+            for (i in 0 until container.childCount) {
+                val child = container.getChildAt(i)
+                child.findViewById<android.widget.EditText>(R.id.batchRowAddress)?.setText("")
+                child.findViewById<android.widget.EditText>(R.id.batchRowAmount)?.setText("")
+                child.findViewById<android.widget.EditText>(R.id.batchRowFiat)?.setText("")
+                child.findViewById<android.widget.EditText>(R.id.batchRowLabel)?.setText("")
+            }
+            container.removeAllViews()
+            renderedBatchRowIds = emptyList()
+            lastRenderedBatchMode = false
+            compose.batchSectionContainer.visibility = View.GONE
+            fragmentSpendBinding.addressAreaContainer.visibility = View.VISIBLE
+        } finally {
+            renderingBatchRows = false
+        }
     }
 
     private fun renderDraftRestoreSummary(changes: List<DraftRestoreChange>) {

@@ -37,7 +37,7 @@
         android:layout_marginBottom="80dp"
         app:layout_constraintBottom_toTopOf="@+id/guideline11">
 
-        <EditText
+        <com.samourai.sentinel.ui.tools.sweep.SweepPrivateKeyEditText
             android:id="@+id/importPasswordInput"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

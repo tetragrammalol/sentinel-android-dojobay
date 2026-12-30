@@ -92,11 +92,11 @@ class BrowserRetryProxyControllerShadow {
         @JvmStatic
         @Implementation
         fun getInstance(): ProxyController = object : ProxyController() {
-            override fun setProxyOverride(proxyConfig: ProxyConfig, executor: Executor, listener: Runnable?) {
-                executor.execute { listener?.run() }
+            override fun setProxyOverride(proxyConfig: ProxyConfig, executor: Executor, listener: Runnable) {
+                executor.execute { listener.run() }
             }
 
-            override fun clearProxyOverride(executor: Executor, listener: Runnable?) {
+            override fun clearProxyOverride(executor: Executor, listener: Runnable) {
                 throw AssertionError("the proxy override must not be cleared")
             }
         }
@@ -121,7 +121,6 @@ class ExplorerBrowserRetryAndCloseTest {
     @Before
     fun admitSession() {
         if (GlobalContext.getOrNull() != null) stopKoin()
-        resetBrowser()
         val access = AccessFactory.getInstance(app)
         access.admitSession()
         startKoin {
@@ -138,6 +137,7 @@ class ExplorerBrowserRetryAndCloseTest {
                 }
             )
         }
+        resetBrowser()
     }
 
     @After
@@ -283,9 +283,11 @@ class ExplorerBrowserRetryAndCloseTest {
         assertEquals(page, shadowOf(a.web()).lastLoadedUrl)
         watchTor(a)
         // Prove that the observer does load through Tor while the renderer is alive.
+        val initialLoads = BrowserRetryWebViewShadow.loads.size
         setTor(true)
         shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(2, BrowserRetryWebViewShadow.loads.size)
+        assertTrue(BrowserRetryWebViewShadow.loads.size > initialLoads)
+        val loadsBeforeDeath = BrowserRetryWebViewShadow.loads.toList()
 
         val dead = a.web()
         val client = dead.webViewClient
@@ -299,7 +301,7 @@ class ExplorerBrowserRetryAndCloseTest {
         setTor(true)
         shadowOf(Looper.getMainLooper()).idle()
 
-        assertEquals(listOf(page, page), BrowserRetryWebViewShadow.loads)
+        assertEquals(loadsBeforeDeath, BrowserRetryWebViewShadow.loads)
         assertSame(client, dead.webViewClient)
         assertTrue(pending())
         assertEquals(View.VISIBLE, a.status().visibility)

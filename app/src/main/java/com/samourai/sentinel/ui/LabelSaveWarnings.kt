@@ -29,7 +29,7 @@ internal interface LabelRetryTarget {
     val labelRetryActivity: android.app.Activity?
     fun canReopenLabelEditor(): Boolean
     fun reopenLabelEditor(text: String)
-    fun reopenLabelEditor(text: String, retry: LabelSaveWarnings.Token) = reopenLabelEditor(text)
+    fun reopenLabelEditor(text: String, retryErase: Long, retrySequence: Long) = reopenLabelEditor(text)
     fun closeLabelRetryEditor()
 }
 
@@ -407,7 +407,7 @@ internal object LabelSaveWarnings {
                             synchronized(lock) {
                                 editOrders.getOrPut(target) { EditOrder() }.editorSequence = edit.sequence
                             }
-                            target.reopenLabelEditor(text, edit)
+                            target.reopenLabelEditor(text, edit.erase, edit.sequence)
                             closeStaleEditor(target)
                         } else {
                             target.reopenLabelEditor(text)

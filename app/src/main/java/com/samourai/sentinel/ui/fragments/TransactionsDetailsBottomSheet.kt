@@ -351,8 +351,8 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet(), com.samourai.sent
 
     override fun reopenLabelEditor(text: String) = openRetryEditor(text, null)
 
-    override fun reopenLabelEditor(text: String, retry: com.samourai.sentinel.ui.LabelSaveWarnings.Token) =
-        openRetryEditor(text, retry)
+    override fun reopenLabelEditor(text: String, retryErase: Long, retrySequence: Long) =
+        openRetryEditor(text, com.samourai.sentinel.ui.LabelSaveWarnings.retryToken(retryErase, retrySequence))
 
     private fun openRetryEditor(
         text: String,

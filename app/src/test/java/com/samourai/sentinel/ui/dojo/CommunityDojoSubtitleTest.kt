@@ -27,7 +27,7 @@ class CommunityDojoSubtitleTest {
         assertFalse(line.contains(pairingUrl))
     }
 
-    private val ownOnion = "rnyttli" + "a".repeat(45) + "xbcd.onion"
+    private val ownOnion = "a".repeat(51) + "m2dqd.onion"
 
     private fun nodeWith(version: String?, explorerUrl: String?, type: String? = "explorer.btc_rpc_explorer") =
         CommunityDojoNode(
@@ -58,10 +58,10 @@ class CommunityDojoSubtitleTest {
     @Test
     fun `a specific onion explorer keeps its own shortened address`() {
         val node = nodeWith("1.29.2", "http://$ownOnion/testnet")
-        assertEquals("Explorer: rnyttli…xbcd.onion", communityDojoExplorerLine(node))
+        assertEquals("Explorer: aaaaaaa…2dqd.onion", communityDojoExplorerLine(node))
         assertEquals("v1.29.2 • Singapore • online", communityDojoSubtitle(node))
         assertEquals(
-            "Explorer: rnyttli…xbcd.onion",
+            "Explorer: aaaaaaa…2dqd.onion",
             communityDojoExplorerLine(nodeWith(null, "https://mempool.$ownOnion:8443/")),
         )
     }
@@ -73,7 +73,7 @@ class CommunityDojoSubtitleTest {
         for (type in listOf(null, "", "explorer.mempool", "explorer.btc_rpc_explorer")) {
             assertEquals(named, communityDojoExplorerLine(nodeWith(null, "http://$mempool", type)))
             assertEquals(
-                "Explorer: rnyttli…xbcd.onion",
+                "Explorer: aaaaaaa…2dqd.onion",
                 communityDojoExplorerLine(nodeWith(null, "http://$ownOnion", type)),
             )
         }
@@ -83,7 +83,7 @@ class CommunityDojoSubtitleTest {
             communityDojoExplorerLine(nodeWith(null, "http://www.$mempool/")),
         )
         assertEquals(
-            "Explorer: rnyttli…xbcd.onion",
+            "Explorer: aaaaaaa…2dqd.onion",
             communityDojoExplorerLine(nodeWith(null, "http://$mempool@$ownOnion/$mempool")),
         )
         assertNull(communityDojoExplorerLine(nodeWith(null, "https://mempool.space/", "explorer.mempool")))

@@ -105,7 +105,7 @@ fun communityDojoSubtitle(node: CommunityDojoNode): String {
  * #733: the labelled explorer line under the subtitle, for example
  * "Explorer: rnyttli…xxxx.onion". When the explorer's parsed host is
  * exactly [TxFactsResolver.MEMPOOL_ONION_HOST], the line also names
- * that service. The match is on the
+ * that service. Only a valid v3 onion label is shown. The match is on the
  * host alone; the explorer type a listing declares is not used. The
  * shortened form comes from the 56-character onion name only, so a
  * subdomain cannot change it. Null when the listing has no explorer or
@@ -114,9 +114,16 @@ fun communityDojoSubtitle(node: CommunityDojoNode): String {
 fun communityDojoExplorerLine(node: CommunityDojoNode): String? {
     val url = node.payload?.explorer?.url?.takeIf { it.isNotBlank() } ?: return null
     if (!TxFactsResolver.isOnionHost(url)) return null
-    val host = TxFactsResolver.normalizedHost(url)?.trimEnd('.')?.lowercase() ?: return null
+    // Drop one trailing dot only, so a second trailing dot still fails.
+    val host = TxFactsResolver.normalizedHost(url)?.lowercase()?.removeSuffix(".") ?: return null
+    // Only a real v3 onion service: 56 base32 characters whose version
+    // byte and checksum are valid. A v2, mistyped or lookalike label
+    // gets no explorer line.
+    if (!host.endsWith(".onion")) return null
+    val label = host.removeSuffix(".onion").substringAfterLast('.')
+    if (!DojoBaySource.isV3OnionLabel(label)) return null
     val short = shortenOnionName(host) ?: return null
-    return if (TxFactsResolver.normalizedHost(url)?.lowercase() == TxFactsResolver.MEMPOOL_ONION_HOST) {
+    return if (host == TxFactsResolver.MEMPOOL_ONION_HOST) {
         "Explorer: " + TxFactsResolver.MEMPOOL_DISPLAY_NAME + " (" + short + ")"
     } else {
         "Explorer: $short"

@@ -30,7 +30,7 @@ class CommunityDojoExplorerRowTest {
         ApplicationProvider.getApplicationContext<Application>(), R.style.AppThemeV3,
     )
     private val code = "PM8TJUJHkfdjkb5g5XaJuvnC63rUz7LXHnVqsnCd17dhDRupn9gW3QrgJJdNNGxsR4LSe4kFBMwarLbJVRQur9ZQfY4rtTHWWgdjLeE1svskeNoCEoum"
-    private val ownOnion = "http://rnyttli" + "a".repeat(45) + "xbcd.onion"
+    private val ownOnion = "http://" + "a".repeat(51) + "m2dqd.onion"
 
     private fun listing(id: String, name: String, explorer: String?, version: String? = "1.29.2") = CheckedDojo(
         CommunityDojoNode(
@@ -63,7 +63,7 @@ class CommunityDojoExplorerRowTest {
         adapter.onBindViewHolder(holder, 0)
         assertEquals("v1.29.2 • Singapore • online", holder.subtitle.text.toString())
         assertEquals(View.VISIBLE, holder.explorer.visibility)
-        assertEquals("Explorer: rnyttli…xbcd.onion", holder.explorer.text.toString())
+        assertEquals("Explorer: aaaaaaa…2dqd.onion", holder.explorer.text.toString())
         val column = holder.subtitle.parent as ViewGroup
         assertEquals(column.indexOfChild(holder.subtitle) + 1, column.indexOfChild(holder.explorer))
 

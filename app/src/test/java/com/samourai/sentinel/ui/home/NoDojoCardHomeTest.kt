@@ -171,7 +171,7 @@ class NoDojoCardHomeTest {
             "No Dojo connected",
             home.findViewById<android.widget.TextView>(R.id.noDojoCardText).text.toString(),
         )
-        shot(home, "04-home-no-dojo-card")
+        shot(home, "v2-04-home-no-dojo-card")
     }
 
     @Test
@@ -206,4 +206,138 @@ class NoDojoCardHomeTest {
         }
         assertEquals(View.GONE, card(home).visibility)
     }
+    private fun bounds(view: View): android.graphics.Rect {
+        val xy = IntArray(2)
+        view.getLocationOnScreen(xy)
+        return android.graphics.Rect(xy[0], xy[1], xy[0] + view.width, xy[1] + view.height)
+    }
+
+    private fun publish(home: HomeActivity, count: Int) {
+        val repository = GlobalContext.get().get<CollectionRepository>()
+        val current = repository.collectionsSnapshot()
+        val items = if (count == 0) arrayListOf<com.samourai.sentinel.data.PubKeyCollection>() else {
+            if (current.isEmpty()) {
+                listOf("Savings", "Everyday", "Travel", "Gifts", "Family", "Archive", "Books", "Music")
+                    .take(count).forEach {
+                        repository.addNew(com.samourai.sentinel.data.PubKeyCollection(collectionLabel = it))
+                    }
+            }
+            ArrayList(repository.collectionsSnapshot())
+        }
+        repository.collectionsLiveData.value = items
+        val list = home.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.collectionRecyclerView)
+        val deadline = System.currentTimeMillis() + 5000
+        do {
+            settle()
+            if (list.adapter?.itemCount == items.size && (items.isEmpty() || list.childCount > 0)) break
+            Thread.sleep(10)
+        } while (System.currentTimeMillis() < deadline)
+        list.itemAnimator = null
+        settle()
+        list.layoutManager?.scrollToPosition(0)
+        settle()
+    }
+
+    private fun checkHomeLayout(large: Boolean) {
+        if (large) org.robolectric.RuntimeEnvironment.setFontScale(2.0f)
+        try {
+            val home = launchHome()
+            assertEquals(if (large) 2.0f else 1.0f, home.resources.configuration.fontScale, 0.01f)
+            (home.supportFragmentManager.findFragmentByTag("home_dojo_setup_sheet") as DojoConfigureBottomSheet).dismiss()
+            settle()
+            val suffix = if (large) "-large-font" else ""
+            val density = home.resources.displayMetrics.density
+            val c = card(home)
+            val content = home.findViewById<View>(R.id.homeContent)
+            val welcome = home.findViewById<View>(R.id.welcomeMessage)
+            val refresh = home.findViewById<View>(R.id.swipeRefreshCollection)
+            val list = home.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.collectionRecyclerView)
+            val label = home.findViewById<android.widget.TextView>(R.id.noDojoCardText)
+            val action = home.findViewById<android.widget.TextView>(R.id.noDojoCardConnect)
+
+            fun checkCard(insetDp: Int) {
+                assertEquals(View.VISIBLE, c.visibility)
+                val cb = bounds(c)
+                val root = bounds(content)
+                val expected = (if (insetDp == 35) 35 * density else 24 * density)
+                assertEquals("card start", expected, (cb.left - root.left).toFloat(), 1.0f)
+                assertEquals("card end", expected, (root.right - cb.right).toFloat(), 1.0f)
+                assertTrue(c.background is android.graphics.drawable.GradientDrawable)
+                assertEquals(0, welcome.paddingTop)
+                assertEquals(0, refresh.paddingTop)
+                assertTrue("card above welcome", cb.bottom <= bounds(welcome).top)
+                assertTrue("card above list", cb.bottom <= bounds(refresh).top)
+                for (text in listOf(label, action)) {
+                    assertTrue("content inside card: " + cb + " " + bounds(text), cb.contains(bounds(text)))
+                    val layout = text.layout
+                    assertNotNull(layout)
+                    for (line in 0 until layout.lineCount) {
+                        assertEquals(0, layout.getEllipsisCount(line))
+                    }
+                }
+                assertFalseCompat(bounds(label), bounds(action))
+            }
+
+            publish(home, 0)
+            assertEquals(View.VISIBLE, welcome.visibility)
+            checkCard(35)
+            assertEquals(bounds(welcome).left, bounds(c).left)
+            assertEquals(bounds(welcome).right, bounds(c).right)
+            shot(home, if (large) "v2-06-home-empty-large-font" else "v2-04-home-no-dojo-card")
+
+            publish(home, 8)
+            assertEquals(View.GONE, welcome.visibility)
+            assertTrue(list.childCount > 0)
+            checkCard(24)
+            val first = list.findViewHolderForAdapterPosition(0)!!.itemView
+            val icon = first.findViewById<View>(R.id.rvItemCollectionIcon)
+            assertEquals(bounds(icon).left, bounds(c).left)
+            assertTrue(bounds(c).bottom <= bounds(first).top)
+            shot(home, if (large) "v2-07-home-collections-large-font" else "v2-05-home-collections")
+
+            // The list still scrolls with the app bar, and rows stay below the card.
+            val originTop = bounds(content).top
+            val consumed = IntArray(2)
+            androidx.core.view.ViewCompat.startNestedScroll(list, androidx.core.view.ViewCompat.SCROLL_AXIS_VERTICAL)
+            androidx.core.view.ViewCompat.dispatchNestedPreScroll(list, 0, (80 * density).toInt(), consumed, null)
+            list.scrollBy(0, (120 * density).toInt())
+            androidx.core.view.ViewCompat.stopNestedScroll(list)
+            settle()
+            assertTrue("app bar collapses while scrolling", bounds(content).top < originTop)
+            assertTrue(bounds(c).bottom <= bounds(list).top)
+
+            androidx.core.view.ViewCompat.startNestedScroll(list, androidx.core.view.ViewCompat.SCROLL_AXIS_VERTICAL)
+            list.scrollToPosition(0)
+            val down = IntArray(2)
+            androidx.core.view.ViewCompat.dispatchNestedScroll(list, 0, 0, 0, -(400 * density).toInt(), down)
+            androidx.core.view.ViewCompat.stopNestedScroll(list)
+            settle()
+
+            publish(home, 0)
+            assertEquals(View.VISIBLE, welcome.visibility)
+            checkCard(35)
+
+            home.findViewById<View>(R.id.noDojoCardConnect).performClick()
+            settle()
+            assertEquals(View.GONE, c.visibility)
+            assertEquals(
+                home.resources.getDimensionPixelSize(R.dimen.spacing_xlarge),
+                (welcome.layoutParams as android.view.ViewGroup.MarginLayoutParams).topMargin,
+            )
+            assertEquals("hidden card leaves no gap", bounds(content).top +
+                home.resources.getDimensionPixelSize(R.dimen.spacing_xlarge), bounds(welcome).top)
+        } finally {
+            if (large) org.robolectric.RuntimeEnvironment.setFontScale(1.0f)
+        }
+    }
+
+    private fun assertFalseCompat(a: android.graphics.Rect, b: android.graphics.Rect) {
+        assertTrue("label and action overlap: $a $b", !android.graphics.Rect.intersects(a, b))
+    }
+
+    @Test
+    fun `the card lines up with the welcome text and the collection list`() = checkHomeLayout(false)
+
+    @Test
+    fun `the card lines up with Home content at a large font size`() = checkHomeLayout(true)
 }

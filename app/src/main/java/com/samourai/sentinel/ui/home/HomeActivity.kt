@@ -213,6 +213,8 @@ class HomeActivity : SentinelActivity() {
             else
                 binding.welcomeMessage.visibility = View.VISIBLE
 
+            homeCollectionsEmpty = it.isEmpty()
+            updateNoDojoCardAlignment()
             collectionsAdapter.update(it)
         })
 
@@ -761,25 +763,32 @@ class HomeActivity : SentinelActivity() {
             sessionUnlocked = sessionIsUnlocked() && walletSurfaceOpen(),
         )
         binding.noDojoCard.visibility = if (show) View.VISIBLE else View.GONE
-        // The card sits under the app bar, over the top of the list and
-        // the welcome text; pad them so nothing is covered.
-        val card = binding.noDojoCard
-        val applyPad = {
-            val pad = if (show) card.height + card.marginTopPx() else 0
-            binding.swipeRefreshCollection.setPadding(
-                binding.swipeRefreshCollection.paddingLeft, pad,
-                binding.swipeRefreshCollection.paddingRight, binding.swipeRefreshCollection.paddingBottom,
-            )
-            binding.welcomeMessage.setPadding(
-                binding.welcomeMessage.paddingLeft, pad,
-                binding.welcomeMessage.paddingRight, binding.welcomeMessage.paddingBottom,
-            )
-        }
-        if (show && card.height == 0) card.post { applyPad() } else applyPad()
+        updateNoDojoCardAlignment()
     }
 
-    private fun View.marginTopPx(): Int =
-        (layoutParams as? ViewGroup.MarginLayoutParams)?.topMargin ?: 0
+    private var homeCollectionsEmpty = true
+
+    /** Lines the card up with the welcome text or the collection rows below it. */
+    private fun updateNoDojoCardAlignment() {
+        val showing = binding.noDojoCard.visibility == View.VISIBLE
+        val inset = resources.getDimensionPixelSize(
+            if (homeCollectionsEmpty) R.dimen.spacing_xlarge else R.dimen.home_collection_horizontal_inset,
+        )
+        val cardParams = binding.noDojoCard.layoutParams as ViewGroup.MarginLayoutParams
+        if (cardParams.marginStart != inset || cardParams.marginEnd != inset) {
+            cardParams.marginStart = inset
+            cardParams.marginEnd = inset
+            binding.noDojoCard.layoutParams = cardParams
+        }
+        val welcomeParams = binding.welcomeMessage.layoutParams as ViewGroup.MarginLayoutParams
+        val top = resources.getDimensionPixelSize(
+            if (showing) R.dimen.list_item_spacing else R.dimen.spacing_xlarge,
+        )
+        if (welcomeParams.topMargin != top) {
+            welcomeParams.topMargin = top
+            binding.welcomeMessage.layoutParams = welcomeParams
+        }
+    }
 
     private fun showDojoSetUpBottomSheet() {
         // #220: the restored sheet is already in the FragmentManager.

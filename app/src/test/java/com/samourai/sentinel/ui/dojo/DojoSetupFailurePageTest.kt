@@ -23,6 +23,7 @@ import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.views.ConfirmBottomSheet
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -186,7 +187,7 @@ class DojoSetupFailurePageTest {
         assertEquals("The Dojo didn't answer.", reason.text.toString())
         assertEquals(View.VISIBLE, root.findViewById<View>(R.id.dojoSetupFailureChangeNetwork).visibility)
         assertNull(prefs.apiEndPoint)
-        shot(sheet, "01-failure-page")
+        shot(sheet, "v2-01-failure-page")
     }
 
     @Test
@@ -195,7 +196,7 @@ class DojoSetupFailurePageTest {
         fail(sheet, PairingFailureReason.UNKNOWN)
         val reason = sheet.requireView().findViewById<TextView>(R.id.dojoSetupFailureReason)
         assertEquals(View.GONE, reason.visibility)
-        shot(sheet, "02-failure-page-no-reason")
+        shot(sheet, "v2-02-failure-page-no-reason")
     }
 
     @Test
@@ -204,7 +205,7 @@ class DojoSetupFailurePageTest {
         fail(sheet, PairingFailureReason.TOR_NOT_CONNECTED)
         val reason = sheet.requireView().findViewById<TextView>(R.id.dojoSetupFailureReason)
         assertEquals("Tor isn't connected.", reason.text.toString())
-        shot(sheet, "03-failure-page-tor")
+        shot(sheet, "v2-03-failure-page-tor")
     }
 
     @Test
@@ -257,4 +258,76 @@ class DojoSetupFailurePageTest {
         fail(sheet)
         assertFalse("sheet closes as before", sheet.dialog?.isShowing == true)
     }
+    private fun box(view: View): android.graphics.Rect {
+        val xy = IntArray(2)
+        view.getLocationOnScreen(xy)
+        return android.graphics.Rect(xy[0], xy[1], xy[0] + view.width, xy[1] + view.height)
+    }
+
+    private fun checkSheetLayout(large: Boolean) {
+        if (large) org.robolectric.RuntimeEnvironment.setFontScale(2.0f)
+        try {
+            val (_, sheet) = openSheet()
+            val root = sheet.requireView()
+            val suffix = if (large) "-large-font" else ""
+            val firstTitle = root.findViewById<TextView>(R.id.textView16)
+            val firstDivider = root.findViewById<View>(R.id.view5)
+            val firstBody = root.findViewById<TextView>(R.id.textView42)
+            val firstButton = root.findViewById<Button>(R.id.connect_dojo)
+            assertNotNull(firstTitle)
+            shot(sheet, "v2-00-first-setup-page$suffix")
+            fun rel(v: View) = box(v).apply { offset(-box(root).left, -box(root).top) }
+            val title = rel(firstTitle)
+            val divider = rel(firstDivider)
+            val body = rel(firstBody)
+            val button = rel(firstButton)
+
+            fail(sheet)
+            settle()
+            if (large) shot(sheet, "v2-01-failure-page-large-font")
+            val ft = root.findViewById<TextView>(R.id.dojoSetupFailureTitle)
+            val fd = root.findViewById<View>(R.id.dojoSetupFailureDivider)
+            val fr = root.findViewById<TextView>(R.id.dojoSetupFailureReason)
+            val fb = root.findViewById<TextView>(R.id.dojoSetupFailureBody)
+            val buttons = listOf(
+                R.id.dojoSetupFailureTryAgain,
+                R.id.dojoSetupFailureChangeNetwork,
+                R.id.dojoSetupFailureNotNow,
+            ).map { root.findViewById<com.google.android.material.button.MaterialButton>(it) }
+            val d = root.resources.displayMetrics.density
+            assertEquals(title.left, rel(ft).left)
+            assertEquals(title.right, rel(ft).right)
+            assertEquals(title.top, rel(ft).top)
+            assertEquals(rel(ft).left, root.width - rel(ft).right)
+            assertEquals(divider.left, rel(fd).left)
+            assertEquals(divider.right, rel(fd).right)
+            assertEquals(divider.top - title.bottom, rel(fd).top - rel(ft).bottom)
+            assertEquals(body.left, rel(fr).left)
+            assertEquals(body.right, rel(fr).right)
+            assertEquals(body.left, rel(fb).left)
+            assertEquals(body.top - title.bottom, rel(fr).top - rel(ft).bottom)
+            assertTrue("reason comes before the result", rel(fr).bottom < rel(fb).top)
+            val reference = firstButton as com.google.android.material.button.MaterialButton
+            for (b in buttons) {
+                assertEquals(button.left, rel(b).left)
+                assertEquals(button.right, rel(b).right)
+            }
+            assertEquals(reference.insetTop, buttons[0].insetTop)
+            assertEquals(reference.insetBottom, buttons[0].insetBottom)
+            if (!large) {
+                assertEquals(button.height(), buttons[0].height)
+                assertEquals(button.height(), buttons[1].height)
+            }
+            assertEquals((8 * d).toInt(), rel(buttons[1]).top - rel(buttons[0]).bottom)
+            assertEquals((8 * d).toInt(), rel(buttons[2]).top - rel(buttons[1]).bottom)
+        } finally {
+            if (large) org.robolectric.RuntimeEnvironment.setFontScale(1.0f)
+        }
+    }
+
+    @Test
+    fun `the failure page matches the first setup page layout`() = checkSheetLayout(false)
+
+    @Test
+    fun `the failure page matches the first setup page layout at a large font size`() = checkSheetLayout(true)
 }

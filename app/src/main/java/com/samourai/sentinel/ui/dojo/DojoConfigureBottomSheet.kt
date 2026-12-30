@@ -791,7 +791,7 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
      * spot.
      */
     private fun maybeStartConnect() {
-        if (connectStarted) return
+        if (connectStarted || failurePageShown) return
         if (binding.pager.currentItem != 2) return
         if (payload.isBlank()) {
             // #231: a restore that lands on page 2 has lost the
@@ -1545,7 +1545,7 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
                 // #223: with no Dojo paired, keep the sheet open on the
                 // failure page instead of closing on a toast.
                 if (isAdded && _binding != null &&
-                    pairingFailureOutcome(dojoUtil.isDojoEnabled()) == PairingFailureOutcome.SHOW_FAILURE_PAGE
+                    pairingFailureOutcome(dojoUtil.isDojoEnabled() || !prefsUtil.apiEndPoint.isNullOrEmpty()) == PairingFailureOutcome.SHOW_FAILURE_PAGE
                 ) {
                     showPairingFailurePage(reason)
                     return@post
@@ -1565,8 +1565,8 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
     /**
      * Keeps the sheet open on the failure page. The failed attempt is
      * over: its Tor wait and observers are stopped here, and nothing is
-     * resent. The payload stays only until the user picks Try again,
-     * which clears it.
+     * resent, and its payload is cleared now. Try again starts from a
+     * new selection.
      */
     private fun showPairingFailurePage(reason: PairingFailureReason) {
         torDeferJob?.cancel()
@@ -1578,6 +1578,10 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
         waitingForTurnOnTorReady = false
         dismissPairingConfirmDialog()
         communityDojoList()?.dismissAllowingStateLoss()
+        payload = ""
+        payloadPassed = null
+        pendingSnapshot.discard()
+        pendingSignerPin.discard()
         failurePageShown = true
         failureReason = reason
         renderFailurePage()
@@ -1620,6 +1624,21 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
         binding.dojoSetupFailureNotNow.setOnClickListener {
             // Not now closes the sheet. A cancel fires nothing (#159).
             dismiss()
+        }
+        // Register for every view, including a restored one, so a
+        // confirmation answered after recreation is not lost.
+        val fm = parentFragmentManager
+        fm.setFragmentResultListener(CHANGE_NETWORK_REQUEST_KEY, viewLifecycleOwner) { _, bundle ->
+            fm.clearFragmentResult(CHANGE_NETWORK_REQUEST_KEY)
+            if (!bundle.getBoolean(ConfirmBottomSheet.RESULT_CONFIRMED)) return@setFragmentResultListener
+            if (!failurePageShown) return@setFragmentResultListener
+            val host = activity ?: return@setFragmentResultListener
+            val again = NetworkSwitch.rowState(
+                prefsUtil.testnet == true,
+                SentinelState.isNetworkEstablished(),
+            )
+            if (again !is NetworkSwitch.Row.Switchable) return@setFragmentResultListener
+            applyConfirmedNetworkSwitch(host, prefsUtil, dojoUtil, again.targetIsTestnet)
         }
     }
 
@@ -1680,17 +1699,6 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
         val targetName = getString(
             if (row.targetIsTestnet) R.string.network_testnet else R.string.network_mainnet
         )
-        fm.setFragmentResultListener(CHANGE_NETWORK_REQUEST_KEY, this) { _, bundle ->
-            fm.clearFragmentResult(CHANGE_NETWORK_REQUEST_KEY)
-            if (!bundle.getBoolean(ConfirmBottomSheet.RESULT_CONFIRMED)) return@setFragmentResultListener
-            val host = activity ?: return@setFragmentResultListener
-            val again = NetworkSwitch.rowState(
-                prefsUtil.testnet == true,
-                SentinelState.isNetworkEstablished(),
-            )
-            if (again !is NetworkSwitch.Row.Switchable) return@setFragmentResultListener
-            applyConfirmedNetworkSwitch(host, prefsUtil, dojoUtil, again.targetIsTestnet)
-        }
         ConfirmBottomSheet.newInstance(
             label = getString(R.string.network_switch_confirm_title, targetName),
             message = getString(R.string.network_switch_confirm_message, targetName),

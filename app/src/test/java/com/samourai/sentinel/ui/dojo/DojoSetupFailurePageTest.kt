@@ -2,10 +2,12 @@ package com.samourai.sentinel.ui.dojo
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.os.Bundle
 import android.os.Looper
 import android.view.View
 import android.widget.Button
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.MutableLiveData
 import androidx.test.core.app.ApplicationProvider
@@ -39,6 +41,8 @@ import org.koin.dsl.module
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.shadows.ShadowToast
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
@@ -61,6 +65,7 @@ class DojoSetupFailurePageTest {
     private val activities = LiveActivities()
     private lateinit var prefs: PrefsUtil
     private lateinit var dojoUtil: DojoUtility
+    private lateinit var controller: ActivityController<AppCompatActivity>
 
     @Before
     fun setUp() {
@@ -105,7 +110,7 @@ class DojoSetupFailurePageTest {
     }
 
     private fun openSheet(): Pair<AppCompatActivity, DojoConfigureBottomSheet> {
-        val controller = activities.track(Robolectric.buildActivity(AppCompatActivity::class.java))
+        controller = activities.track(Robolectric.buildActivity(AppCompatActivity::class.java))
         controller.get().setTheme(R.style.AppThemeV3)
         val activity = controller.setup().get()
         val sheet = DojoConfigureBottomSheet.newInstance("failure_test", pairingScan = true)
@@ -258,6 +263,152 @@ class DojoSetupFailurePageTest {
         fail(sheet)
         assertFalse("sheet closes as before", sheet.dialog?.isShowing == true)
     }
+    private fun field(sheet: DojoConfigureBottomSheet, name: String) =
+        DojoConfigureBottomSheet::class.java.getDeclaredField(name).apply { isAccessible = true }
+
+    private fun pending(sheet: DojoConfigureBottomSheet, name: String): Any? {
+        val holder = field(sheet, name).get(sheet)!!
+        return holder.javaClass.getDeclaredField("pending").apply { isAccessible = true }.get(holder)
+    }
+
+    private fun pairingDialog(sheet: DojoConfigureBottomSheet) = field(sheet, "pairingConfirmDialog").get(sheet) as AlertDialog?
+
+    private fun readyTor() {
+        val f = SentinelTorManager::class.java.getDeclaredField("torStateLiveDataPrivate").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        (f.get(SentinelTorManager) as MutableLiveData<TorState>).value =
+            TorState().apply { state = EnumTorState.ON; progressIndicator = 100 }
+    }
+
+    @Test
+    fun `selecting a Dojo after Try again shows a fresh confirmation and sends nothing before Pair`() {
+        readyTor()
+        val (_, sheet) = openSheet()
+        assertTrue(sheet.onScanPayload(DojoBayTestVectors.TEST_PAIRING_JSON))
+        settle()
+        val first = pairingDialog(sheet)
+        assertTrue("first confirmation is showing", first != null && first.isShowing)
+        // Spend the gate as Pair does, without starting a network request.
+        val gate = field(sheet, "pairingAckGate").get(sheet) as PairingAckGate
+        assertEquals(PairingAckDecision.START_CONNECT, gate.onUserConfirmed())
+        first!!.dismiss()
+        fail(sheet)
+        assertEquals(View.VISIBLE, sheet.requireView().findViewById<View>(R.id.dojoSetupFailure).visibility)
+        assertEquals("", field(sheet, "payload").get(sheet))
+
+        sheet.requireView().findViewById<Button>(R.id.dojoSetupFailureTryAgain).performClick()
+        settle()
+        assertEquals(0, sheet.requireView().pager().currentItem)
+        assertFalse("Try again itself opens no confirmation", pairingDialog(sheet)?.isShowing == true)
+
+        val secondPayload = DojoBayTestVectors.TEST_PAIRING_JSON.replace("testonly-apikey", "testonly-second-apikey")
+        assertTrue(sheet.onScanPayload(secondPayload))
+        settle()
+        val second = pairingDialog(sheet)
+        assertTrue("the next selection asks again", second != null && second.isShowing && second !== first)
+        assertEquals(secondPayload, field(sheet, "payload").get(sheet))
+        assertNull(prefs.apiEndPoint)
+        assertNull(prefs.apiEndPointTor)
+        assertFalse(dojoUtil.isDojoEnabled())
+    }
+
+    @Test
+    fun `the failure page clears the failed payload and pending directory details immediately`() {
+        readyTor()
+        val (_, sheet) = openSheet()
+        val snapshot = DojoDisplaySnapshot(
+            url = "http://example.onion", name = "Test Dojo", flag = null, jurisdiction = null,
+        )
+        sheet.setPayload(DojoBayTestVectors.TEST_PAIRING_JSON)
+        assertTrue(sheet.onScanPayload(DojoBayTestVectors.TEST_PAIRING_JSON, snapshot, "test-signer"))
+        settle()
+        assertNotNull(pending(sheet, "pendingSnapshot"))
+        assertEquals("test-signer", pending(sheet, "pendingSignerPin"))
+        fail(sheet)
+        sheet.onConnectViewReady()
+        settle()
+        assertEquals("", field(sheet, "payload").get(sheet))
+        assertNull(field(sheet, "payloadPassed").get(sheet))
+        assertNull(pending(sheet, "pendingSnapshot"))
+        assertNull(pending(sheet, "pendingSignerPin"))
+        assertEquals(View.VISIBLE, sheet.requireView().findViewById<View>(R.id.dojoSetupFailure).visibility)
+        assertEquals(2, sheet.requireView().pager().currentItem)
+        assertNull(prefs.apiEndPoint)
+    }
+
+    @Test
+    fun `a failed replacement closes with a toast when only the stored endpoint remains`() {
+        prefs.apiEndPoint = "http://example.onion"
+        assertFalse(dojoUtil.isDojoEnabled())
+        val (_, sheet) = openSheet()
+        fail(sheet)
+        assertFalse("sheet closes as before", sheet.dialog?.isShowing == true)
+        assertEquals(
+            ApplicationProvider.getApplicationContext<Application>().getString(R.string.dojo_pairing_failed),
+            ShadowToast.getTextOfLatestToast(),
+        )
+        assertEquals("http://example.onion", prefs.apiEndPoint)
+    }
+
+    @Test
+    fun `a failed pairing with an empty stored endpoint still shows the failure page`() {
+        prefs.apiEndPoint = ""
+        val (_, sheet) = openSheet()
+        fail(sheet)
+        assertTrue(sheet.isAdded && sheet.dialog?.isShowing == true)
+        assertEquals(View.VISIBLE, sheet.requireView().findViewById<View>(R.id.dojoSetupFailure).visibility)
+    }
+
+    @Test
+    fun `Change network confirmation still switches after the activity is recreated`() {
+        val (activity, sheet) = openSheet()
+        fail(sheet)
+        sheet.requireView().findViewById<Button>(R.id.dojoSetupFailureChangeNetwork).performClick()
+        settle()
+        assertNotNull(activity.supportFragmentManager.findFragmentByTag("dojo_setup_change_network_confirm"))
+
+        controller.recreate()
+        settle()
+        val restored = controller.get()
+        val restoredSheet = restored.supportFragmentManager.findFragmentByTag("dojo_configure") as DojoConfigureBottomSheet
+        assertEquals(View.VISIBLE, restoredSheet.requireView().findViewById<View>(R.id.dojoSetupFailure).visibility)
+        assertNotEquals(true, prefs.testnet)
+        val confirm = restored.supportFragmentManager.findFragmentByTag("dojo_setup_change_network_confirm") as ConfirmBottomSheet
+        confirm.requireView().findViewById<View>(R.id.bottomSheetConfirmPositiveBtn).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(true, prefs.testnet)
+    }
+
+    @Test
+    fun `cancelling Change network after recreation keeps the current network`() {
+        val (_, sheet) = openSheet()
+        fail(sheet)
+        sheet.requireView().findViewById<Button>(R.id.dojoSetupFailureChangeNetwork).performClick()
+        settle()
+        controller.recreate()
+        settle()
+        val fm = controller.get().supportFragmentManager
+        val confirm = fm.findFragmentByTag("dojo_setup_change_network_confirm") as ConfirmBottomSheet
+        confirm.requireView().findViewById<View>(R.id.bottomSheetConfirmNegativeBtn).performClick()
+        settle()
+        assertNotEquals(true, prefs.testnet)
+    }
+
+    @Test
+    fun `a network confirmation after Try again does not switch the network`() {
+        val (activity, sheet) = openSheet()
+        fail(sheet)
+        sheet.requireView().findViewById<Button>(R.id.dojoSetupFailureTryAgain).performClick()
+        settle()
+        activity.supportFragmentManager.setFragmentResult(
+            "dojo_setup_change_network_result",
+            Bundle().apply { putBoolean(ConfirmBottomSheet.RESULT_CONFIRMED, true) },
+        )
+        settle()
+        assertNotEquals(true, prefs.testnet)
+        assertTrue(sheet.dialog?.isShowing == true)
+    }
+
     private fun box(view: View): android.graphics.Rect {
         val xy = IntArray(2)
         view.getLocationOnScreen(xy)

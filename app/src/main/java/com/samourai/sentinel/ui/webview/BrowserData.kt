@@ -118,18 +118,22 @@ internal object BrowserData {
             CookieManager.getInstance().flush()
         }
         step("DOM storage") { WebStorage.getInstance().deleteAllData() }
-        step("HTTP auth data") {
-            WebViewDatabase.getInstance(context).clearHttpAuthUsernamePassword()
+        step("form and HTTP auth data") {
+            val db = WebViewDatabase.getInstance(context)
+            // Deprecated but still the only way to clear saved form data, including on API 24 and 25.
+            // WebView.clearFormData() only removes the autocomplete popup.
+            db.clearFormData()
+            db.clearHttpAuthUsernamePassword()
         }
         var temporary: WebView? = null
         step("cache") {
-            val view = live ?: run {
+            if (live == null) {
                 val created = WebView(context)
                 temporary = created
                 created.settings.allowContentAccess = false
                 created.settings.allowFileAccess = false
-                created
             }
+            val view = live ?: temporary!!
             view.clearCache(true)
             view.clearHistory()
             view.clearFormData()

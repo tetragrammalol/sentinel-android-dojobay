@@ -48,6 +48,8 @@ internal data class DraftPayment(
     val ownTarget: DraftOwnTarget? = null,
     val keptUsedAddress: String? = null,
     val keptViaReentry: Boolean = false,
+    /** Keeps the payment's identity across recreation, so a pending scan returns to the same row. */
+    val batchRowId: Long? = null,
 ) {
     fun hasContent(): Boolean =
         address.isNotBlank() ||

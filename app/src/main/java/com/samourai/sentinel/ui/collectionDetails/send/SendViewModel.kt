@@ -3299,6 +3299,7 @@ class SendViewModel : ViewModel() {
                     ownTarget = ownTarget,
                     keptUsedAddress = r.keptUsedAddress,
                     keptViaReentry = r.keptViaReentry,
+                    batchRowId = r.id,
                 )
             }
             SendDraft(
@@ -3397,8 +3398,10 @@ class SendViewModel : ViewModel() {
             keptUsedAddress = null
 
             val fromId = currentSourceCollectionId
+            val savedIds = draft.payments.map { it.batchRowId }
+            val keepIds = savedIds.all { it != null && it > 0L } && savedIds.toSet().size == savedIds.size
             val rows = draft.payments.mapIndexed { idx, p ->
-                val rowId = (idx + 1).toLong()
+                val rowId = if (keepIds) p.batchRowId!! else (idx + 1).toLong()
                 BatchPaymentRow(
                     id = rowId,
                     address = p.address,
@@ -3416,7 +3419,7 @@ class SendViewModel : ViewModel() {
             }
             _batchState.value = BatchSendState(
                 rows = rows,
-                nextRowId = (rows.size + 1).toLong(),
+                nextRowId = (rows.maxOfOrNull { it.id } ?: 0L) + 1L,
             )
             draft.payments.forEachIndexed { idx, p ->
                 val row = rows[idx]
@@ -3436,6 +3439,10 @@ class SendViewModel : ViewModel() {
                     inspectBatchRowAddressAsync(row.id, p.address)
                 }
             }
+            // Restoring an own-wallet destination clears the fold as an edit would.
+            // Keep the saved acceptance until the recomposed transaction checks it.
+            acceptedFoldedFeeSats = draft.acceptedFoldedFeeSats
+            pendingDraftFoldedFeeSats = draft.acceptedFoldedFeeSats
             prepareSpend()
         } else {
             _batchState.value = BatchSendState()

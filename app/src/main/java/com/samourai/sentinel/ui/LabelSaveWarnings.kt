@@ -56,7 +56,16 @@ internal suspend fun trySaveUserLabel(write: suspend () -> Unit): Boolean {
  */
 internal object LabelSaveWarnings {
 
-    internal class Token internal constructor(internal val erase: Long, internal val lock: Long)
+    internal class Token internal constructor(
+        internal val erase: Long,
+        internal val lock: Long,
+        internal val sequence: Long = 0L,
+    )
+
+    private class EditOrder {
+        var issued = 0L
+        var latest = 0L
+    }
 
     private class Warning(
         val afterBroadcast: Boolean,
@@ -84,8 +93,25 @@ internal object LabelSaveWarnings {
     private val editors = mutableListOf<WeakReference<LabelRetryTarget>>()
     private var eraseGeneration = 0L
     private var lockGeneration = 0L
+    private val editOrders = java.util.WeakHashMap<LabelRetryTarget, EditOrder>()
 
     fun token(): Token = synchronized(lock) { Token(eraseGeneration, lockGeneration) }
+
+    /** Capture the order of an edit when the user asks to save it. */
+    fun token(target: LabelRetryTarget): Token = synchronized(lock) {
+        val order = editOrders.getOrPut(target) { EditOrder() }
+        order.issued++
+        Token(eraseGeneration, lockGeneration, order.issued)
+    }
+
+    /** Only a result newer than every reported result for this target is accepted. */
+    private fun acceptResult(token: Token, target: LabelRetryTarget): Boolean {
+        if (token.sequence == 0L) return true
+        val order = editOrders.getOrPut(target) { EditOrder() }
+        if (token.sequence <= order.latest) return false
+        order.latest = token.sequence
+        return true
+    }
 
     fun editFailed(
         token: Token,
@@ -95,6 +121,7 @@ internal object LabelSaveWarnings {
     ) {
         synchronized(lock) {
             if (token.erase != eraseGeneration) return
+            if (!acceptResult(token, target)) return
             removeEditsFor(target)
             val warning = Warning(afterBroadcast = false, network = network)
             if (token.lock == lockGeneration && !isLockedSession()) {
@@ -117,9 +144,11 @@ internal object LabelSaveWarnings {
     }
 
     /** A later successful save replaces an earlier unsaved edit on this screen. */
-    fun editSaved(target: LabelRetryTarget) {
+    fun editSaved(token: Token, target: LabelRetryTarget) {
         val had: Boolean
         synchronized(lock) {
+            if (token.erase != eraseGeneration) return
+            if (!acceptResult(token, target)) return
             had = removeEditsFor(target)
         }
         if (had) schedule()
@@ -187,6 +216,7 @@ internal object LabelSaveWarnings {
     fun erase() {
         synchronized(lock) {
             eraseGeneration++
+            editOrders.clear()
             pending.forEach { it.forgetText() }
             pending.clear()
             shown?.warning?.forgetText()
@@ -372,6 +402,7 @@ internal object LabelSaveWarnings {
             shown = null
             pending.clear()
             editors.clear()
+            editOrders.clear()
             resumed = null
             dialog
         }

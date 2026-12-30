@@ -202,11 +202,11 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet(), com.samourai.sent
             if (LabelEdit.isNoOp(text, currentLabel, currentOrigin, currentShown)) return@setFragmentResultListener
             val txid = tx.hash.split("-")[0]
             val network = labelRepository.currentNetwork()
-            val token = com.samourai.sentinel.ui.LabelSaveWarnings.token()
+            val token = com.samourai.sentinel.ui.LabelSaveWarnings.token(this@TransactionsDetailsBottomSheet)
             apiScope.launch {
                 val warnings = com.samourai.sentinel.ui.LabelSaveWarnings
                 if (com.samourai.sentinel.ui.trySaveUserLabel { labelRepository.setTxLabel(txid, text) }) {
-                    warnings.editSaved(this@TransactionsDetailsBottomSheet)
+                    warnings.editSaved(token, this@TransactionsDetailsBottomSheet)
                 } else {
                     warnings.editFailed(token, this@TransactionsDetailsBottomSheet, text, network)
                 }

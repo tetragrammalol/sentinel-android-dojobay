@@ -137,6 +137,15 @@ class InputBottomSheet() : GenericBottomSheet() {
         view?.findViewById<TextInputEditText>(R.id.bottomSheetInputField)?.text?.clear()
     }
 
+    private fun lostRetryText(): Boolean =
+        arguments?.getBoolean(ARG_MEMORY_ONLY, false) == true && memoryPrefill == null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Retry text is never restored. Close the editor rather than show an empty field.
+        if (lostRetryText()) dismissAllowingStateLoss()
+    }
+
     private val label: String
         get() = arguments?.getString(ARG_LABEL) ?: ""
     private val buttonLabel: String
@@ -179,6 +188,10 @@ class InputBottomSheet() : GenericBottomSheet() {
         positiveButton?.text = buttonLabel
         textInputLayout?.hint = hint
         val memoryOnly = arguments?.getBoolean(ARG_MEMORY_ONLY, false) == true
+        if (memoryOnly && lostRetryText()) {
+            positiveButton?.isEnabled = false
+            dismissAllowingStateLoss()
+        }
         if (memoryOnly) {
             textInput?.isSaveEnabled = false
             textInput?.isSaveFromParentEnabled = false
@@ -214,6 +227,10 @@ class InputBottomSheet() : GenericBottomSheet() {
         }
         textInput?.filters = arrayOf<InputFilter>(InputFilter.LengthFilter(maxLen))
         positiveButton?.setOnClickListener { _ ->
+            if (lostRetryText()) {
+                dismissAllowingStateLoss()
+                return@setOnClickListener
+            }
             val text = textInput?.text.toString()
             memoryPrefill = null
             parentFragmentManager.setFragmentResult(

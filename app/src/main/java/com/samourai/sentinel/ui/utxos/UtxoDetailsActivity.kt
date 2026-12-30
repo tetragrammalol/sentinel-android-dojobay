@@ -212,6 +212,7 @@ class UtxoDetailsActivity : SentinelActivity(), com.samourai.sentinel.ui.LabelRe
 
     private var labelRetryDialog: androidx.appcompat.app.AlertDialog? = null
     private var labelRetryInput: EditText? = null
+    private var discardCoinRetry: (() -> Unit)? = null
 
     override val labelRetryActivity: android.app.Activity?
         get() = this
@@ -227,6 +228,8 @@ class UtxoDetailsActivity : SentinelActivity(), com.samourai.sentinel.ui.LabelRe
     }
 
     override fun closeLabelRetryEditor() {
+        discardCoinRetry?.invoke()
+        discardCoinRetry = null
         labelRetryInput?.text?.clear()
         labelRetryDialog?.dismiss()
         labelRetryDialog = null
@@ -234,6 +237,7 @@ class UtxoDetailsActivity : SentinelActivity(), com.samourai.sentinel.ui.LabelRe
     }
 
     private fun showLabelDialog(txid: String, vout: Int, retryText: String? = null) {
+        var retryDiscarded = false
         val marked = coinMarked
         val prefill = retryText ?: if (marked) CoinLabel.userPart(storedLabel) else (currentLabelText ?: "")
         val input = EditText(this).apply {
@@ -260,7 +264,13 @@ class UtxoDetailsActivity : SentinelActivity(), com.samourai.sentinel.ui.LabelRe
         val dialog = MaterialAlertDialogBuilder(this)
             .setTitle(getString(R.string.utxo_label_dialog_title))
             .setView(container)
-            .setPositiveButton("Save") { _, _ ->
+            .setPositiveButton("Save") { retryDialog, _ ->
+                // A closed retry dialog has already dropped its text.
+                if (retryText != null &&
+                    (retryDiscarded || (retryDialog as? android.app.Dialog)?.isShowing == false)
+                ) {
+                    return@setPositiveButton
+                }
                 val text = input.text.toString()
                 // Unchanged text must not replace an auto origin with
                 // a manual one. That stops phase-1 Bad Bank propagation
@@ -272,12 +282,12 @@ class UtxoDetailsActivity : SentinelActivity(), com.samourai.sentinel.ui.LabelRe
                 }
                 val network = labelRepository.currentNetwork()
                 val warnings = com.samourai.sentinel.ui.LabelSaveWarnings
-                val token = warnings.token()
+                val token = warnings.token(this@UtxoDetailsActivity)
                 lifecycleScope.launch {
                     if (com.samourai.sentinel.ui.trySaveUserLabel {
                             labelRepository.setLabel(txid, vout, text, markBadbank = marked)
                         }) {
-                        warnings.editSaved(this@UtxoDetailsActivity)
+                        warnings.editSaved(token, this@UtxoDetailsActivity)
                     } else {
                         warnings.editFailed(token, this@UtxoDetailsActivity, text, network)
                     }
@@ -292,6 +302,7 @@ class UtxoDetailsActivity : SentinelActivity(), com.samourai.sentinel.ui.LabelRe
             }
             labelRetryDialog = dialog
             labelRetryInput = input
+            discardCoinRetry = { retryDiscarded = true }
             dialog.setOnDismissListener {
                 input.text.clear()
                 if (labelRetryDialog === dialog) {

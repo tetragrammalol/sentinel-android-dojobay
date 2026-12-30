@@ -442,6 +442,204 @@ class LabelSaveWarningTest {
             warning.getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
     }
 
+    private var otherText: String? = null
+
+    private fun storedTx(): TransactionsDetailsBottomSheet {
+        val sheet = openTx()
+        runBlocking { labels.setTxLabel(txid, "Stored label") }
+        until {
+            sheet.requireView().findViewById<TextView>(R.id.txDetailsLabel).text.toString() == "Stored label"
+        }
+        return sheet
+    }
+
+    private fun txEditors(sheet: TransactionsDetailsBottomSheet): List<InputBottomSheet> =
+        sheet.childFragmentManager.fragments.filterIsInstance<InputBottomSheet>().filter { it.isAdded }
+
+    private fun openTxRetry(sheet: TransactionsDetailsBottomSheet, text: String = entered): InputBottomSheet {
+        failWrites("label_entries")
+        saveTx(sheet, text)
+        val warning = awaitWarning(editMessage())
+        allowWrites()
+        warning.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        settleShort()
+        val editor = txEditors(sheet).single()
+        assertEquals(text, editor.requireView().findViewById<EditText>(R.id.bottomSheetInputField).text.toString())
+        return editor
+    }
+
+    private fun recreateTx(): TransactionsDetailsBottomSheet {
+        txController = txController!!.recreate()
+        settleShort()
+        return txController!!.get().supportFragmentManager.findFragmentByTag("tx") as TransactionsDetailsBottomSheet
+    }
+
+    @Test
+    fun recreatingTransactionRetryEditorClosesItAndKeepsTheStoredLabel() {
+        val before = storedTx()
+        val originalRow = txRow()
+        openTxRetry(before)
+
+        val restored = recreateTx()
+        assertNotSame(before, restored)
+        settle()
+        val editors = txEditors(restored)
+        // If a retry editor is restored, try to save it to prove the stored label survives.
+        for (editor in editors) {
+            editor.requireView().findViewById<View>(R.id.bottomSheetConfirmPositiveBtn).performClick()
+        }
+        settle()
+        assertEquals(originalRow, txRow())
+        assertTrue(editors.isEmpty())
+        assertTrue(txEditors(restored).isEmpty())
+
+    }
+
+    @Test
+    fun restoredLabelEditorStillAllowsAnIntentionalClear() {
+        val sheet = storedTx()
+        sheet.requireView().findViewById<View>(R.id.txDetailsLabel).performClick()
+        settleShort()
+        assertEquals(1, txEditors(sheet).size)
+
+        val restored = recreateTx()
+        val editor = txEditors(restored).single()
+        until {
+            restored.requireView().findViewById<TextView>(R.id.txDetailsLabel).text.toString() == "Stored label"
+        }
+        editor.requireView().findViewById<EditText>(R.id.bottomSheetInputField).setText("")
+        editor.requireView().findViewById<View>(R.id.bottomSheetConfirmPositiveBtn).performClick()
+        until { txRow()?.label?.isEmpty() == true }
+    }
+
+    @Test
+    fun transactionRetryWithoutItsTextRefusesToSave() {
+        val sheet = storedTx()
+        val originalRow = txRow()
+        sheet.reopenLabelEditor(entered)
+        // The editor has not been added yet, so closing only clears its text.
+        sheet.closeLabelRetryEditor()
+        settleShort()
+
+        val editor = txEditors(sheet).firstOrNull()
+        if (editor != null) {
+            editor.requireView().findViewById<View>(R.id.bottomSheetConfirmPositiveBtn).performClick()
+        }
+        settle()
+        assertEquals(originalRow, txRow())
+        assertTrue(txEditors(sheet).isEmpty())
+    }
+
+    @Test
+    fun clearedTransactionRetryCannotSaveBeforeItCloses() {
+        val sheet = storedTx()
+        val originalRow = txRow()
+        val editor = openTxRetry(sheet)
+        val save = editor.requireView().findViewById<View>(R.id.bottomSheetConfirmPositiveBtn)
+
+        editor.clearMemoryPrefill()
+        save.performClick()
+        settle()
+        assertEquals(originalRow, txRow())
+        assertTrue(txEditors(sheet).isEmpty())
+    }
+
+    @Test
+    fun intentionalClearCanBeRetried() {
+        val sheet = storedTx()
+        val editor = openTxRetry(sheet, "")
+        editor.requireView().findViewById<View>(R.id.bottomSheetConfirmPositiveBtn).performClick()
+        until { txRow()?.label?.isEmpty() == true }
+    }
+
+    private fun openCoinRetry(activity: UtxoDetailsActivity): AlertDialog {
+        runBlocking { labels.setLabel(txid, 0, "Stored label") }
+        awaitText(activity, "Stored label")
+        failWrites("utxo_labels")
+        saveCoin(activity, entered)
+        val warning = awaitWarning(editMessage())
+        allowWrites()
+        warning.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        settleShort()
+        val retry = ShadowDialog.getLatestDialog() as AlertDialog
+        assertNotSame(warning, retry)
+        assertEquals(entered, editText(retry).text.toString())
+        return retry
+    }
+
+    @Test
+    fun closingCoinRetryBeforeQueuedSaveKeepsTheStoredLabel() {
+        val activity = open()
+        val retry = openCoinRetry(activity)
+        val originalRow = row()
+
+        retry.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        lockIdleSecrets(AccessFactory.getInstance(null))
+        settle()
+        assertEquals(originalRow, row())
+    }
+
+    @Test
+    fun olderTransactionFailureAfterNewerSuccessOffersNoRetry() {
+        val sheet = storedTx()
+        val older = LabelSaveWarnings.token(sheet)
+        val newer = LabelSaveWarnings.token(sheet)
+        runBlocking { labels.setTxLabel(txid, "Newer label") }
+        LabelSaveWarnings.editSaved(newer, sheet)
+
+        LabelSaveWarnings.editFailed(older, sheet, "Older label", labels.currentNetwork())
+        settle()
+        assertTrue(warnings().isEmpty())
+        assertEquals("Newer label", txRow()?.label)
+        assertTrue(txEditors(sheet).isEmpty())
+    }
+
+    @Test
+    fun olderCoinFailureDoesNotReplaceTheNewerFailure() {
+        val activity = open()
+        val older = LabelSaveWarnings.token(activity)
+        val newer = LabelSaveWarnings.token(activity)
+        LabelSaveWarnings.editFailed(newer, activity, "Newer label", labels.currentNetwork())
+        LabelSaveWarnings.editFailed(older, activity, "Older label", labels.currentNetwork())
+        val warning = awaitWarning(editMessage())
+        warning.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        settleShort()
+        val retry = ShadowDialog.getLatestDialog() as AlertDialog
+        assertEquals("Newer label", editText(retry).text.toString())
+    }
+
+    @Test
+    fun olderSuccessDoesNotClearNewerFailureAndOtherScreensAreIndependent() {
+        val activity = open()
+        val older = LabelSaveWarnings.token(activity)
+        val newer = LabelSaveWarnings.token(activity)
+        LabelSaveWarnings.editFailed(newer, activity, "Newer label", labels.currentNetwork())
+        awaitWarning(editMessage())
+        LabelSaveWarnings.editSaved(older, activity)
+
+        val warning = warnings().single()
+        warning.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        settleShort()
+        val retry = ShadowDialog.getLatestDialog() as AlertDialog
+        assertNotSame(warning, retry)
+        assertEquals("Newer label", editText(retry).text.toString())
+        settleShort()
+        val other = object : com.samourai.sentinel.ui.LabelRetryTarget {
+            override val labelRetryActivity: android.app.Activity? = activity
+            override fun canReopenLabelEditor() = true
+            override fun reopenLabelEditor(text: String) { otherText = text }
+            override fun closeLabelRetryEditor() {}
+        }
+        val otherEdit = LabelSaveWarnings.token(other)
+        val first = LabelSaveWarnings.token(activity)
+        LabelSaveWarnings.editSaved(first, activity)
+        LabelSaveWarnings.editFailed(otherEdit, other, "Independent label", labels.currentNetwork())
+        val independent = awaitWarning(editMessage())
+        independent.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        settleShort()
+        assertEquals("Independent label", otherText)
+    }
+
     private fun appText(id: Int): String =
         ApplicationProvider.getApplicationContext<Application>().getString(id)
     private fun editMessage() = appText(R.string.label_save_failed)

@@ -137,9 +137,9 @@ class BatchSendFragmentUiTest {
         GlobalContext.getOrNull()?.let { stopKoin() }
     }
 
-    private fun launchFragment(): SendFragment {
+    private fun launchFragment(key: String = zpub): SendFragment {
         val pub = PubKeyModel(
-            pubKey = zpub,
+            pubKey = key,
             label = "Deposit",
             type = AddressTypes.BIP84,
             change_index = 0,
@@ -471,5 +471,309 @@ class BatchSendFragmentUiTest {
         assertTrue(fragment.viewModel.isSpendAll())
         val amount = root.findViewById<TextView>(R.id.btcEditText).text.toString()
         assertTrue("amount should be the available balance: " + amount, amount.contains("0.5"))
+    }
+    private fun field(target: Any, name: String): java.lang.reflect.Field =
+        generateSequence<Class<*>>(target.javaClass) { it.superclass }
+            .firstNotNullOf { c -> c.declaredFields.firstOrNull { it.name == name } }
+            .apply { isAccessible = true }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> live(target: Any, name: String): MutableLiveData<T> =
+        field(target, name).get(target) as MutableLiveData<T>
+
+    private fun openBatch(key: String = zpub, count: Int = 3): SendFragment {
+        val fragment = launchFragment(key)
+        val root = fragment.requireView()
+        root.findViewById<View>(R.id.addPaymentBtn).performClick()
+        settle()
+        repeat(count - 2) {
+            root.findViewById<View>(R.id.batchAddPaymentBtn).performClick()
+            settle()
+        }
+        return fragment
+    }
+
+    private fun stopAndResume(change: () -> Unit) {
+        controller!!.pause().stop()
+        change()
+        controller!!.restart().start().resume()
+        settle()
+    }
+
+    @Test
+    fun resumingAppliesStreetModeToBatchRowsBalanceAndSmallChange() {
+        val fragment = openBatch()
+        val root = fragment.requireView()
+        val vm = fragment.viewModel
+        val ids = vm.batchState.value!!.rows.map { it.id }
+        val address = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+        vm.setBatchRowAddress(ids[0], address, BatchEntrySource.TYPED)
+        vm.setBatchRowAmount(ids[0], 40_000L)
+        vm.setBatchRowAmount(ids[1], 30_000L)
+        settle()
+
+        fun publishChecks() {
+            live<BatchBalanceCheck?>(vm, "_balanceCheck").value = BatchBalanceCheck(
+                inputsSats = 72_000L,
+                paymentsSats = 70_000L,
+                changeSats = 800L,
+                feeSats = 1_200L,
+            )
+            live<SmallChangeOffer?>(vm, "_smallChangeOffer").value = SmallChangeOffer(
+                changeSats = 800L,
+                thresholdSats = 1_000L,
+                isDust = false,
+                foldedFeeSats = 2_000L,
+                extraFeeOverNoChangeSats = 955L,
+                accepted = false,
+            )
+            settle()
+        }
+        publishChecks()
+
+        val firstAmount = rows(fragment).getChildAt(0).findViewById<TextView>(R.id.batchRowAmount)
+        val secondAmount = rows(fragment).getChildAt(1).findViewById<TextView>(R.id.batchRowAmount)
+        val firstFiat = rows(fragment).getChildAt(0).findViewById<TextView>(R.id.batchRowFiat)
+        fun text(id: Int) = root.findViewById<TextView>(id).text.toString()
+
+        val amountBefore = firstAmount.text.toString()
+        val secondBefore = secondAmount.text.toString()
+        assertEquals("Payments: 0.00070000 BTC", text(R.id.balanceCheckPaymentsRow))
+        assertEquals("Only 800 sats left as change", text(R.id.smallChangeTitle))
+        val feeBefore = text(R.id.balanceCheckFeeRow)
+        val changeBefore = text(R.id.balanceCheckChangeRow)
+        assertTrue(amountBefore.contains("0.0004"))
+
+        // The focused amount must be masked as well.
+        firstAmount.requestFocus()
+        assertTrue(firstAmount.hasFocus())
+        stopAndResume { prefs.streetMode = true }
+
+        assertEquals("••••••", firstAmount.text.toString())
+        assertEquals("••••••", secondAmount.text.toString())
+        assertEquals("••••••", firstFiat.text.toString())
+        assertTrue(!firstFiat.isEnabled)
+        val mask = com.samourai.sentinel.util.StreetModeDisplay.formatBalance(
+            70_000L, prefs.balanceDisplayMode, true,
+        )
+        assertTrue(!mask.contains("0.0007"))
+        assertEquals("Payments: $mask", text(R.id.balanceCheckPaymentsRow))
+        assertEquals("Change: $mask", text(R.id.balanceCheckChangeRow))
+        assertEquals("Only a little change remains", text(R.id.smallChangeTitle))
+        assertEquals(feeBefore, text(R.id.balanceCheckFeeRow))
+        assertEquals(
+            address,
+            rows(fragment).getChildAt(0).findViewById<TextView>(R.id.batchRowAddress).text.toString(),
+        )
+        assertEquals(listOf(40_000L, 30_000L, null), vm.batchState.value!!.rows.map { it.amountSats })
+
+        stopAndResume { prefs.streetMode = false }
+        assertEquals(amountBefore, firstAmount.text.toString())
+        assertEquals(secondBefore, secondAmount.text.toString())
+        assertTrue(firstFiat.isEnabled)
+        assertEquals("Payments: 0.00070000 BTC", text(R.id.balanceCheckPaymentsRow))
+        assertEquals(changeBefore, text(R.id.balanceCheckChangeRow))
+        assertEquals(feeBefore, text(R.id.balanceCheckFeeRow))
+        assertEquals("Only 800 sats left as change", text(R.id.smallChangeTitle))
+    }
+
+    @Test
+    fun postmixSourceFlagsLegacyAndNestedBatchPayees() {
+        val seed = ByteArray(32) { (it + 11).toByte() }
+        val master = HDKeyDerivation.createMasterPrivateKey(seed)
+        // 2147483646 hardened encodes as 0xFFFFFFFE.
+        val postmix = XPUB.makeXPUB(
+            XPUB.MAGIC_ZPUB,
+            3.toByte(),
+            0,
+            -2,
+            master.chainCode,
+            master.pubKey,
+        )
+        val fragment = openBatch(postmix, count = 3)
+        val vm = fragment.viewModel
+        val ids = vm.batchState.value!!.rows.map { it.id }
+        val legacy = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+        val nested = "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy"
+        val segwit = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+
+        fun awaitRefused(expected: Set<Long>) {
+            val until = System.currentTimeMillis() + 5_000L
+            do {
+                settle()
+                if (vm.batchValidation.value?.postmixRefusedRowIds == expected) return
+                Thread.sleep(10)
+            } while (System.currentTimeMillis() < until)
+            assertEquals(expected, vm.batchValidation.value?.postmixRefusedRowIds)
+        }
+
+        vm.setBatchRowAddress(ids[0], legacy, BatchEntrySource.PASTED)
+        vm.setBatchRowAddress(ids[1], nested, BatchEntrySource.PASTED)
+        vm.setBatchRowAddress(ids[2], segwit, BatchEntrySource.PASTED)
+        ids.forEach { vm.setBatchRowAmount(it, 10_000L) }
+        awaitRefused(setOf(ids[0], ids[1]))
+        settle()
+        for (i in 0..1) {
+            val note = rows(fragment).getChildAt(i).findViewById<TextView>(R.id.batchRowNote)
+            assertEquals(View.VISIBLE, note.visibility)
+            assertEquals(fragment.getString(R.string.send_batch_postmix_refused), note.text.toString())
+        }
+        val segwitNote = rows(fragment).getChildAt(2).findViewById<TextView>(R.id.batchRowNote)
+        assertTrue(segwitNote.text.toString() != fragment.getString(R.string.send_batch_postmix_refused))
+
+        // The same payees from an ordinary account are not a Postmix refusal.
+        val collection = fragment.mCollection!!
+        val ordinary = collection.pubs[0].copy(pubKey = zpub)
+        val ordinaryCollection = collection.copy(pubs = arrayListOf(ordinary))
+        vm.setPublicKey(ordinary, fragment.viewLifecycleOwner, ordinaryCollection)
+        vm.setBatchRowAddress(ids[0], legacy, BatchEntrySource.PASTED)
+        vm.setBatchRowAddress(ids[1], nested, BatchEntrySource.PASTED)
+        ids.forEach { vm.setBatchRowAmount(it, 10_000L) }
+        awaitRefused(emptySet())
+    }
+
+    private fun deliverScan(fragment: SendFragment, request: String, value: String) {
+        fragment.parentFragmentManager.setFragmentResult(
+            request,
+            android.os.Bundle().apply {
+                putString(com.samourai.sentinel.ui.views.codeScanner.CameraFragmentBottomSheet.RESULT_TEXT, value)
+            },
+        )
+        settle()
+    }
+
+    private fun startRowScan(fragment: SendFragment, index: Int) {
+        rows(fragment).getChildAt(index).findViewById<View>(R.id.batchRowScanBtn).performClick()
+        settle()
+        assertEquals(
+            fragment.viewModel.batchState.value!!.rows[index].id,
+            field(fragment, "batchScanTargetRowId").get(fragment),
+        )
+    }
+
+    /** Recreates the activity, so the Send fragment is a new instance restored from saved state. */
+    private fun recreateSend(fragment: SendFragment): SendFragment {
+        val collection = fragment.mCollection!!
+        // Keep the camera out of the restoration; the result is delivered directly.
+        fragment.parentFragmentManager.findFragmentByTag("scan_address")?.let {
+            fragment.parentFragmentManager.beginTransaction().remove(it).commitNow()
+        }
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val callbacks = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityPreCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) {
+                if (activity is SendHostActivity) {
+                    activity.setTheme(R.style.AppThemeV3)
+                    activity.supportFragmentManager.registerFragmentLifecycleCallbacks(
+                        object : androidx.fragment.app.FragmentManager.FragmentLifecycleCallbacks() {
+                            override fun onFragmentPreCreated(
+                                fm: androidx.fragment.app.FragmentManager,
+                                f: androidx.fragment.app.Fragment,
+                                savedInstanceState: android.os.Bundle?,
+                            ) {
+                                if (f is SendFragment) f.mCollection = collection
+                            }
+                        },
+                        false,
+                    )
+                }
+            }
+            override fun onActivityCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) = Unit
+            override fun onActivityStarted(activity: android.app.Activity) = Unit
+            override fun onActivityResumed(activity: android.app.Activity) = Unit
+            override fun onActivityPaused(activity: android.app.Activity) = Unit
+            override fun onActivityStopped(activity: android.app.Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) = Unit
+            override fun onActivityDestroyed(activity: android.app.Activity) = Unit
+        }
+        app.registerActivityLifecycleCallbacks(callbacks)
+        try {
+            controller!!.recreate()
+            settle()
+        } finally {
+            app.unregisterActivityLifecycleCallbacks(callbacks)
+        }
+        val restored = controller!!.get().supportFragmentManager.findFragmentByTag("send") as SendFragment
+        assertTrue("a new Send fragment is restored", restored !== fragment)
+        return restored
+    }
+
+    @Test
+    fun scannedPaymentReturnsToItsOriginalRowAfterRecreation() {
+        var fragment = openBatch()
+        val ids = fragment.viewModel.batchState.value!!.rows.map { it.id }
+        val address = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+        startRowScan(fragment, 1)
+        fragment = recreateSend(fragment)
+        deliverScan(fragment, "send_scan_payment", "bitcoin:$address?amount=0.0002")
+
+        val after = fragment.viewModel.batchState.value!!.rows
+        assertEquals(ids, after.map { it.id })
+        assertEquals(listOf("", address, ""), after.map { it.address })
+        assertEquals(listOf(null, 20_000L, null), after.map { it.amountSats })
+        assertEquals(null, field(fragment, "batchScanTargetRowId").get(fragment))
+
+        val second = "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3"
+        startRowScan(fragment, 2)
+        fragment = recreateSend(fragment)
+        deliverScan(fragment, "send_scan_address", second)
+        assertEquals(
+            listOf("", address, second),
+            fragment.viewModel.batchState.value!!.rows.map { it.address },
+        )
+    }
+
+    @Test
+    fun scanIsDroppedWhenItsTargetRowWasRemoved() {
+        var fragment = openBatch(count = 4)
+        val ids = fragment.viewModel.batchState.value!!.rows.map { it.id }
+        val address = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+
+        startRowScan(fragment, 1)
+        fragment.viewModel.removeBatchPayment(ids[1])
+        settle()
+        fragment = recreateSend(fragment)
+        val before = fragment.viewModel.batchState.value!!.rows
+        deliverScan(fragment, "send_scan_payment", "bitcoin:$address?amount=0.0002")
+        assertEquals(before, fragment.viewModel.batchState.value!!.rows)
+        assertEquals(null, field(fragment, "batchScanTargetRowId").get(fragment))
+
+        startRowScan(fragment, 2)
+        val secondTarget = fragment.viewModel.batchState.value!!.rows[2].id
+        fragment.viewModel.removeBatchPayment(secondTarget)
+        settle()
+        val beforeAddressScan = fragment.viewModel.batchState.value!!.rows
+        deliverScan(fragment, "send_scan_address", address)
+        assertEquals(beforeAddressScan, fragment.viewModel.batchState.value!!.rows)
+
+        // A general toolbar scan still fills the first blank row.
+        val show = SendFragment::class.java.getDeclaredMethod("showScanner", String::class.java, Long::class.javaObjectType)
+        show.isAccessible = true
+        show.invoke(fragment, "send_scan_payment", null)
+        settle()
+        deliverScan(fragment, "send_scan_payment", "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3")
+        assertEquals(
+            "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3",
+            fragment.viewModel.batchState.value!!.rows[0].address,
+        )
+    }
+
+    @Test
+    fun changingBatchRowAmountInvalidatesReviewedSnapshot() {
+        val fragment = openBatch(count = 2)
+        val vm = fragment.viewModel
+        val ids = vm.batchState.value!!.rows.map { it.id }
+        val snapshotClass = Class.forName(SendViewModel::class.java.name + "\$ReviewedPsbt")
+        val ctor = snapshotClass.declaredConstructors.single { !it.isSynthetic }.apply { isAccessible = true }
+        val reviewed = field(vm, "reviewedPsbt")
+        reviewed.set(vm, ctor.newInstance(byteArrayOf(1, 2, 3), emptySet<String>(), "", null, null, null))
+        vm.consumeFreshReview()
+        assertTrue(reviewed.get(vm) != null)
+
+        vm.setBatchRowAmount(ids[1], 12_345L)
+
+        assertEquals(null, reviewed.get(vm))
+        assertEquals(R.string.send_review_edited, vm.freshReview.value)
+        assertEquals(12_345L, vm.batchState.value!!.rows[1].amountSats)
+        assertEquals(null, vm.batchState.value!!.rows[0].amountSats)
     }
 }

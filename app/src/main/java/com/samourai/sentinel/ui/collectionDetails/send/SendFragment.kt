@@ -190,6 +190,29 @@ class SendFragment : Fragment() {
             setBalance(mCollection!!.pubs[findFirstNonAddressPubkey()-1])
         viewModel.refreshUnsyncedPubs()
         super.onResume()
+        val batch = viewModel.batchState.value
+        if (view != null && _fragmentSpendBinding != null && batch?.isBatchMode == true) {
+            refreshingBatchOnResume = true
+            try {
+                renderBatchSendState(batch)
+                renderBalanceCheck(viewModel.balanceCheck.value)
+                renderSmallChangeOffer(viewModel.smallChangeOffer.value)
+            } finally {
+                refreshingBatchOnResume = false
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState?.containsKey(KEY_BATCH_SCAN_TARGET_ROW) == true) {
+            batchScanTargetRowId = savedInstanceState.getLong(KEY_BATCH_SCAN_TARGET_ROW)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        batchScanTargetRowId?.let { outState.putLong(KEY_BATCH_SCAN_TARGET_ROW, it) }
     }
 
     fun setIndexPubSelector(index: Int) {
@@ -697,9 +720,10 @@ class SendFragment : Fragment() {
      * per tag, the same guard the coin picker already uses. isAdded
      * covers the permission dialog outliving the fragment.
      */
-    private fun showScanner(requestKey: String) {
+    private fun showScanner(requestKey: String, targetRowId: Long? = null) {
         if (!isAdded) return
         if (parentFragmentManager.findFragmentByTag(TAG_SCAN) != null) return
+        batchScanTargetRowId = targetRowId
         CameraFragmentBottomSheet.newInstance(requestKey)
             .show(parentFragmentManager, TAG_SCAN)
     }
@@ -2375,11 +2399,16 @@ class SendFragment : Fragment() {
     private var lastRenderedBatchMode = false
     private var renderingBatchRows = false
     private var batchScanTargetRowId: Long? = null
+    private var lastRenderedBatchStreetMode: Boolean? = null
+    private var refreshingBatchOnResume = false
 
     private fun resolveBatchScanTargetRowId(): Long? {
         val state = viewModel.batchState.value ?: return null
         val explicit = batchScanTargetRowId
-        if (explicit != null && state.rows.any { it.id == explicit }) return explicit
+        if (explicit != null) {
+            // Never move a scan to another payment if its target was removed.
+            return explicit.takeIf { id -> state.rows.any { it.id == id } }
+        }
         return state.rows.firstOrNull { it.address.isBlank() }?.id ?: state.rows.lastOrNull()?.id
     }
 
@@ -2712,6 +2741,8 @@ class SendFragment : Fragment() {
             val maxComputed = viewModel.batchMaxComputedSats.value
             val validation = viewModel.batchValidation.value
             val street = prefsUtil.streetMode == true
+            val streetChanged = lastRenderedBatchStreetMode != street
+            lastRenderedBatchStreetMode = street
 
             state.rows.forEachIndexed { idx, row ->
                 val existing = existingById[row.id]
@@ -2843,8 +2874,7 @@ class SendFragment : Fragment() {
                 }
 
                 scanBtn.setOnClickListener {
-                    batchScanTargetRowId = row.id
-                    showScanner(REQUEST_SCAN_PAYMENT)
+                    showScanner(REQUEST_SCAN_PAYMENT, row.id)
                 }
 
                 walletBtn.setOnClickListener {
@@ -2896,7 +2926,10 @@ class SendFragment : Fragment() {
                     effectiveSats != null -> MonetaryUtil.getInstance().getBTCDecimalFormat(effectiveSats)
                     else -> ""
                 }
-                if (!amountEdit.hasFocus() || row.isMax) {
+                val refreshAmountPrivacy =
+                    (street && (streetChanged || refreshingBatchOnResume)) ||
+                    (!street && amountEdit.text?.toString() == "••••••")
+                if (!amountEdit.hasFocus() || row.isMax || refreshAmountPrivacy) {
                     if (amountEdit.text?.toString().orEmpty() != formattedAmount) {
                         amountEdit.setText(formattedAmount)
                     }
@@ -2917,7 +2950,8 @@ class SendFragment : Fragment() {
                             )
                         else -> ""
                     }
-                    if (!fiatEdit.hasFocus() || row.isMax || street) {
+                    if (!fiatEdit.hasFocus() || row.isMax || street ||
+                        fiatEdit.text?.toString() == "••••••") {
                         if (fiatEdit.text?.toString().orEmpty() != fiatText) {
                             fiatEdit.setText(fiatText)
                         }
@@ -3248,6 +3282,7 @@ class SendFragment : Fragment() {
         private const val REQUEST_SCAN_PAYMENT = "send_scan_payment"
         private const val REQUEST_SCAN_ADDRESS = "send_scan_address"
         private const val TAG_SCAN = "scan_address"
+        private const val KEY_BATCH_SCAN_TARGET_ROW = "batch_scan_target_row"
         private const val REQ_CODE_SAVE_PSBT = 1
         private const val REQ_CODE_SAVE_TXT = 2
         // The fee slider's scale: slider value = (sat/vB - 1) * this.

@@ -68,8 +68,14 @@ class DojoSetupFailurePageTest {
     private lateinit var dojoUtil: DojoUtility
     private lateinit var controller: ActivityController<AppCompatActivity>
 
+    private var previousSkipAsyncPayloadRead = false
+
     @Before
     fun setUp() {
+        // The tests supply their own paired or unpaired state. The initial
+        // background read of the empty store must not overwrite it later.
+        previousSkipAsyncPayloadRead = DojoUtility.skipAsyncPayloadRead
+        DojoUtility.skipAsyncPayloadRead = true
         GlobalContext.getOrNull()?.let { stopKoin() }
         val app = ApplicationProvider.getApplicationContext<Application>()
         prefs = PrefsUtil(app)
@@ -100,6 +106,7 @@ class DojoSetupFailurePageTest {
         try {
             activities.closeAll()
         } finally {
+            DojoUtility.skipAsyncPayloadRead = previousSkipAsyncPayloadRead
             GlobalContext.getOrNull()?.let { stopKoin() }
         }
     }

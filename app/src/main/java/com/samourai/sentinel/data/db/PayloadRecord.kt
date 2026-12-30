@@ -677,7 +677,7 @@ class PayloadRecord internal constructor(
             }
             if (!liveOk) return false
             try {
-                if (tempFile.exists()) tempFile.delete()
+                if (tempFile.exists()) io.delete(tempFile)
                 if (backupFile.exists()) {
                     val bakReadableWithKey = try {
                         PayloadCipher.decrypt(backupFile.readText(), key, name)

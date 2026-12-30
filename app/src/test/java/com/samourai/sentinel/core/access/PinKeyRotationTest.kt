@@ -844,7 +844,7 @@ class PinKeyRotationTest {
     }
 
     @Test
-    fun rotationDoesNotCompleteWhileOldKeyBackupRemainsAndRecoversWhenDeletionWorks() {
+    fun rotationCompletesWhileOldKeyBackupRemainsAndLaterUnlockRemovesIt() {
         val store = MemoryPinMaterialStore()
         val sealer = TestKeystoreSealer()
         val marker = MemorySealMarker()
@@ -873,10 +873,18 @@ class PinKeyRotationTest {
 
             blockBackupDelete.set(true)
             val result = PinVault(store, access, sealer, marker).changePin(PIN_A, PIN_B, records, legacyDat)
-            assertTrue("rotation must not report success while old-key .bak remains", result is UnlockResult.Unavailable)
-            assertFalse("pinKeyRotationPending must stay set until .bak is removed", store.pinKeyRotationPending.isNullOrBlank())
+            assertEquals("verified rotation must complete even while old-key .bak remains", UnlockResult.Success, result)
+            assertTrue("pinKeyRotationPending must be cleared", store.pinKeyRotationPending.isNullOrBlank())
+            assertTrue("old-key .bak is kept when the live payload cannot be made durable", bakFile.exists() && bakFile.length() > 0)
+            assertEquals(COLLECTIONS_NEWER, PayloadCipher.decrypt(records[0].file.readText(), access.dataKey!!, records[0].name))
+            try {
+                PayloadCipher.decrypt(records[0].file.readText(), oldDek, records[0].name)
+                fail("old data key still opens collections")
+            } catch (_: AuthTagException) {
+                // expected
+            }
 
-            // Once deletion/sync recovers, unlocking with PIN_B finishes rotation and removes old-key .bak.
+            // Once deletion/sync recovers, a later unlock with PIN_B removes old-key .bak.
             blockBackupDelete.set(false)
             clearAccess()
             val resume = PinVault(store, access, sealer, marker).unlock(PIN_B, records, legacyDat)
@@ -886,6 +894,126 @@ class PinKeyRotationTest {
             assertEquals(COLLECTIONS_NEWER, PayloadCipher.decrypt(records[0].file.readText(), access.dataKey!!, records[0].name))
         } finally {
             oldDek.fill(0)
+        }
+    }
+
+    @Test
+    fun persistentCleanupFailureDoesNotBlockRotationOrUnlock() {
+        val stages = listOf(null, PinVault.RotationStep.BEFORE_PROMOTE_WRAP, PinVault.RotationStep.AFTER_PROMOTE_WRAP)
+        val faults = listOf("directory-sync", "delete")
+        for (fault in faults) {
+            for (interruptAt in stages) {
+                tempDir.listFiles()?.forEach { it.deleteRecursively() }
+                clearAccess()
+                val label = "$fault, interruption: $interruptAt"
+                val store = MemoryPinMaterialStore()
+                val sealer = TestKeystoreSealer()
+                val marker = MemorySealMarker()
+                var failing = false
+                val attemptedDeletes = mutableSetOf<String>()
+                val io = object : NoOpSyncIo() {
+                    override fun syncDirectory(dir: File) {
+                        if (failing && fault == "directory-sync") throw IOException("persistent dir sync failure")
+                    }
+                    override fun delete(file: File): Boolean {
+                        if (!failing) return file.delete()
+                        attemptedDeletes.add(file.name)
+                        if (file.name.endsWith(".bak") || file.name.endsWith(".tmp")) {
+                            if (fault == "delete") return false
+                        }
+                        return file.delete()
+                    }
+                }
+                val records = makeRecords(io)
+                val legacyDat = makeLegacyDat()
+                PinVault(store, access, sealer, marker).enable(PIN_A)
+                val oldDek = access.dataKey!!.copyOf()
+                try {
+                    records[0].writeToFile(COLLECTIONS_PLAIN)
+                    records[0].writeToFile(COLLECTIONS_NEWER)
+                    records[1].writeToFile(DOJO_PLAIN)
+                    val bakFile = File(tempDir, "collections.payload.bak")
+                    val tmpFile = File(tempDir, "collections.payload.tmp")
+                    assertTrue(label, bakFile.exists())
+
+                    if (interruptAt != null) {
+                        PinVault.beforeRotationStepForTest = { step ->
+                            if (step == interruptAt) throw SimulatedProcessDeath()
+                        }
+                        try {
+                            PinVault(store, access, sealer, marker).changePin(PIN_A, PIN_B, records, legacyDat)
+                            fail("$label: expected simulated crash")
+                        } catch (_: SimulatedProcessDeath) {
+                            // expected
+                        } finally {
+                            PinVault.beforeRotationStepForTest = null
+                        }
+                        assertFalse(label, store.pinKeyRotationPending.isNullOrBlank())
+                        clearAccess()
+                    }
+
+                    bakFile.writeText(PayloadCipher.encrypt(COLLECTIONS_PLAIN, oldDek, records[0].name))
+                    tmpFile.writeText(PayloadCipher.encrypt(COLLECTIONS_PLAIN, oldDek, records[0].name))
+                    failing = true
+                    // A fresh rotation consumes .tmp while rewriting, so plant
+                    // a leftover temp file after the rewrite in that case.
+                    if (interruptAt == null) {
+                        PinVault.beforeRotationStepForTest = { step ->
+                            if (step == PinVault.RotationStep.BEFORE_VERIFY_ALL) {
+                                tmpFile.writeText(PayloadCipher.encrypt(COLLECTIONS_PLAIN, oldDek, records[0].name))
+                            }
+                        }
+                    }
+
+                    val vault = PinVault(store, access, sealer, marker)
+                    val result = if (interruptAt == null) {
+                        vault.changePin(PIN_A, PIN_B, records, legacyDat)
+                    } else {
+                        vault.unlock(PIN_B, records, legacyDat)
+                    }
+                    PinVault.beforeRotationStepForTest = null
+                    assertEquals(label, UnlockResult.Success, result)
+                    assertTrue(label, store.pinKeyRotationPending.isNullOrBlank())
+
+                    repeat(2) {
+                        clearAccess()
+                        assertEquals(
+                            label,
+                            UnlockResult.Success,
+                            PinVault(store, access, sealer, marker).unlock(PIN_B, records, legacyDat),
+                        )
+                        assertTrue(label, store.pinKeyRotationPending.isNullOrBlank())
+                        assertEquals(
+                            COLLECTIONS_NEWER,
+                            PayloadCipher.decrypt(records[0].file.readText(), access.dataKey!!, records[0].name),
+                        )
+                        assertEquals(
+                            DOJO_PLAIN,
+                            PayloadCipher.decrypt(records[1].file.readText(), access.dataKey!!, records[1].name),
+                        )
+                    }
+
+                    if (fault != "delete") {
+                        assertTrue("$label: backup remains until cleanup recovers", bakFile.exists() && bakFile.length() > 0)
+                    }
+                    if (fault != "directory-sync") {
+                        assertTrue("$label: temp cleanup uses the IO adapter", tmpFile.name in attemptedDeletes)
+                        assertTrue("$label: backup cleanup uses the IO adapter", bakFile.name in attemptedDeletes)
+                    }
+
+                    failing = false
+                    clearAccess()
+                    assertEquals(
+                        label,
+                        UnlockResult.Success,
+                        PinVault(store, access, sealer, marker).unlock(PIN_B, records, legacyDat),
+                    )
+                    assertFalse("$label: leftover backup removed later", bakFile.exists() && bakFile.length() > 0)
+                    assertFalse("$label: leftover temp removed later", tmpFile.exists())
+                } finally {
+                    oldDek.fill(0)
+                }
+            }
         }
     }
 

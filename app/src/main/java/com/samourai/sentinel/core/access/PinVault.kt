@@ -742,8 +742,8 @@ class PinVault(
                 Timber.w("Leftover copy of %s not removed yet", record.name)
             }
             val activeKey = access.dataKey
-            if (activeKey != null && !record.dropBackupNotReadableWith(activeKey)) {
-                Timber.w("Old-key backup of %s not removed yet", record.name)
+            if (activeKey != null) {
+                dropOldKeyBackupQuietly(record, activeKey)
             }
             return Upgrade.DONE
         }
@@ -1464,10 +1464,8 @@ class PinVault(
                 newDek.fill(0)
                 return RotationOutcome.FailedInFlight
             }
-            if (!records.all { it.dropBackupNotReadableWith(newDek) }) {
-                Timber.w("Old-key backup leftovers could not be removed; keeping pending rotation")
-                newDek.fill(0)
-                return RotationOutcome.FailedInFlight
+            for (record in records) {
+                dropOldKeyBackupQuietly(record, newDek)
             }
 
             beforeRotationStepForTest?.invoke(RotationStep.BEFORE_PROMOTE_WRAP)
@@ -1516,7 +1514,7 @@ class PinVault(
                 }
                 if (alreadyNew) {
                     record.markProtectedQuietly()
-                    record.dropBackupNotReadableWith(newDek)
+                    dropOldKeyBackupQuietly(record, newDek)
                     return true
                 }
             }
@@ -1550,6 +1548,26 @@ class PinVault(
             }
         }
         return false
+    }
+
+    /**
+     * Best-effort cleanup after the live payload has been written under
+     * [key]. A filesystem that cannot sync folders or delete leftovers must
+     * not stop rotation or unlock. Leftovers are kept when the live payload
+     * cannot be made durable, and upgradeOne retries them on later unlocks.
+     */
+    private fun dropOldKeyBackupQuietly(record: PayloadRecord, key: ByteArray) {
+        try {
+            if (!record.dropBackupNotReadableWith(key)) {
+                Timber.w("Old-key backup of %s not removed yet", record.name)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: PayloadLockedException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w("Old-key backup of %s not removed yet: %s", record.name, e.javaClass.simpleName)
+        }
     }
 
     private fun allPayloadsReadableWith(
@@ -1628,8 +1646,13 @@ class PinVault(
                             return@withExclusivePayloadIo false
                         }
                     }
-                    allPayloadsReadableWith(records, legacySentinel, newDek) &&
-                        records.all { it.dropBackupNotReadableWith(newDek) }
+                    val readable = allPayloadsReadableWith(records, legacySentinel, newDek)
+                    if (readable) {
+                        for (record in records) {
+                            dropOldKeyBackupQuietly(record, newDek)
+                        }
+                    }
+                    readable
                 }
                 if (!ok) {
                     newDek.fill(0)

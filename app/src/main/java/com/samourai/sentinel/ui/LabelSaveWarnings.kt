@@ -29,6 +29,7 @@ internal interface LabelRetryTarget {
     val labelRetryActivity: android.app.Activity?
     fun canReopenLabelEditor(): Boolean
     fun reopenLabelEditor(text: String)
+    fun reopenLabelEditor(text: String, retry: LabelSaveWarnings.Token) = reopenLabelEditor(text)
     fun closeLabelRetryEditor()
 }
 
@@ -65,6 +66,7 @@ internal object LabelSaveWarnings {
     private class EditOrder {
         var issued = 0L
         var latest = 0L
+        var editorSequence: Long? = null
     }
 
     private class Warning(
@@ -72,6 +74,7 @@ internal object LabelSaveWarnings {
         var target: WeakReference<LabelRetryTarget>? = null,
         var text: String? = null,
         val network: String? = null,
+        val edit: Token? = null,
     ) {
         fun forgetText() {
             text = null
@@ -104,6 +107,21 @@ internal object LabelSaveWarnings {
         Token(eraseGeneration, lockGeneration, order.issued)
     }
 
+    /** True when a newer result has replaced the edit this retry editor refers to. */
+    fun isStaleRetry(target: LabelRetryTarget, retry: Token): Boolean = synchronized(lock) {
+        if (retry.erase != eraseGeneration) return true
+        retry.sequence != 0L && (editOrders[target]?.latest ?: 0L) > retry.sequence
+    }
+
+    /** Start a save, refusing a retry whose edit has been superseded. */
+    fun saveToken(target: LabelRetryTarget, retry: Token?): Token? = synchronized(lock) {
+        if (retry != null && isStaleRetry(target, retry)) null else token(target)
+    }
+
+    fun retryToken(erase: Long, sequence: Long): Token = synchronized(lock) {
+        Token(erase, lockGeneration, sequence)
+    }
+
     /** Only a result newer than every reported result for this target is accepted. */
     private fun acceptResult(token: Token, target: LabelRetryTarget): Boolean {
         if (token.sequence == 0L) return true
@@ -123,13 +141,14 @@ internal object LabelSaveWarnings {
             if (token.erase != eraseGeneration) return
             if (!acceptResult(token, target)) return
             removeEditsFor(target)
-            val warning = Warning(afterBroadcast = false, network = network)
+            val warning = Warning(afterBroadcast = false, network = network, edit = token)
             if (token.lock == lockGeneration && !isLockedSession()) {
                 warning.target = WeakReference(target)
                 warning.text = text
             }
             pending.addLast(warning)
         }
+        closeStaleEditor(target)
         schedule()
     }
 
@@ -151,7 +170,33 @@ internal object LabelSaveWarnings {
             if (!acceptResult(token, target)) return
             had = removeEditsFor(target)
         }
+        closeStaleEditor(target)
         if (had) schedule()
+    }
+
+    private fun staleEditorOpen(target: LabelRetryTarget): Boolean {
+        val order = editOrders[target] ?: return false
+        val opened = order.editorSequence ?: return false
+        return opened != 0L && order.latest > opened
+    }
+
+    private fun closeStaleEditor(target: LabelRetryTarget) {
+        if (!synchronized(lock) { staleEditorOpen(target) }) return
+        onMain {
+            val close = synchronized(lock) {
+                if (staleEditorOpen(target)) {
+                    editOrders[target]?.editorSequence = null
+                    true
+                } else false
+            }
+            if (close) {
+                try {
+                    target.closeLabelRetryEditor()
+                } catch (e: Exception) {
+                    Timber.d("Label editor could not be closed: %s", e.javaClass.simpleName)
+                }
+            }
+        }
     }
 
     private fun removeEditsFor(target: LabelRetryTarget): Boolean {
@@ -357,7 +402,16 @@ internal object LabelSaveWarnings {
                     dialogs.dismiss()
                     if (target != null && text != null) {
                         trackEditor(target)
-                        target.reopenLabelEditor(text)
+                        val edit = warning.edit
+                        if (edit != null) {
+                            synchronized(lock) {
+                                editOrders.getOrPut(target) { EditOrder() }.editorSequence = edit.sequence
+                            }
+                            target.reopenLabelEditor(text, edit)
+                            closeStaleEditor(target)
+                        } else {
+                            target.reopenLabelEditor(text)
+                        }
                     }
                     if (target != null) schedule()
                 }

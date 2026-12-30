@@ -695,6 +695,86 @@ class LabelSaveWarningTest {
         }
     }
 
+    private fun onBackgroundThread(block: () -> Unit) {
+        var error: Throwable? = null
+        val thread = Thread {
+            try {
+                block()
+            } catch (e: Throwable) {
+                error = e
+            }
+        }
+        thread.start()
+        thread.join()
+        error?.let { throw it }
+    }
+
+    @Test
+    fun savingAnOpenTransactionRetryAfterNewerSuccessKeepsTheNewerLabel() {
+        val sheet = storedTx()
+        val editor = openTxRetry(sheet)
+        val save = editor.requireView().findViewById<View>(R.id.bottomSheetConfirmPositiveBtn)
+        val newer = LabelSaveWarnings.token(sheet)
+
+        onBackgroundThread {
+            runBlocking { labels.setTxLabel(txid, "Newer label") }
+            LabelSaveWarnings.editSaved(newer, sheet)
+        }
+        // Save before the posted close reaches the main thread.
+        save.performClick()
+        settle()
+        assertEquals("Newer label", txRow()?.label)
+        assertTrue(txEditors(sheet).isEmpty())
+    }
+
+    @Test
+    fun newerSuccessClosesAnOpenStaleTransactionRetry() {
+        val sheet = storedTx()
+        openTxRetry(sheet)
+        val newer = LabelSaveWarnings.token(sheet)
+        runBlocking { labels.setTxLabel(txid, "Newer label") }
+        LabelSaveWarnings.editSaved(newer, sheet)
+        settle()
+        assertTrue(txEditors(sheet).isEmpty())
+        assertEquals("Newer label", txRow()?.label)
+    }
+
+    @Test
+    fun savingAnOpenCoinRetryAfterNewerSuccessKeepsTheNewerLabel() {
+        val activity = open()
+        val retry = openCoinRetry(activity)
+        val newer = LabelSaveWarnings.token(activity)
+
+        retry.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        onBackgroundThread {
+            runBlocking { labels.setLabel(txid, 0, "Newer label") }
+            LabelSaveWarnings.editSaved(newer, activity)
+        }
+        settle()
+        assertEquals("Newer label", row()?.label)
+        assertFalse(retry.isShowing)
+    }
+
+    @Test
+    fun newerFailureClosesAnOpenStaleCoinRetry() {
+        val activity = open()
+        val retry = openCoinRetry(activity)
+        val newer = LabelSaveWarnings.token(activity)
+        LabelSaveWarnings.editFailed(newer, activity, "Newer label", labels.currentNetwork())
+        settleShort()
+        assertFalse(retry.isShowing)
+
+        val warning = awaitWarning(editMessage())
+        warning.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        settleShort()
+        val current = ShadowDialog.getLatestDialog() as AlertDialog
+        assertNotSame(retry, current)
+        assertTrue(current.isShowing)
+        assertEquals("Newer label", editText(current).text.toString())
+        current.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        assertEquals("Newer label", awaitRow { it?.label == "Newer label" }?.label)
+    }
+
     private fun appText(id: Int): String =
         ApplicationProvider.getApplicationContext<Application>().getString(id)
     private fun editMessage() = appText(R.string.label_save_failed)

@@ -199,12 +199,25 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet(), com.samourai.sent
         // recreation still saves. An unchanged save does not write.
         childFragmentManager.setFragmentResultListener(REQUEST_KEY_TX_LABEL, viewLifecycleOwner) { _, bundle ->
             val text = bundle.getString(InputBottomSheet.RESULT_INPUT).orEmpty()
+            val warnings = com.samourai.sentinel.ui.LabelSaveWarnings
+            val retry = if (bundle.containsKey(InputBottomSheet.RESULT_RETRY_SEQUENCE)) {
+                warnings.retryToken(
+                    bundle.getLong(InputBottomSheet.RESULT_RETRY_ERASE),
+                    bundle.getLong(InputBottomSheet.RESULT_RETRY_SEQUENCE),
+                )
+            } else null
+            if (retry != null && warnings.isStaleRetry(this@TransactionsDetailsBottomSheet, retry)) {
+                return@setFragmentResultListener
+            }
             if (LabelEdit.isNoOp(text, currentLabel, currentOrigin, currentShown)) return@setFragmentResultListener
             val txid = tx.hash.split("-")[0]
             val network = labelRepository.currentNetwork()
-            val token = com.samourai.sentinel.ui.LabelSaveWarnings.token(this@TransactionsDetailsBottomSheet)
+            val token = warnings.saveToken(this@TransactionsDetailsBottomSheet, retry)
+                ?: return@setFragmentResultListener
             apiScope.launch {
-                val warnings = com.samourai.sentinel.ui.LabelSaveWarnings
+                if (retry != null && warnings.isStaleRetry(this@TransactionsDetailsBottomSheet, retry)) {
+                    return@launch
+                }
                 if (com.samourai.sentinel.ui.trySaveUserLabel { labelRepository.setTxLabel(txid, text) }) {
                     warnings.editSaved(token, this@TransactionsDetailsBottomSheet)
                 } else {
@@ -336,7 +349,15 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet(), com.samourai.sent
             !childFragmentManager.isStateSaved && !childFragmentManager.isDestroyed &&
             childFragmentManager.fragments.none { it is InputBottomSheet && it.isAdded && !it.isRemoving }
 
-    override fun reopenLabelEditor(text: String) {
+    override fun reopenLabelEditor(text: String) = openRetryEditor(text, null)
+
+    override fun reopenLabelEditor(text: String, retry: com.samourai.sentinel.ui.LabelSaveWarnings.Token) =
+        openRetryEditor(text, retry)
+
+    private fun openRetryEditor(
+        text: String,
+        retry: com.samourai.sentinel.ui.LabelSaveWarnings.Token?,
+    ) {
         if (!canReopenLabelEditor()) return
         val editor = InputBottomSheet.newInstance(
             label = "Transaction label",
@@ -345,7 +366,7 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet(), com.samourai.sent
             maxLen = 64,
             requestKey = REQUEST_KEY_TX_LABEL,
         )
-        editor.retainMemoryPrefill(text)
+        editor.retainMemoryPrefill(text, retry)
         if (secure) editor.requireArguments().putBoolean(GenericBottomSheet.ARG_SECURE, true)
         labelRetryEditor = java.lang.ref.WeakReference(editor)
         editor.show(childFragmentManager, editor.tag)

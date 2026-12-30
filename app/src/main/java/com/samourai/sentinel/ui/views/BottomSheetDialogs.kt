@@ -126,10 +126,15 @@ class InputBottomSheet() : GenericBottomSheet() {
 
     /** Retry text from a failed label save. Never written to arguments. */
     private var memoryPrefill: String? = null
+    private var retryEdit: com.samourai.sentinel.ui.LabelSaveWarnings.Token? = null
 
-    internal fun retainMemoryPrefill(text: String) {
+    internal fun retainMemoryPrefill(
+        text: String,
+        retry: com.samourai.sentinel.ui.LabelSaveWarnings.Token? = null,
+    ) {
         requireArguments().putBoolean(ARG_MEMORY_ONLY, true)
         memoryPrefill = text
+        retryEdit = retry
     }
 
     internal fun clearMemoryPrefill() {
@@ -235,7 +240,13 @@ class InputBottomSheet() : GenericBottomSheet() {
             memoryPrefill = null
             parentFragmentManager.setFragmentResult(
                 requestKey,
-                Bundle().apply { putString(RESULT_INPUT, text) }
+                Bundle().apply {
+                    putString(RESULT_INPUT, text)
+                    retryEdit?.let {
+                        putLong(RESULT_RETRY_SEQUENCE, it.sequence)
+                        putLong(RESULT_RETRY_ERASE, it.erase)
+                    }
+                }
             )
             dismiss()
         }
@@ -263,6 +274,8 @@ class InputBottomSheet() : GenericBottomSheet() {
         const val ARG_REQUEST_KEY = "input_bottom_sheet_arg_request_key"
         const val ARG_HELPER_WHEN_BLANK = "input_bottom_sheet_arg_helper_when_blank"
         const val RESULT_INPUT = "input_bottom_sheet_result_input"
+        const val RESULT_RETRY_SEQUENCE = "input_bottom_sheet_result_retry_sequence"
+        const val RESULT_RETRY_ERASE = "input_bottom_sheet_result_retry_erase"
 
         fun newInstance(
             label: String,

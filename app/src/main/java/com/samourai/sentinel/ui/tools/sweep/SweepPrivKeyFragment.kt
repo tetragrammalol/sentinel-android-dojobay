@@ -53,6 +53,7 @@ import com.samourai.sentinel.databinding.ContentCollectionSelectBinding
 import com.samourai.sentinel.databinding.ContentPubkeySelectBinding
 import com.samourai.sentinel.databinding.ContentSweepPreviewBinding
 import com.samourai.sentinel.ui.collectionDetails.send.CustomFeeControl
+import com.samourai.sentinel.ui.collectionDetails.send.DestinationSwapStatus
 import com.samourai.sentinel.databinding.FragmentBottomsheetViewPagerBinding
 import com.samourai.sentinel.send.SuggestedFee
 import com.samourai.sentinel.ui.SentinelActivity
@@ -856,7 +857,42 @@ class PreviewBottomSheet : GenericBottomSheet() {
         }
 
         binding.sweepBtn.refuseObscuredTouches()
+        binding.sweepSwapActionBtn.setOnClickListener {
+            when (val st = sweepSwapStatus) {
+                is DestinationSwapStatus.AutoSwapped -> {
+                    keptSweepOriginal = true
+                    shownDestination = st.originalAddress
+                    sweepSwapStatus = DestinationSwapStatus.KeptOriginal(
+                        originalAddress = st.originalAddress,
+                        originalCollectionId = st.originalCollectionId,
+                        originalCollectionLabel = st.originalCollectionLabel,
+                        originalChain = st.originalChain,
+                        originalIndex = st.originalIndex,
+                        originalWhirlpool = st.originalWhirlpool,
+                        target = com.samourai.sentinel.ui.collectionDetails.send.SwapTarget(
+                            collectionId = st.freshCollectionId,
+                            collectionLabel = st.freshCollectionLabel,
+                            pub = selectedPubKey ?: return@setOnClickListener,
+                            start = 0,
+                            historyKeys = emptyList(),
+                        ),
+                        reason = st.reason,
+                    )
+                }
+                is DestinationSwapStatus.KeptOriginal -> {
+                    keptSweepOriginal = false
+                    val p = selectedPubKey ?: return@setOnClickListener
+                    checkSweepDestinationAsync(p, st.originalAddress)
+                    return@setOnClickListener
+                }
+                else -> return@setOnClickListener
+            }
+            binding.receiveAddress.text = ZebraStripedAddress.stripe(requireContext(), shownDestination.orEmpty())
+            renderSweepSwapCard()
+        }
         binding.sweepBtn.setOnClickListener {
+            // Freeze the destination exactly as the preview shows it now.
+            frozenDestination = shownDestination
             apiScope.launch {
                 // #477 (leg 4): verify every claimed utxo against the chain
                 // before any tx is built or signed. broadcastTx() itself is
@@ -1018,7 +1054,7 @@ class PreviewBottomSheet : GenericBottomSheet() {
         var transaction: Transaction? = null
         try {
             val pub = selectedPubKey ?: return null
-            val receiveAddress = getAddress(pub)
+            val receiveAddress = frozenDestination ?: shownDestination ?: getAddress(pub)
             val rbfOptin = false //PrefsUtil.getInstance(context).getValue(PrefsUtil.RBF_OPT_IN, false)
             val blockHeight = SentinelState.blockHeight?.height ?: -1L
             val totalValue = UnspentOutput.sumValue(utxoList)
@@ -1074,6 +1110,95 @@ class PreviewBottomSheet : GenericBottomSheet() {
                 .makeTransaction(receivers, outpoints, bipFormatSupplier, rbfOptin, SentinelState.getNetworkParam(), blockHeight)
         }
          */
+    }
+
+    /** The destination the preview currently shows (original, or the fresh one after a swap). */
+    private var shownDestination: String? = null
+    /** Set when Sweep is tapped: the destination shown at that moment, used to build the transaction. */
+    private var frozenDestination: String? = null
+    private var sweepSwapStatus: DestinationSwapStatus = DestinationSwapStatus.Unchanged
+    private var keptSweepOriginal = false
+    private var sweepCheckedOriginal: String? = null
+    private var sweepCheckedPubKey: String? = null
+    private var sweepCheckJob: Job? = null
+
+    private val collectionRepository: CollectionRepository by KoinJavaComponent.inject(CollectionRepository::class.java)
+    private val txDao: com.samourai.sentinel.data.db.dao.TxDao by KoinJavaComponent.inject(
+        com.samourai.sentinel.data.db.dao.TxDao::class.java
+    )
+    private val labelRepository: com.samourai.sentinel.data.repository.LabelRepository by KoinJavaComponent.inject(
+        com.samourai.sentinel.data.repository.LabelRepository::class.java
+    )
+
+    private fun checkSweepDestinationAsync(pub: PubKeyModel, original: String) {
+        sweepCheckJob?.cancel()
+        sweepCheckJob = lifecycleScope.launch {
+            val params = SentinelState.getNetworkParam() ?: return@launch
+            val check = withContext(Dispatchers.Default) {
+                val collections = collectionRepository.collectionsSnapshot().toList()
+                val testnet = SentinelState.isTestNet()
+                val network = com.samourai.sentinel.ui.collectionDetails.send.RecentlyPaidOwnAddresses.networkName(testnet)
+                checkSweepDestination(
+                    originalAddress = original,
+                    selectedPub = pub,
+                    collections = collections,
+                    params = params,
+                    activeIsTestnet = testnet,
+                    historyOf = { c, p -> txDao.getAllForPub(c, p).flatMap { tx -> tx.out }.mapNotNull { it.addr }.toSet() },
+                    labelled = labelRepository.labelledAddrRefs(),
+                    isRecentlyPaid = {
+                        com.samourai.sentinel.ui.collectionDetails.send.RecentlyPaidOwnAddresses.containsAddress(network, it, params)
+                    },
+                    keptOriginal = keptSweepOriginal,
+                    syncStateOf = { com.samourai.sentinel.ui.collectionDetails.send.currentFreshnessState(it) },
+                    lastSyncOf = { com.samourai.sentinel.ui.collectionDetails.send.lastGoodSyncOf(it) },
+                )
+            }
+            if (_binding == null || shownDestination == null) return@launch
+            if (frozenDestination != null) return@launch
+            if (getAddress(pub) != original) return@launch
+            sweepSwapStatus = check.status
+            shownDestination = check.destinationAddress
+            binding.receiveAddress.text = ZebraStripedAddress.stripe(requireContext(), check.destinationAddress)
+            renderSweepSwapCard()
+        }
+    }
+
+    private fun renderSweepSwapCard() {
+        val b = _binding ?: return
+        val model = com.samourai.sentinel.ui.collectionDetails.send.buildDestinationSwapCardModel(sweepSwapStatus)
+        if (model == null) {
+            b.sweepSwapCard.visibility = View.GONE
+            return
+        }
+        val ctx = b.root.context
+        b.sweepSwapTitle.text = model.title
+        b.sweepSwapBody.text = model.body
+        val hasOrig = model.originalCaption != null && model.originalAddress != null
+        b.sweepSwapOriginalCaption.visibility = if (hasOrig) View.VISIBLE else View.GONE
+        b.sweepSwapOriginal.visibility = if (hasOrig) View.VISIBLE else View.GONE
+        if (hasOrig) {
+            b.sweepSwapOriginalCaption.text = model.originalCaption
+            b.sweepSwapOriginal.text = ZebraStripedAddress.stripe(ctx, model.originalAddress!!)
+        }
+        val hasFresh = model.freshCaption != null && model.freshAddress != null
+        b.sweepSwapFreshCaption.visibility = if (hasFresh) View.VISIBLE else View.GONE
+        b.sweepSwapFresh.visibility = if (hasFresh) View.VISIBLE else View.GONE
+        if (hasFresh) {
+            b.sweepSwapFreshCaption.text = model.freshCaption
+            b.sweepSwapFresh.text = ZebraStripedAddress.stripe(ctx, model.freshAddress!!)
+        }
+        b.sweepSwapNote.text = model.extraNote.orEmpty()
+        b.sweepSwapNote.visibility = if (model.extraNote.isNullOrBlank()) View.GONE else View.VISIBLE
+        b.sweepSwapSyncNote.visibility = View.GONE
+        b.sweepSwapKeepBtn.visibility = View.GONE
+        if (model.actionLabel != null) {
+            b.sweepSwapActionBtn.text = model.actionLabel
+            b.sweepSwapActionBtn.visibility = View.VISIBLE
+        } else {
+            b.sweepSwapActionBtn.visibility = View.GONE
+        }
+        b.sweepSwapCard.visibility = View.VISIBLE
     }
 
     fun getAddress(pubKey: PubKeyModel): String {
@@ -1147,9 +1272,25 @@ class PreviewBottomSheet : GenericBottomSheet() {
         // plain: that is transient input validated by PrivKeyReader,
         // never a compare-by-eye rendering. The collection/pubkey line
         // stays plain too (labels, not an address).
-        binding.receiveAddress.text = ZebraStripedAddress.stripe(
-            requireContext(), getAddress(pub)
-        )
+        val original = getAddress(pub)
+        // A redraw of the same preview (for example on resume) keeps the
+        // user's choice and any destination frozen by the Sweep tap.
+        if (sweepCheckedOriginal != original || sweepCheckedPubKey != pub.pubKey) {
+            sweepCheckedOriginal = original
+            sweepCheckedPubKey = pub.pubKey
+            keptSweepOriginal = false
+            shownDestination = original
+            frozenDestination = null
+            sweepSwapStatus = DestinationSwapStatus.Unchanged
+            binding.receiveAddress.text = ZebraStripedAddress.stripe(requireContext(), original)
+            renderSweepSwapCard()
+            checkSweepDestinationAsync(pub, original)
+        } else {
+            binding.receiveAddress.text = ZebraStripedAddress.stripe(
+                requireContext(), frozenDestination ?: shownDestination ?: original
+            )
+            renderSweepSwapCard()
+        }
         binding.collectionAndPubkey.text = "${collection.collectionLabel}, ${pub.label}"
         binding.fromAddress.text = ZebraStripedAddress.stripe(
             requireContext(), utxos[0].addr
@@ -1455,7 +1596,7 @@ class PreviewBottomSheet : GenericBottomSheet() {
         destinationScriptCache?.let { (cachedFor, script) ->
             if (cachedFor === pub) return script
         }
-        val script = SweepFee.destinationScript(getAddress(pub))
+        val script = SweepFee.destinationScript(shownDestination ?: getAddress(pub))
         destinationScriptCache = pub to script
         return script
     }

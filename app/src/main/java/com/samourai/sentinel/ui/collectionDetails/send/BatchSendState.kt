@@ -32,6 +32,14 @@ internal data class BatchRowSwapInfo(
     val originalCollectionName: String?,
     val reason: BatchSwapReason,
     val canReenterToKeep: Boolean = true,
+    /** Chain of the original address: 0 receive, 1 change, null for a single watched address. */
+    val originalChain: Int? = 0,
+    /** Whirlpool account the original address belongs to, if any (the fresh one is always Deposit). */
+    val originalWhirlpool: WhirlpoolAccount? = null,
+    /** Collection holding the fresh address; differs from the original's only for Whirlpool origins. */
+    val freshCollectionName: String? = null,
+    /** True when the original came from a scanned BIP21 payment request. */
+    val fromBip21Request: Boolean = false,
 )
 
 internal data class BatchPaymentRow(
@@ -76,6 +84,18 @@ internal data class BatchPaymentRow(
     val freshnessUnconfirmed: String? = null,
     /** Optional transient note shown after restoring a removed row onto a new fresh address. */
     val restoreNote: String? = null,
+    /**
+     * Set when this row was restored from a draft that had already been
+     * auto-swapped: the very first original address, so a later swap while
+     * away still offers "Keep original address" for what the user entered.
+     */
+    val restoredSwapOrigin: BatchRowSwapInfo? = null,
+    /** True when this row's address came from a scanned BIP21 payment request. */
+    val fromBip21Request: Boolean = false,
+    /** The swap a kept row came from, so "Use fresh address" can show the same card again. */
+    val keptSwapInfo: BatchRowSwapInfo? = null,
+    /** Warning-only verdict from the shared rule (single address, no Deposit, no fresh address, several collections). */
+    val batchWarning: DestinationSwapStatus.WarningOnly? = null,
 ) {
     /** Display name: user label when non-blank, otherwise "Payment N" by 1-based compose order. */
     fun displayName(oneBasedIndex: Int): String =
@@ -359,6 +379,7 @@ internal object BatchReducer {
                     ownVerified = true,
                     swapInfo = null,
                     keptUsedAddress = swap.originalAddress,
+                    keptSwapInfo = swap,
                     keptViaReentry = true,
                     handEditPausedAutoSwap = false,
                     invalidAddress = false,
@@ -443,6 +464,10 @@ internal object BatchReducer {
         reason: BatchSwapReason,
         sameCollectionAsFrom: Boolean = false,
         farAheadWarning: Boolean = false,
+        originalChain: Int? = 0,
+        originalWhirlpool: WhirlpoolAccount? = null,
+        originalCollectionId: String? = null,
+        originalCollectionName: String? = null,
     ): BatchSendState {
         val nextRows = state.rows.map { row ->
             if (row.id != rowId) return@map row
@@ -450,7 +475,8 @@ internal object BatchReducer {
             if (row.keptUsedAddress != null && row.keptUsedAddress.equals(row.address, ignoreCase = true)) {
                 return@map row
             }
-            val original = row.address
+            val origin = row.restoredSwapOrigin
+            val original = origin?.originalAddress ?: row.address
             row.copy(
                 address = freshAddress,
                 ownCollectionId = collectionId,
@@ -462,12 +488,18 @@ internal object BatchReducer {
                 sameCollectionAsFrom = sameCollectionAsFrom,
                 swapInfo = BatchRowSwapInfo(
                     originalAddress = original,
-                    originalIndex = originalIndex,
-                    originalCollectionId = collectionId,
-                    originalCollectionName = collectionName,
-                    reason = reason,
-                    canReenterToKeep = reason == BatchSwapReason.USED,
+                    originalIndex = origin?.originalIndex ?: originalIndex,
+                    originalCollectionId = origin?.originalCollectionId ?: originalCollectionId ?: collectionId,
+                    originalCollectionName = origin?.originalCollectionName ?: originalCollectionName ?: collectionName,
+                    reason = if (origin != null && reason == BatchSwapReason.RESTORED_TAKEN) origin.reason else reason,
+                    canReenterToKeep = reason == BatchSwapReason.USED || reason == BatchSwapReason.RESTORED_TAKEN,
+                    originalChain = origin?.originalChain ?: originalChain,
+                    originalWhirlpool = origin?.originalWhirlpool ?: originalWhirlpool,
+                    freshCollectionName = collectionName,
+                    fromBip21Request = origin?.fromBip21Request ?: row.fromBip21Request,
                 ),
+                restoredSwapOrigin = null,
+                keptSwapInfo = null,
                 keptUsedAddress = null,
                 keptViaReentry = false,
                 invalidAddress = false,
@@ -496,6 +528,7 @@ internal object BatchReducer {
                 ownVerified = true,
                 swapInfo = null,
                 keptUsedAddress = swap.originalAddress,
+                keptSwapInfo = swap,
                 keptViaReentry = false,
                 farAheadWarning = false,
                 restoreNote = null,
@@ -523,8 +556,9 @@ internal object BatchReducer {
                 ownReceiveIndex = freshIndex,
                 ownDerivationPath = freshDerivationPath,
                 ownVerified = true,
-                swapInfo = null,
+                swapInfo = row.keptSwapInfo ?: row.swapInfo,
                 keptUsedAddress = null,
+                keptSwapInfo = null,
                 keptViaReentry = false,
                 farAheadWarning = farAheadWarning,
                 restoreNote = null,

@@ -255,18 +255,12 @@ class ReusedAddressSwapTest {
         )
     }
 
-    /** Type [address] into To the way the screen does, and wait for the warm scan's card. */
-    private fun paste(vm: SendViewModel, address: String, expectCard: Boolean = true): SendViewModel.ReuseCard? {
+    /** Type [address] into To the way the screen does, and wait for the auto-swap or warning status. */
+    private fun pasteStatus(vm: SendViewModel, address: String, expectStatus: Boolean = true): DestinationSwapStatus {
         vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
         vm.setDestinationAddress(address)
-        if (expectCard) waitUntil { vm.reusedAddress.value != null } else waitFor(600)
-        return vm.reusedAddress.value
-    }
-
-    /** The swap button: commits the fresh address the card shows. */
-    private fun swap(vm: SendViewModel) {
-        val card = vm.reusedAddress.value!!
-        vm.swapToFreshOwnAddress(card.freshAddress!!, card.freshIndex!!)
+        if (expectStatus) waitUntil { vm.destinationSwapStatus.value != DestinationSwapStatus.Unchanged } else waitFor(600)
+        return vm.destinationSwapStatus.value ?: DestinationSwapStatus.Unchanged
     }
 
     /** Pick [spending] as "Desktop" through the picker's door, with its stored last refresh. */
@@ -302,58 +296,49 @@ class ReusedAddressSwapTest {
     }
 
     @Test
-    fun `a pasted address with history raises the card with the previewed fresh address, and the swap lands on it`() {
-        // counter 2: index 2 is in the history, 3 carries a handed-out
-        // label, 4 was just paid by a broadcast; 5 is the first fresh one.
+    fun `a pasted address with history auto-swaps directly to the next fresh address`() {
         val used = spending.receiveAt(0)
         seedHistory(used, spending.receiveAt(2))
         runBlocking { labels.setAddrLabel(spending.receiveAt(3), "Given to Bob") }
         RecentlyPaidOwnAddresses.recordBroadcast(listOf(scriptOf(spending.receiveAt(4))))
         val vm = sendViewModel()
-        val card = paste(vm, used)!!
-        assertEquals(ReuseReason.RECEIVED_FUNDS, card.verdict.reason)
-        assertEquals(0, card.verdict.chain)
-        assertEquals(0, card.verdict.index)
-        assertEquals("Desktop", card.verdict.collectionLabel)
-        assertEquals(spending.receiveAt(5), card.freshAddress)
-        assertEquals(5, card.freshIndex)
-        assertEquals(FreshnessState.CONFIRMED, card.verdict.freshness)
-
-        swap(vm)
-        waitUntil { vm.destinationWalkIndex() != null }
+        val swapped = pasteStatus(vm, used) as DestinationSwapStatus.AutoSwapped
+        assertEquals(DestinationSwapReason.RECEIVED_FUNDS, swapped.reason)
+        assertEquals(0, swapped.originalChain)
+        assertEquals(0, swapped.originalIndex)
+        assertEquals("Desktop", swapped.originalCollectionLabel)
+        assertEquals(spending.receiveAt(5), swapped.freshAddress)
+        assertEquals(5, swapped.freshIndex)
+        assertEquals(FreshnessState.CONFIRMED, swapped.freshness)
         assertEquals(5, vm.destinationWalkIndex())
-        assertEquals(card.freshAddress, vm.destinationAddress())
+        assertEquals(swapped.freshAddress, vm.destinationAddress())
         assertTrue(vm.lastConfirmedWasSwap())
-        waitFor(300)
-        assertNull("a swapped destination is fresh by construction", vm.reusedAddress.value)
     }
 
     @Test
-    fun `below the counter with no history the card says already handed out`() {
+    fun `below the counter with no history auto-swaps as already shared`() {
         val vm = sendViewModel()
-        val card = paste(vm, spending.receiveAt(1))!!
-        assertEquals(ReuseReason.HANDED_OUT, card.verdict.reason)
-        assertEquals(spending.receiveAt(2), card.freshAddress)
+        val swapped = pasteStatus(vm, spending.receiveAt(1)) as DestinationSwapStatus.AutoSwapped
+        assertEquals(DestinationSwapReason.HANDED_OUT, swapped.reason)
+        assertEquals(spending.receiveAt(2), swapped.freshAddress)
     }
 
     @Test
-    fun `a fresh own address or an outside address raises no card`() {
+    fun `a fresh own address or an outside address leaves status unchanged`() {
         val vm = sendViewModel()
-        assertNull(paste(vm, spending.receiveAt(2), expectCard = false))
-        assertNull(paste(vm, outside, expectCard = false))
+        assertEquals(DestinationSwapStatus.Unchanged, pasteStatus(vm, spending.receiveAt(2), expectStatus = false))
+        assertEquals(DestinationSwapStatus.Unchanged, pasteStatus(vm, outside, expectStatus = false))
     }
 
     @Test
-    fun `a failed last sync keeps the swap available and says so`() {
+    fun `a failed last sync still auto-swaps immediately and records last good sync`() {
         PubSyncHealth.markFailed(spending.pub.pubKey, SyncFailureKind.TRANSPORT)
         try {
             val vm = sendViewModel()
-            val card = paste(vm, spending.receiveAt(0))!!
-            assertEquals(FreshnessState.FAILED, card.verdict.freshness)
-            assertEquals(1_764_000_000_000L, card.verdict.lastGoodSync)
-            assertEquals(spending.receiveAt(2), card.freshAddress)
-            swap(vm)
-            waitUntil { vm.destinationWalkIndex() != null }
+            val swapped = pasteStatus(vm, spending.receiveAt(0)) as DestinationSwapStatus.AutoSwapped
+            assertEquals(FreshnessState.FAILED, swapped.freshness)
+            assertEquals(1_764_000_000_000L, swapped.lastGoodSync)
+            assertEquals(spending.receiveAt(2), swapped.freshAddress)
             assertEquals(2, vm.destinationWalkIndex())
         } finally {
             PubSyncHealth.clear(spending.pub.pubKey)
@@ -361,43 +346,15 @@ class ReusedAddressSwapTest {
     }
 
     @Test
-    fun `the swap also skips a batch's other outputs`() {
-        val vm = sendViewModel()
-        val card = paste(vm, spending.receiveAt(0))!!
-        assertEquals(spending.receiveAt(2), card.freshAddress)
-        // #722: a second output already pays index 2, so the card the batch shows
-        // previews index 3 and the swap must walk past index 2 to land on it
-        @Suppress("UNCHECKED_CAST")
-        (vm.getField("_reusedAddress") as MutableLiveData<SendViewModel.ReuseCard?>).value =
-            SendViewModel.ReuseCard(card.verdict, spending.receiveAt(3), 3, exclude = setOf(spending.receiveAt(2)))
-        vm.swapToFreshOwnAddress(spending.receiveAt(3), 3)
-        waitUntil { vm.destinationWalkIndex() != null }
-        assertEquals(3, vm.destinationWalkIndex())
-    }
-
-    @Test
-    fun `a stale card never swaps once To moved on`() {
-        val vm = sendViewModel()
-        val card = paste(vm, spending.receiveAt(0))!!
-        @Suppress("UNCHECKED_CAST")
-        val live = vm.getField("_reusedAddress") as MutableLiveData<SendViewModel.ReuseCard?>
-        vm.setField("destination", Destination.External(outside))
-        live.value = card
-        vm.swapToFreshOwnAddress(card.freshAddress!!, card.freshIndex!!)
-        waitFor(400)
-        assertNull(vm.destinationWalkIndex())
-        assertEquals(Destination.External(outside), vm.getField("destination"))
-    }
-
-    @Test
-    fun `keeping the address clears the card for good, and the review says it pays a used address`() {
+    fun `keeping the original address switches back and the review says it pays a used address`() {
         val used = spending.receiveAt(0)
         seedHistory(used)
         val vm = sendViewModel()
-        assertNotNull(paste(vm, used))
-        vm.keepUsedAddress()
-        assertNull(vm.reusedAddress.value)
-        assertNull("no second nag for the same address", paste(vm, used, expectCard = false))
+        assertTrue(pasteStatus(vm, used) is DestinationSwapStatus.AutoSwapped)
+        vm.keepOriginalDestination()
+        assertTrue(vm.destinationSwapStatus.value is DestinationSwapStatus.KeptOriginal)
+        assertEquals(used, vm.destinationAddress())
+        assertTrue(pasteStatus(vm, used) is DestinationSwapStatus.KeptOriginal)
         compose(vm, used, "")
         val diagram = build(vm)
         val line = diagram.reusedAddresses.single()
@@ -567,86 +524,50 @@ class ReusedAddressSwapTest {
     fun `an unconfirmed swap says so, and a history page lost in the last sync counts too`() {
         PubSyncHealth.markSynced(spending.pub.pubKey, 1L, incompleteHistory = true)
         val vm = sendViewModel()
-        val card = paste(vm, spending.receiveAt(0))!!
-        assertEquals(FreshnessState.INCOMPLETE, card.verdict.freshness)
-        swap(vm)
-        waitUntil { vm.destinationWalkIndex() != null }
+        val swapped = pasteStatus(vm, spending.receiveAt(0)) as DestinationSwapStatus.AutoSwapped
+        assertEquals(FreshnessState.INCOMPLETE, swapped.freshness)
         assertEquals(FreshnessState.INCOMPLETE, vm.destinationFreshness.value!!.state)
     }
 
     @Test
-    fun `the card re-reads in place when a sync starts and when it finishes`() {
+    fun `the swap status refreshes in place when a sync starts and when it finishes`() {
         PubSyncHealth.clearAll()
         val vm = sendViewModel()
-        val card = paste(vm, spending.receiveAt(0))!!
-        assertEquals(FreshnessState.NOT_SYNCED, card.verdict.freshness)
+        val swapped = pasteStatus(vm, spending.receiveAt(0)) as DestinationSwapStatus.AutoSwapped
+        assertEquals(FreshnessState.NOT_SYNCED, swapped.freshness)
         syncRound(finish = false)
-        waitUntil { vm.reusedAddress.value?.verdict?.freshness == FreshnessState.SYNCING }
-        assertEquals(FreshnessState.SYNCING, vm.reusedAddress.value!!.verdict.freshness)
+        waitUntil { (vm.destinationSwapStatus.value as? DestinationSwapStatus.AutoSwapped)?.freshness == FreshnessState.SYNCING }
+        assertEquals(FreshnessState.SYNCING, (vm.destinationSwapStatus.value as DestinationSwapStatus.AutoSwapped).freshness)
         syncRound(start = false)
-        waitUntil { vm.reusedAddress.value?.verdict?.freshness == FreshnessState.CONFIRMED }
-        val after = vm.reusedAddress.value!!
-        assertEquals(FreshnessState.CONFIRMED, after.verdict.freshness)
-        assertEquals("the preview is walked again against the fresh data", spending.receiveAt(2), after.freshAddress)
+        waitUntil { (vm.destinationSwapStatus.value as? DestinationSwapStatus.AutoSwapped)?.freshness == FreshnessState.CONFIRMED }
+        val after = vm.destinationSwapStatus.value as DestinationSwapStatus.AutoSwapped
+        assertEquals(FreshnessState.CONFIRMED, after.freshness)
+        assertEquals(spending.receiveAt(2), after.freshAddress)
     }
 
     @Test
-    fun `a kept address is not brought back by a sync`() {
+    fun `a kept address stays kept after a sync`() {
         val vm = sendViewModel()
-        assertNotNull(paste(vm, spending.receiveAt(0)))
-        vm.keepUsedAddress()
+        assertTrue(pasteStatus(vm, spending.receiveAt(0)) is DestinationSwapStatus.AutoSwapped)
+        vm.keepOriginalDestination()
         syncRound()
-        assertNull(vm.reusedAddress.value)
+        assertTrue(vm.destinationSwapStatus.value is DestinationSwapStatus.KeptOriginal)
     }
 
-    // --- L1: the swap commits what the card showed ---
-
     @Test
-    fun `a swap whose preview went stale aborts, keeps the typed address, says so and re-previews`() {
+    fun `Use fresh address after Keep original walks to the latest fresh address`() {
         val used = spending.receiveAt(0)
         seedHistory(used)
         val vm = sendViewModel()
-        val card = paste(vm, used)!!
-        assertEquals(2, card.freshIndex)
-        // index 2 is handed out after the card was shown; the card has not re-read yet
+        val first = pasteStatus(vm, used) as DestinationSwapStatus.AutoSwapped
+        assertEquals(2, first.freshIndex)
+        vm.keepOriginalDestination()
+        assertEquals(used, vm.destinationAddress())
         runBlocking { labels.setAddrLabel(spending.receiveAt(2), "Given to Bob") }
-        vm.swapToFreshOwnAddress(card.freshAddress!!, card.freshIndex!!)
-        waitUntil { vm.reusedAddress.value?.freshIndex == 3 }
-        assertEquals("To keeps the typed address", Destination.External(used), vm.getField("destination"))
-        assertNull("nothing was walked into To", vm.destinationWalkIndex())
-        assertEquals(R.string.send_reuse_swap_changed, vm.destinationNotice.value)
-        assertEquals("the card re-previews the new address", spending.receiveAt(3), vm.reusedAddress.value?.freshAddress)
-        // the next tap commits what the card now shows
-        swap(vm)
-        waitUntil { vm.destinationWalkIndex() != null }
+        vm.useFreshAfterKeepDestination()
+        waitUntil { (vm.destinationSwapStatus.value as? DestinationSwapStatus.AutoSwapped)?.freshIndex == 3 }
         assertEquals(3, vm.destinationWalkIndex())
         assertEquals(spending.receiveAt(3), vm.destinationAddress())
-    }
-
-    @Test
-    fun `a swap that carries an address other than the card's aborts without walking`() {
-        val used = spending.receiveAt(0)
-        seedHistory(used)
-        val vm = sendViewModel()
-        val card = paste(vm, used)!!
-        vm.swapToFreshOwnAddress(spending.receiveAt(7), 7)
-        waitFor(400)
-        assertEquals(Destination.External(used), vm.getField("destination"))
-        assertNull(vm.destinationWalkIndex())
-        assertEquals(R.string.send_reuse_swap_changed, vm.destinationNotice.value)
-        assertEquals("the card is still the same preview", card.freshAddress, vm.reusedAddress.value?.freshAddress)
-    }
-
-    @Test
-    fun `a swap that carries the right address at the wrong index aborts`() {
-        val used = spending.receiveAt(0)
-        seedHistory(used)
-        val vm = sendViewModel()
-        val card = paste(vm, used)!!
-        vm.swapToFreshOwnAddress(card.freshAddress!!, card.freshIndex!! + 1)
-        waitFor(400)
-        assertEquals(Destination.External(used), vm.getField("destination"))
-        assertNull(vm.destinationWalkIndex())
     }
 
     // --- L2: stale-card guard, pre-walk freshness ---
@@ -714,10 +635,10 @@ class ReusedAddressSwapTest {
         val vm = sendViewModel()
         vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_765_500_000_000L)) }
         vm.setDestinationAddress(spending.receiveAt(0))
-        waitUntil { vm.reusedAddress.value != null }
-        val card = vm.reusedAddress.value!!
-        assertEquals(FreshnessState.INCOMPLETE, card.verdict.freshness)
-        assertEquals(1_764_000_000_000L, card.verdict.lastGoodSync)
+        waitUntil { vm.destinationSwapStatus.value is DestinationSwapStatus.AutoSwapped }
+        val card = vm.destinationSwapStatus.value as DestinationSwapStatus.AutoSwapped
+        assertEquals(FreshnessState.INCOMPLETE, card.freshness)
+        assertEquals(1_764_000_000_000L, card.lastGoodSync)
     }
 
     // --- I7: two Send screens do not land on one fresh address ---
@@ -783,44 +704,16 @@ class ReusedAddressSwapTest {
     // --- L3: a swap that cannot land leaves the typed address alone ---
 
     @Test
-    fun `a swap whose walk cannot be re-derived keeps the typed address and re-previews`() {
+    fun `when walk cannot verify or finds no fresh address, To keeps the typed address with WarningOnly`() {
         val used = spending.receiveAt(0)
         seedHistory(used)
         val vm = sendViewModel()
-        val card = paste(vm, used)!!
-        val typed = Destination.External(used)
         vm.walkAddressVerified = { _, _, _ -> false }
-        vm.swapToFreshOwnAddress(card.freshAddress!!, card.freshIndex!!)
-        waitUntil { vm.destinationNotice.value == R.string.send_destination_unverified }
-        waitUntil { vm.reusedAddress.value?.freshAddress != null }
-        assertEquals("To keeps the typed address", typed, vm.getField("destination"))
-        assertNull("nothing was walked into To", vm.destinationWalkIndex())
-        assertEquals(used, vm.reusedAddress.value?.verdict?.address)
-        assertEquals("the card still previews a fresh address", card.freshAddress, vm.reusedAddress.value?.freshAddress)
-    }
-
-    @Test
-    fun `a swap that finds no fresh address keeps the typed address and shows no swap`() {
-        val used = spending.receiveAt(0)
-        seedHistory(used)
-        val vm = sendViewModel()
-        val card = paste(vm, used)!!
-        assertNotNull(card.freshAddress)
-        // every remaining receive index is now handed out, so the walk has nowhere to go
-        runBlocking {
-            for (index in 0 until RECEIVE_WALK_CEILING + 8) {
-                labels.setAddrLabel(spending.receiveAt(index), "handed-$index")
-            }
-        }
-        vm.swapToFreshOwnAddress(card.freshAddress!!, card.freshIndex!!)
-        waitUntil { vm.destinationNotice.value == R.string.send_destination_none_fresh }
-        waitUntil { vm.reusedAddress.value != null && vm.reusedAddress.value?.freshAddress == null }
-        assertEquals("To keeps the typed address", Destination.External(used), vm.getField("destination"))
+        val status = pasteStatus(vm, used)
+        assertTrue(status is DestinationSwapStatus.WarningOnly)
+        assertEquals(DestinationWarningKind.NO_FRESH_ADDRESS, (status as DestinationSwapStatus.WarningOnly).kind)
+        assertEquals(Destination.External(used), vm.getField("destination"))
         assertNull(vm.destinationWalkIndex())
-        val after = vm.reusedAddress.value
-        assertNotNull("the card stays up", after)
-        assertEquals(used, after!!.verdict.address)
-        assertNull("and shows there is no fresh address to swap to", after.freshAddress)
     }
 
     @Test

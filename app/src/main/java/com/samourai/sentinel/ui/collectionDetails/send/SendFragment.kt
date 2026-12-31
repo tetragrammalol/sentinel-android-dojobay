@@ -169,6 +169,7 @@ class SendFragment : Fragment() {
     // picker's fresh address and must not re-file it as a typed
     // (external) destination.
     private var applyingOwnDestination = false
+    private var pendingBip21Address: String? = null
 
     // #713 leg-7: while true, the zebra re-stripe is replaying the To
     // field's own text - neither text watcher may react to it.
@@ -281,6 +282,9 @@ class SendFragment : Fragment() {
                 // #350: the amount can be absent (bech32 fallback, no ?amount=) -
                 // null-safe above. The verdict is on the extracted address.
                 val scannedAddress = FormatsUtilGeneric.getInstance().getBitcoinAddress(decoded)
+                // Edge case 2: remember that this single-send destination came
+                // from a payment request, so the card can say so after a swap.
+                if (!viewModel.isBatchMode()) pendingBip21Address = scannedAddress
                 val satsAmount = FormatsUtilGeneric.getInstance().getBitcoinAmount(decoded)?.toDoubleOrNull() ?: 0.0
                 if (viewModel.isBatchMode()) {
                     val targetRowId = resolveBatchScanTargetRowId()
@@ -1077,7 +1081,13 @@ class SendFragment : Fragment() {
         // fresh Deposit address it already shows. Advisory only.
         viewModel.reusedAddress.observe(viewLifecycleOwner) { card ->
             if (_fragmentSpendBinding == null) return@observe
-            renderReuseCard(fragmentSpendBinding, card)
+            if (viewModel.destinationSwapStatus.value == DestinationSwapStatus.Unchanged) {
+                renderReuseCard(fragmentSpendBinding, card)
+            }
+        }
+        viewModel.destinationSwapStatus.observe(viewLifecycleOwner) { status ->
+            if (_fragmentSpendBinding == null) return@observe
+            renderDestinationSwapCard(fragmentSpendBinding, status, swapCardSyncText(status))
         }
         // #729: one freshness message for a picked or swapped address;
         // it refreshes while a sync runs and clears once the walk is
@@ -1096,6 +1106,19 @@ class SendFragment : Fragment() {
             viewModel.keepUsedAddress()
         }
         fragmentSpendBinding.reusedAddressSwapBtn.setOnClickListener {
+            // The shared auto-swap card has one action: keep the original
+            // after a swap, or go back to a fresh address after keeping it.
+            when (viewModel.destinationSwapStatus.value) {
+                is DestinationSwapStatus.AutoSwapped -> {
+                    viewModel.keepOriginalDestination()
+                    return@setOnClickListener
+                }
+                is DestinationSwapStatus.KeptOriginal -> {
+                    viewModel.useFreshAfterKeepDestination()
+                    return@setOnClickListener
+                }
+                else -> Unit
+            }
             // the address on the card is the address the tap commits
             val shown = viewModel.reusedAddress.value
             val fresh = shown?.freshAddress
@@ -1117,6 +1140,14 @@ class SendFragment : Fragment() {
      * stands; otherwise the advisory of an automatic swap before
      * compose, if there is one.
      */
+    /** The non-blocking freshness note shown inside the shared swap card, if any. */
+    private fun swapCardSyncText(status: DestinationSwapStatus?): String? {
+        val swapped = status as? DestinationSwapStatus.AutoSwapped ?: return null
+        val note = freshnessNoteFor(swapped.freshness, swapped.freshCollectionLabel, swapped.lastGoodSync)
+            ?: return null
+        return freshnessNoteText(requireContext(), note)
+    }
+
     private fun renderDestinationFreshnessNote() {
         val binding = _fragmentSpendBinding ?: return
         val view = binding.destinationFreshnessNote
@@ -1295,7 +1326,9 @@ class SendFragment : Fragment() {
             if (it.toString().isNotEmpty()) {
                 address = it.toString().trim()
                 if (FormatsUtil.isValidBitcoinAddress(address)) {
-                    viewModel.setDestinationAddress(address)
+                    val isBip21 = pendingBip21Address != null && pendingBip21Address == address
+                    pendingBip21Address = null
+                    viewModel.setDestinationAddress(address, fromBip21 = isBip21)
                 } else {
                     Toast.makeText(requireContext(), "Invalid address", Toast.LENGTH_SHORT).show()
                     fragmentSpendBinding.composeBtn.alpha = 0.6f
@@ -2493,6 +2526,9 @@ class SendFragment : Fragment() {
         viewModel.batchValidation.observe(viewLifecycleOwner) { summary ->
             if (_fragmentSpendBinding == null) return@observe
             renderBatchValidation(summary)
+            // Row notes such as the Postmix refusal depend on the validation.
+            val state = viewModel.batchState.value
+            if (state != null && state.isBatchMode) renderBatchSendState(state)
         }
         viewModel.batchMaxComputedSats.observe(viewLifecycleOwner) {
             if (_fragmentSpendBinding == null) return@observe
@@ -3078,6 +3114,7 @@ class SendFragment : Fragment() {
 
                 // Per-row advisory / action buttons
                 val postmixBad = validation?.postmixRefusedRowIds?.contains(row.id) == true
+                itemView.findViewById<View>(R.id.batchRowSwapCard).visibility = View.GONE
                 when {
                     postmixBad -> {
                         rowNote.text = getString(R.string.send_batch_postmix_refused)
@@ -3094,39 +3131,22 @@ class SendFragment : Fragment() {
                         rowNote.visibility = View.VISIBLE
                         actionsRow.visibility = View.GONE
                     }
-                    row.swapInfo != null -> {
-                        rowNote.text = when (row.swapInfo.reason) {
-                            BatchSwapReason.DUPLICATE_OWN -> getString(R.string.send_batch_swapped_duplicate)
-                            else -> getString(R.string.send_batch_swapped_used)
+                    row.swapInfo != null || row.keptUsedAddress != null || row.batchWarning != null ||
+                        row.externalUsedInRecords || row.cannotSwapReason != null -> {
+                        // The shared amber card, the same one single send shows.
+                        rowNote.visibility = View.GONE
+                        actionsRow.visibility = View.GONE
+                        val cardViews = batchRowSwapCardViews(itemView)
+                        renderDestinationSwapCardViews(cardViews, batchRowSwapStatus(row))
+                        cardViews.actionBtn.setOnClickListener {
+                            if (row.swapInfo != null) viewModel.undoBatchRowSwap(row.id)
+                            else if (row.keptUsedAddress != null) viewModel.useFreshAfterKeepForBatchRow(row.id)
                         }
-                        rowNote.visibility = View.VISIBLE
-                        actionsRow.visibility = View.VISIBLE
-                        primaryBtn.visibility = View.VISIBLE
-                        primaryBtn.text = getString(R.string.send_batch_undo_keep_original)
-                        primaryBtn.setOnClickListener { viewModel.undoBatchRowSwap(row.id) }
-                        secondaryBtn.visibility = View.GONE
-                    }
-                    row.keptUsedAddress != null -> {
-                        rowNote.text = getString(
-                            if (row.keptViaReentry) R.string.send_batch_kept_reentry
-                            else R.string.send_batch_kept_undo
-                        )
-                        rowNote.visibility = View.VISIBLE
-                        actionsRow.visibility = View.VISIBLE
-                        primaryBtn.visibility = View.VISIBLE
-                        primaryBtn.text = getString(R.string.send_batch_use_fresh)
-                        primaryBtn.setOnClickListener { viewModel.useFreshAfterKeepForBatchRow(row.id) }
-                        secondaryBtn.visibility = View.GONE
-                    }
-                    row.externalUsedInRecords -> {
-                        rowNote.text = getString(R.string.send_batch_external_used)
-                        rowNote.visibility = View.VISIBLE
-                        actionsRow.visibility = View.GONE
-                    }
-                    row.cannotSwapReason != null -> {
-                        rowNote.text = row.cannotSwapReason
-                        rowNote.visibility = View.VISIBLE
-                        actionsRow.visibility = View.GONE
+                        if (batchRowSwapStatus(row) == DestinationSwapStatus.Unchanged && row.cannotSwapReason != null) {
+                            cardViews.root.visibility = View.GONE
+                            rowNote.text = row.cannotSwapReason
+                            rowNote.visibility = View.VISIBLE
+                        }
                     }
                     row.restoreNote != null -> {
                         rowNote.text = row.restoreNote

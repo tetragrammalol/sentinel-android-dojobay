@@ -15,6 +15,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.runBlocking
 import org.junit.Test
 
 /**
@@ -84,7 +85,7 @@ class DestinationAutoSwapTest {
             index = 2,
             account = 0,
         )
-        val status = evaluateDestinationReuse(
+        val status = runBlocking { evaluateDestinationReuse(
             address = usedDepositAddr,
             script = scriptOf(usedDepositAddr),
             matches = listOf(match),
@@ -96,7 +97,7 @@ class DestinationAutoSwapTest {
             isExternalUsed = { false },
             syncStateOf = { FreshnessState.CONFIRMED },
             walkFresh = { _, _ -> FreshWalkOutcome.Found(freshDepositAddr, 12) },
-        )
+        ) }
 
         assertTrue(status is DestinationSwapStatus.AutoSwapped)
         val swapped = status as DestinationSwapStatus.AutoSwapped
@@ -123,7 +124,7 @@ class DestinationAutoSwapTest {
             index = 7,
             account = 0,
         )
-        val status = evaluateDestinationReuse(
+        val status = runBlocking { evaluateDestinationReuse(
             address = handedOutDepositAddr,
             script = scriptOf(handedOutDepositAddr),
             matches = listOf(match),
@@ -135,7 +136,7 @@ class DestinationAutoSwapTest {
             isExternalUsed = { false },
             syncStateOf = { FreshnessState.CONFIRMED },
             walkFresh = { _, _ -> FreshWalkOutcome.Found(freshDepositAddr, 12) },
-        )
+        ) }
 
         val swapped = status as DestinationSwapStatus.AutoSwapped
         assertEquals(DestinationSwapReason.HANDED_OUT, swapped.reason)
@@ -154,7 +155,7 @@ class DestinationAutoSwapTest {
             account = WhirlpoolAccount.POSTMIX.number,
         )
         var walkedPub: String? = null
-        val status = evaluateDestinationReuse(
+        val status = runBlocking { evaluateDestinationReuse(
             address = usedPostmixAddr,
             script = scriptOf(usedPostmixAddr),
             matches = listOf(match),
@@ -169,7 +170,7 @@ class DestinationAutoSwapTest {
                 walkedPub = target.pub.pubKey
                 FreshWalkOutcome.Found(freshDepositAddr, 12)
             },
-        )
+        ) }
 
         // Must walk Deposit, never Postmix!
         assertEquals(depositZpub, walkedPub)
@@ -199,7 +200,7 @@ class DestinationAutoSwapTest {
             index = 1,
             account = WhirlpoolAccount.POSTMIX.number,
         )
-        val status = evaluateDestinationReuse(
+        val status = runBlocking { evaluateDestinationReuse(
             address = usedPostmixAddr,
             script = scriptOf(usedPostmixAddr),
             matches = listOf(match),
@@ -211,7 +212,7 @@ class DestinationAutoSwapTest {
             isExternalUsed = { false },
             syncStateOf = { FreshnessState.CONFIRMED },
             walkFresh = { _, _ -> error("must not walk when no Deposit exists") },
-        )
+        ) }
 
         val warn = status as DestinationSwapStatus.WarningOnly
         assertEquals(DestinationWarningKind.NO_DEPOSIT_ACCOUNT, warn.kind)
@@ -222,7 +223,7 @@ class DestinationAutoSwapTest {
 
     @Test
     fun externalUsedAddressWarnsOnly() {
-        val status = evaluateDestinationReuse(
+        val status = runBlocking { evaluateDestinationReuse(
             address = externalAddr,
             script = scriptOf(externalAddr),
             matches = emptyList(),
@@ -234,7 +235,7 @@ class DestinationAutoSwapTest {
             isExternalUsed = { it == externalAddr },
             syncStateOf = { FreshnessState.CONFIRMED },
             walkFresh = { _, _ -> error("must not walk external address") },
-        )
+        ) }
 
         val warn = status as DestinationSwapStatus.WarningOnly
         assertEquals(DestinationWarningKind.EXTERNAL_USED, warn.kind)
@@ -259,7 +260,7 @@ class DestinationAutoSwapTest {
             freshIndex = 12,
             reason = DestinationSwapReason.RECEIVED_FUNDS,
         )
-        val status = evaluateDestinationReuse(
+        val status = runBlocking { evaluateDestinationReuse(
             address = usedDepositAddr,
             script = scriptOf(usedDepositAddr),
             matches = listOf(
@@ -275,7 +276,7 @@ class DestinationAutoSwapTest {
             walkFresh = { _, _ -> FreshWalkOutcome.Found(freshDepositAddr, 12) },
             previousSwap = previous,
             scriptKeyOf = { ownScriptKey(scriptOf(it)) },
-        )
+        ) }
 
         val kept = status as DestinationSwapStatus.KeptOriginal
         assertTrue(kept.keptViaReentry)
@@ -289,7 +290,7 @@ class DestinationAutoSwapTest {
     @Test
     fun bip21OwnAddressSwapsAndAddsPaymentRequestNote() {
         val match = OwnOutputMatch(savingsCollection.id, "Savings", depositZpub, 0, 2, 0)
-        val status = evaluateDestinationReuse(
+        val status = runBlocking { evaluateDestinationReuse(
             address = usedDepositAddr,
             script = scriptOf(usedDepositAddr),
             matches = listOf(match),
@@ -302,7 +303,7 @@ class DestinationAutoSwapTest {
             syncStateOf = { FreshnessState.CONFIRMED },
             walkFresh = { _, _ -> FreshWalkOutcome.Found(freshDepositAddr, 12) },
             fromBip21Request = true,
-        )
+        ) }
 
         val swapped = status as DestinationSwapStatus.AutoSwapped
         assertTrue(swapped.fromBip21Request)
@@ -324,7 +325,7 @@ class DestinationAutoSwapTest {
             OwnOutputMatch(savingsCollection.id, "Savings", depositZpub, 0, 2, 0),
             OwnOutputMatch(otherCol.id, "Vault", secondDepositZpub, 0, 2, 0),
         )
-        val status = evaluateDestinationReuse(
+        val status = runBlocking { evaluateDestinationReuse(
             address = usedDepositAddr,
             script = scriptOf(usedDepositAddr),
             matches = matches,
@@ -336,7 +337,7 @@ class DestinationAutoSwapTest {
             isExternalUsed = { false },
             syncStateOf = { FreshnessState.CONFIRMED },
             walkFresh = { _, _ -> error("must not guess across distinct collections") },
-        )
+        ) }
 
         val warn = status as DestinationSwapStatus.WarningOnly
         assertEquals(DestinationWarningKind.MULTIPLE_COLLECTIONS, warn.kind)
@@ -348,7 +349,7 @@ class DestinationAutoSwapTest {
     @Test
     fun offlineOrSyncingSwapsImmediatelyAndCarriesNonBlockingFreshness() {
         val match = OwnOutputMatch(savingsCollection.id, "Savings", depositZpub, 0, 2, 0)
-        val status = evaluateDestinationReuse(
+        val status = runBlocking { evaluateDestinationReuse(
             address = usedDepositAddr,
             script = scriptOf(usedDepositAddr),
             matches = listOf(match),
@@ -361,7 +362,7 @@ class DestinationAutoSwapTest {
             syncStateOf = { FreshnessState.SYNCING },
             lastSyncOf = { 1_700_000_000_000L },
             walkFresh = { _, _ -> FreshWalkOutcome.Found(freshDepositAddr, 12) },
-        )
+        ) }
 
         val swapped = status as DestinationSwapStatus.AutoSwapped
         assertEquals(FreshnessState.SYNCING, swapped.freshness)
@@ -378,7 +379,7 @@ class DestinationAutoSwapTest {
             isImportFromWallet = false,
         )
         val match = OwnOutputMatch(singleCol.id, "Cold Addr", externalAddr, null, null, null)
-        val status = evaluateDestinationReuse(
+        val status = runBlocking { evaluateDestinationReuse(
             address = externalAddr,
             script = scriptOf(externalAddr),
             matches = listOf(match),
@@ -390,7 +391,7 @@ class DestinationAutoSwapTest {
             isExternalUsed = { false },
             syncStateOf = { FreshnessState.CONFIRMED },
             walkFresh = { _, _ -> error("cannot walk single address") },
-        )
+        ) }
 
         val warn = status as DestinationSwapStatus.WarningOnly
         assertEquals(DestinationWarningKind.SINGLE_ADDRESS, warn.kind)
@@ -399,7 +400,7 @@ class DestinationAutoSwapTest {
     @Test
     fun exhaustedWalkWarnsOnlyInsteadOfBlocking() {
         val match = OwnOutputMatch(savingsCollection.id, "Savings", depositZpub, 0, 2, 0)
-        val status = evaluateDestinationReuse(
+        val status = runBlocking { evaluateDestinationReuse(
             address = usedDepositAddr,
             script = scriptOf(usedDepositAddr),
             matches = listOf(match),
@@ -411,7 +412,7 @@ class DestinationAutoSwapTest {
             isExternalUsed = { false },
             syncStateOf = { FreshnessState.CONFIRMED },
             walkFresh = { _, _ -> FreshWalkOutcome.Unavailable },
-        )
+        ) }
 
         val warn = status as DestinationSwapStatus.WarningOnly
         assertEquals(DestinationWarningKind.NO_FRESH_ADDRESS, warn.kind)
@@ -420,7 +421,7 @@ class DestinationAutoSwapTest {
     @Test
     fun duplicateOwnBatchPaymentSwapsEvenWhenAddressItselfIsUnused() {
         val match = OwnOutputMatch(savingsCollection.id, "Savings", depositZpub, 0, 10, 0)
-        val status = evaluateDestinationReuse(
+        val status = runBlocking { evaluateDestinationReuse(
             address = unusedDepositAddr,
             script = scriptOf(unusedDepositAddr),
             matches = listOf(match),
@@ -436,7 +437,7 @@ class DestinationAutoSwapTest {
                 FreshWalkOutcome.Found(freshDepositAddr, 12)
             },
             duplicateOfOtherPayment = true,
-        )
+        ) }
 
         val swapped = status as DestinationSwapStatus.AutoSwapped
         assertEquals(DestinationSwapReason.DUPLICATE_OWN, swapped.reason)

@@ -208,3 +208,226 @@ private fun ensureReuseAnnounceDetachCancel(root: View) {
     root.addOnAttachStateChangeListener(listener)
     root.setTag(R.id.reuse_announce_detach_listener, listener)
 }
+
+
+/**
+ * Binds [DestinationSwapStatus] onto the shared amber card in Send
+ * (reusing the existing reusedAddressCard views with one right-aligned
+ * action button: "Keep original address" or "Use fresh address").
+ */
+internal fun renderDestinationSwapCard(
+    binding: FragmentSpendBinding,
+    status: DestinationSwapStatus,
+    syncNoteText: String? = null,
+) {
+    val root = binding.reusedAddressCard
+    val model = buildDestinationSwapCardModel(status, syncNoteText)
+    if (model == null) {
+        cancelPendingReuseAnnounceClear(root)
+        dropReuseLiveRegion(root)
+        root.visibility = View.GONE
+        return
+    }
+    val ctx = root.context
+    val appearing = root.visibility != View.VISIBLE
+    if (!appearing && root.accessibilityLiveRegion == View.ACCESSIBILITY_LIVE_REGION_POLITE) {
+        // A refresh in place (for example the sync note changing) must not be
+        // spoken again: the appearance was already announced, so the card
+        // stops being a live region before its children change.
+        cancelPendingReuseAnnounceClear(root)
+        dropReuseLiveRegion(root)
+    }
+    binding.reusedAddressTitle.text = model.title
+    binding.reusedAddressBody.text = model.body
+
+    val hasOrig = model.originalCaption != null && model.originalAddress != null
+    binding.reusedAddressUsedCaption.visibility = if (hasOrig) View.VISIBLE else View.GONE
+    binding.reusedAddressUsed.visibility = if (hasOrig) View.VISIBLE else View.GONE
+    if (hasOrig) {
+        binding.reusedAddressUsedCaption.text = model.originalCaption
+        binding.reusedAddressUsed.text = ZebraStripedAddress.stripe(ctx, model.originalAddress!!)
+    }
+
+    val hasFresh = model.freshCaption != null && model.freshAddress != null
+    binding.reusedAddressFreshCaption.visibility = if (hasFresh) View.VISIBLE else View.GONE
+    binding.reusedAddressFresh.visibility = if (hasFresh) View.VISIBLE else View.GONE
+    if (hasFresh) {
+        binding.reusedAddressFreshCaption.text = model.freshCaption
+        binding.reusedAddressFresh.text = ZebraStripedAddress.stripe(ctx, model.freshAddress!!)
+    }
+
+    binding.reusedAddressNote.text = model.extraNote.orEmpty()
+    binding.reusedAddressNote.visibility = if (model.extraNote.isNullOrBlank()) View.GONE else View.VISIBLE
+
+    binding.reusedAddressSyncNote.text = model.syncNote.orEmpty()
+    binding.reusedAddressSyncNote.visibility = if (model.syncNote.isNullOrBlank()) View.GONE else View.VISIBLE
+
+    // One right-aligned action button ("Keep original address" or "Use fresh address").
+    binding.reusedAddressKeepBtn.visibility = View.GONE
+    if (model.actionLabel != null) {
+        binding.reusedAddressSwapBtn.text = model.actionLabel
+        binding.reusedAddressSwapBtn.visibility = View.VISIBLE
+    } else {
+        binding.reusedAddressSwapBtn.visibility = View.GONE
+    }
+
+    root.visibility = View.VISIBLE
+    if (appearing) {
+        cancelPendingReuseAnnounceClear(root)
+        root.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        root.contentDescription = model.title + ". " + model.body
+        scheduleReuseAnnounceClear(root)
+    }
+}
+
+
+/** Views of one shared amber card, whether it sits under To or inside a batch row. */
+internal class DestinationSwapCardViews(
+    val root: View,
+    val title: android.widget.TextView,
+    val body: android.widget.TextView,
+    val originalCaption: android.widget.TextView,
+    val original: android.widget.TextView,
+    val freshCaption: android.widget.TextView,
+    val fresh: android.widget.TextView,
+    val note: android.widget.TextView,
+    val syncNote: android.widget.TextView,
+    val keepBtn: View,
+    val actionBtn: android.widget.TextView,
+)
+
+internal fun FragmentSpendBinding.destinationSwapCardViews() = DestinationSwapCardViews(
+    root = reusedAddressCard,
+    title = reusedAddressTitle,
+    body = reusedAddressBody,
+    originalCaption = reusedAddressUsedCaption,
+    original = reusedAddressUsed,
+    freshCaption = reusedAddressFreshCaption,
+    fresh = reusedAddressFresh,
+    note = reusedAddressNote,
+    syncNote = reusedAddressSyncNote,
+    keepBtn = reusedAddressKeepBtn,
+    actionBtn = reusedAddressSwapBtn,
+)
+
+internal fun batchRowSwapCardViews(itemView: View) = DestinationSwapCardViews(
+    root = itemView.findViewById(R.id.batchRowSwapCard),
+    title = itemView.findViewById(R.id.batchRowSwapTitle),
+    body = itemView.findViewById(R.id.batchRowSwapBody),
+    originalCaption = itemView.findViewById(R.id.batchRowSwapOriginalCaption),
+    original = itemView.findViewById(R.id.batchRowSwapOriginal),
+    freshCaption = itemView.findViewById(R.id.batchRowSwapFreshCaption),
+    fresh = itemView.findViewById(R.id.batchRowSwapFresh),
+    note = itemView.findViewById(R.id.batchRowSwapNote),
+    syncNote = itemView.findViewById(R.id.batchRowSwapSyncNote),
+    keepBtn = itemView.findViewById(R.id.batchRowSwapKeepBtn),
+    actionBtn = itemView.findViewById(R.id.batchRowSwapActionBtn),
+)
+
+/** Paints [status] onto any copy of the shared amber card. */
+internal fun renderDestinationSwapCardViews(
+    views: DestinationSwapCardViews,
+    status: DestinationSwapStatus,
+    syncNoteText: String? = null,
+) {
+    val root = views.root
+    val model = buildDestinationSwapCardModel(status, syncNoteText)
+    if (model == null) {
+        root.visibility = View.GONE
+        return
+    }
+    val ctx = root.context
+    views.title.text = model.title
+    views.body.text = model.body
+
+    val hasOrig = model.originalCaption != null && model.originalAddress != null
+    views.originalCaption.visibility = if (hasOrig) View.VISIBLE else View.GONE
+    views.original.visibility = if (hasOrig) View.VISIBLE else View.GONE
+    if (hasOrig) {
+        views.originalCaption.text = model.originalCaption
+        views.original.text = ZebraStripedAddress.stripe(ctx, model.originalAddress!!)
+    }
+
+    val hasFresh = model.freshCaption != null && model.freshAddress != null
+    views.freshCaption.visibility = if (hasFresh) View.VISIBLE else View.GONE
+    views.fresh.visibility = if (hasFresh) View.VISIBLE else View.GONE
+    if (hasFresh) {
+        views.freshCaption.text = model.freshCaption
+        views.fresh.text = ZebraStripedAddress.stripe(ctx, model.freshAddress!!)
+    }
+
+    views.note.text = model.extraNote.orEmpty()
+    views.note.visibility = if (model.extraNote.isNullOrBlank()) View.GONE else View.VISIBLE
+
+    views.syncNote.text = model.syncNote.orEmpty()
+    views.syncNote.visibility = if (model.syncNote.isNullOrBlank()) View.GONE else View.VISIBLE
+
+    views.keepBtn.visibility = View.GONE
+    if (model.actionLabel != null) {
+        views.actionBtn.text = model.actionLabel
+        views.actionBtn.visibility = View.VISIBLE
+    } else {
+        views.actionBtn.visibility = View.GONE
+    }
+    root.visibility = View.VISIBLE
+}
+
+/**
+ * The shared card state a batch row is in, derived from the row's own
+ * swap, kept and warning fields.
+ */
+internal fun batchRowSwapStatus(row: BatchPaymentRow): DestinationSwapStatus {
+    val swap = row.swapInfo
+    if (swap != null) {
+        val reason = when (swap.reason) {
+            BatchSwapReason.DUPLICATE_OWN -> DestinationSwapReason.DUPLICATE_OWN
+            BatchSwapReason.RESTORED_TAKEN -> DestinationSwapReason.USED_SINCE_SELECTED
+            BatchSwapReason.USED -> DestinationSwapReason.RECEIVED_FUNDS
+        }
+        return DestinationSwapStatus.AutoSwapped(
+            originalAddress = swap.originalAddress,
+            originalCollectionId = swap.originalCollectionId.orEmpty(),
+            originalCollectionLabel = swap.originalCollectionName.orEmpty(),
+            originalChain = swap.originalChain,
+            originalIndex = swap.originalIndex,
+            originalWhirlpool = swap.originalWhirlpool,
+            freshAddress = row.address,
+            freshCollectionId = row.ownCollectionId.orEmpty(),
+            freshCollectionLabel = swap.freshCollectionName ?: row.ownCollectionName.orEmpty(),
+            freshPubKey = row.ownPubKey.orEmpty(),
+            freshIndex = row.ownReceiveIndex ?: 0,
+            reason = reason,
+            fromBip21Request = swap.fromBip21Request || row.fromBip21Request,
+        )
+    }
+    val kept = row.keptUsedAddress
+    if (kept != null) {
+        val info = row.keptSwapInfo
+        return DestinationSwapStatus.KeptOriginal(
+            originalAddress = kept,
+            originalCollectionId = info?.originalCollectionId ?: row.ownCollectionId.orEmpty(),
+            originalCollectionLabel = info?.originalCollectionName ?: row.ownCollectionName.orEmpty(),
+            originalChain = info?.originalChain,
+            originalIndex = info?.originalIndex ?: row.ownReceiveIndex,
+            originalWhirlpool = info?.originalWhirlpool,
+            target = SwapTarget(
+                collectionId = row.ownCollectionId.orEmpty(),
+                collectionLabel = row.ownCollectionName.orEmpty(),
+                pub = com.samourai.sentinel.data.PubKeyModel(pubKey = row.ownPubKey.orEmpty(), label = "", type = null),
+                start = 0,
+                historyKeys = emptyList(),
+            ).takeIf { row.ownPubKey != null },
+            reason = if (info?.reason == BatchSwapReason.DUPLICATE_OWN) DestinationSwapReason.DUPLICATE_OWN else DestinationSwapReason.RECEIVED_FUNDS,
+            keptViaReentry = row.keptViaReentry,
+            fromBip21Request = row.fromBip21Request,
+        )
+    }
+    row.batchWarning?.let { return it }
+    if (row.externalUsedInRecords) {
+        return DestinationSwapStatus.WarningOnly(
+            address = row.address,
+            kind = DestinationWarningKind.EXTERNAL_USED,
+        )
+    }
+    return DestinationSwapStatus.Unchanged
+}

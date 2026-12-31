@@ -136,7 +136,7 @@ internal sealed interface FreshWalkOutcome {
  *   sync note.
  * - Never returns a blocking error.
  */
-internal fun evaluateDestinationReuse(
+internal suspend fun evaluateDestinationReuse(
     address: String,
     script: ByteArray,
     matches: List<OwnOutputMatch>,
@@ -148,7 +148,7 @@ internal fun evaluateDestinationReuse(
     isExternalUsed: (String) -> Boolean,
     syncStateOf: (pubKeys: Collection<String>) -> FreshnessState,
     lastSyncOf: (pubKeys: Collection<String>) -> Long = { 0L },
-    walkFresh: (target: SwapTarget, exclude: Set<String>) -> FreshWalkOutcome,
+    walkFresh: suspend (target: SwapTarget, exclude: Set<String>) -> FreshWalkOutcome,
     excludedAddresses: Set<String> = emptySet(),
     duplicateOfOtherPayment: Boolean = false,
     usedSinceSelected: Boolean = false,

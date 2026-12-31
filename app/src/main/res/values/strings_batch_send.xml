@@ -13,7 +13,7 @@
     <string name="send_batch_ten_needs_max">10 payments only fit when one uses Max with no change. Remove a payment or turn Max back on.</string>
     <string name="send_batch_removed_snackbar">%1$s removed</string>
     <string name="send_batch_undo">Undo</string>
-    <string name="send_batch_undo_keep_original">Undo, keep original</string>
+    <string name="send_batch_undo_keep_original">Keep original address</string>
     <string name="send_batch_use_fresh">Use fresh address</string>
     <string name="send_batch_merge_payments">Merge payments</string>
     <string name="send_batch_undo_merge">Undo merge</string>

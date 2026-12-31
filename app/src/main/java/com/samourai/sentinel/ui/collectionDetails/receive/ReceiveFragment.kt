@@ -835,6 +835,18 @@ class ReceiveFragment : Fragment() {
             displayedOffer?.let { share() }
             return true
         }
+        if (item.itemId == R.id.collection_details_receive_addresses) {
+            // #649: the display-only receive address browser.
+            if (::collection.isInitialized) {
+                startActivity(
+                    Intent(requireContext(), ReceiveAddressBrowserActivity::class.java).apply {
+                        putExtra(ReceiveAddressBrowserActivity.EXTRA_COLLECTION, collection.id)
+                        selectedPub()?.let { putExtra(ReceiveAddressBrowserActivity.EXTRA_PUB, it.pubKey) }
+                    },
+                )
+            }
+            return true
+        }
         return super.onOptionsItemSelected(item)
     }
 

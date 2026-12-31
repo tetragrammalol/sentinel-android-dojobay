@@ -52,7 +52,8 @@ class SealMarkerTest {
         assertEquals(UnlockResult.Success, PinVault(store, access, keystore, marker).unlock(PIN))
         assertTrue(store.isWrapSealed())
         assertTrue(marker.isSet())
-        assertArrayEquals(dek, access.dataKey)
+        // #818: sealing a previously unsealed wrap rotates the data key.
+        assertFalse(dek.contentEquals(access.dataKey))
 
         // Written back: refused, no data key, and not resealed or rewritten.
         store.pinKeyMaterial = captured

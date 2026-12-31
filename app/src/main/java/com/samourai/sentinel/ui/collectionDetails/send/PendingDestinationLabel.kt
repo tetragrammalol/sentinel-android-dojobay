@@ -97,9 +97,17 @@ internal object PendingDestinationLabel {
         outputScripts: List<ByteArray>,
         scope: CoroutineScope,
         labels: LabelRepository,
+        onFailure: (com.samourai.sentinel.ui.LabelSaveWarnings.Token) -> Unit = {
+            com.samourai.sentinel.ui.LabelSaveWarnings.broadcastLabelFailed(it)
+        },
     ): Job? {
         val entry = claim(outputScripts) ?: return null
-        return scope.launch { write(labels, entry) }
+        val token = com.samourai.sentinel.ui.LabelSaveWarnings.token()
+        return scope.launch {
+            if (!com.samourai.sentinel.ui.trySaveUserLabel { write(labels, entry) }) {
+                onFailure(token)
+            }
+        }
     }
 
     /** Write [entry] through the door its kind uses. */

@@ -638,7 +638,7 @@ class ExplorerWebViewActivity : SentinelActivity() {
         // #789: transaction ids and explorer URLs stay out of clipboard previews.
         val clipData = SensitiveClipboard.sensitivePlainText("", string)
         if (cm != null) {
-            cm.setPrimaryClip(clipData)
+            SensitiveClipboard.copy(this, cm, clipData)
             Toast.makeText(applicationContext, getString(toast), Toast.LENGTH_SHORT).show()
         }
     }

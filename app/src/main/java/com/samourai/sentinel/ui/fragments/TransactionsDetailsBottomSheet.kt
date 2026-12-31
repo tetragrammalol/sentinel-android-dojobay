@@ -1,6 +1,5 @@
 package com.samourai.sentinel.ui.fragments
 
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -30,6 +29,7 @@ import com.samourai.sentinel.ui.collectionDetails.transactions.LabelEdit
 import com.samourai.sentinel.ui.collectionDetails.transactions.TxPerspectiveLabel
 import com.samourai.sentinel.ui.collectionDetails.transactions.TxUtxoLabels
 import com.samourai.sentinel.ui.utils.PrefsUtil
+import com.samourai.sentinel.ui.utils.SensitiveClipboard
 import com.samourai.sentinel.ui.views.GenericBottomSheet
 import com.samourai.sentinel.ui.views.InputBottomSheet
 import com.samourai.sentinel.ui.webview.ExplorerBinding
@@ -583,10 +583,9 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet(), com.samourai.sent
 
     private fun copyToClipBoard(txtView: TextView) {
         val cm = context?.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager?
-        val clipData = ClipData
-                .newPlainText("", (txtView).text)
+        val clipData = SensitiveClipboard.sensitivePlainText("", txtView.text)
         if (cm != null) {
-            cm.setPrimaryClip(clipData)
+            SensitiveClipboard.copy(context, cm, clipData)
             Toast.makeText(context, getString(R.string.copied_to_clipboard), Toast.LENGTH_SHORT).show()
         }
     }

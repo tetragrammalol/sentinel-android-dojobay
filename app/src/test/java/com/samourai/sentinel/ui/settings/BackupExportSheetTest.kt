@@ -255,6 +255,180 @@ class BackupExportSheetTest {
         assertNull(clipboard().primaryClip)
     }
 
+    private fun fillPasswords(sheet: BackupExportBottomSheet, password: String, confirm: String = password) {
+        val root = sheet.requireView()
+        root.findViewById<TextInputEditText>(R.id.backupExportPasswordInput).setText(password)
+        root.findViewById<TextInputEditText>(R.id.backupExportConfirmInput).setText(confirm)
+        idle()
+    }
+
+    private fun sheetSecure(sheet: BackupExportBottomSheet): Boolean {
+        val flags = sheet.requireDialog().window!!.attributes.flags
+        return flags and android.view.WindowManager.LayoutParams.FLAG_SECURE != 0
+    }
+
+    private fun currentSheet(): BackupExportBottomSheet =
+        exportSheet(controller!!.get())!!
+
+    @Test
+    fun disableScreenshotsSecuresTheExportSheetAfterRecreation() {
+        prefs.displaySecure = true
+        val sheet = openExportSheet()
+        assertTrue(sheetSecure(sheet))
+        controller!!.recreate()
+        idle()
+        assertTrue(sheetSecure(currentSheet()))
+    }
+
+    @Test
+    fun hideAsTasksSecuresTheExportSheet() {
+        prefs.hideAsTasks = true
+        assertTrue(sheetSecure(openExportSheet()))
+    }
+
+    @Test
+    fun exportSheetIsNotSecureWhenBothScreenshotSettingsAreOff() {
+        prefs.displaySecure = false
+        prefs.hideAsTasks = false
+        assertFalse(sheetSecure(openExportSheet()))
+    }
+
+    @Test
+    fun passwordFieldsAreNotSavedAndAreEmptyAfterRecreation() {
+        val sheet = openExportSheet()
+        fillPasswords(sheet, "correct horse battery")
+        val password = sheet.requireView().findViewById<TextInputEditText>(R.id.backupExportPasswordInput)
+        val confirm = sheet.requireView().findViewById<TextInputEditText>(R.id.backupExportConfirmInput)
+        assertFalse(password.isSaveEnabled)
+        assertFalse(confirm.isSaveEnabled)
+
+        controller!!.recreate()
+        idle()
+        val restored = currentSheet()
+        assertEquals("", password.text.toString())
+        assertEquals("", confirm.text.toString())
+        assertEquals("", restored.requireView().findViewById<TextInputEditText>(R.id.backupExportPasswordInput).text.toString())
+        assertEquals("", restored.requireView().findViewById<TextInputEditText>(R.id.backupExportConfirmInput).text.toString())
+        assertNull(shadowOf(controller!!.get()).peekNextStartedActivityForResult())
+        assertNull(clipboard().primaryClip)
+
+        // The restored sheet still needs a matching pair before it exports.
+        restored.requireView().findViewById<View>(R.id.backupExportCopyBtn).performClick()
+        idle()
+        assertTrue(restored.isAdded)
+        assertNull(clipboard().primaryClip)
+        fillPasswords(restored, "correct horse battery")
+        restored.requireView().findViewById<View>(R.id.backupExportCopyBtn).performClick()
+        idle()
+        waitUntil("clipboard copy after recreation") { clipboard().primaryClip != null }
+        val (cols, _, _) = ExportImportUtil().decryptSentinel(
+            clipboard().primaryClip!!.getItemAt(0).text.toString(),
+            "correct horse battery"
+        )
+        assertNotNull(cols)
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun confirmedPasswordIsNeverStoredAsAFragmentResult() {
+        val sheet = openExportSheet()
+        val password = "confirmed password stays in memory"
+        fillPasswords(sheet, password)
+        val fm = controller!!.get().supportFragmentManager
+        var delivered = false
+        fm.setFragmentResultListener("backup_export_sheet_request", sheet) { _, _ -> delivered = true }
+        sheet.requireView().findViewById<View>(R.id.backupExportSaveToFileBtn).performClick()
+        assertFalse(delivered)
+        idle()
+        assertFalse(delivered)
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, waitForStartedActivity().intent.action)
+    }
+
+    @Test
+    fun confirmedPasswordIsDroppedWhenSettingsIsStopped() {
+        val sheet = openExportSheet()
+        fillPasswords(sheet, "correct horse battery")
+        controller!!.pause().stop()
+        sheet.requireView().findViewById<View>(R.id.backupExportCopyBtn).performClick()
+        controller!!.restart().start().resume()
+        idle()
+
+        val field = androidx.fragment.app.FragmentManager::class.java.getDeclaredField("mResults")
+        field.isAccessible = true
+        val results = field.get(controller!!.get().supportFragmentManager) as Map<*, *>
+        assertFalse(results.containsKey("backup_export_sheet_request"))
+        assertNull(clipboard().primaryClip)
+        assertNull(shadowOf(controller!!.get()).peekNextStartedActivityForResult())
+        assertTrue(sheet.requireView().findViewById<View>(R.id.backupExportCopyBtn).isEnabled)
+    }
+
+    @Test
+    fun confirmedPasswordArrayIsWipedAfterExportOrRefusal() {
+        openExportSheet()
+        val settings = controller!!.get().supportFragmentManager.fragments
+            .filterIsInstance<MainSettingsFragment>().single()
+
+        val blank = "   ".toCharArray()
+        settings.onBackupExportChosen(blank, false)
+        assertTrue(blank.all { it == '\u0000' })
+
+        val secret = "a long enough password".toCharArray()
+        settings.onBackupExportChosen(secret, false)
+        waitUntil("password wiped") { secret.all { it == '\u0000' } }
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, waitForStartedActivity().intent.action)
+
+        val field = CollectionRepository::class.java.getDeclaredField("isPayloadUsable")
+        field.isAccessible = true
+        field.setBoolean(collections, false)
+        val refused = "another long password".toCharArray()
+        settings.onBackupExportChosen(refused, true)
+        waitUntil("refused password wiped") { refused.all { it == '\u0000' } }
+    }
+
+    @Test
+    fun repeatedTapsAfterAValidSubmissionOpenOnlyOneFilePicker() {
+        val sheet = openExportSheet()
+        val root = sheet.requireView()
+        val save = root.findViewById<View>(R.id.backupExportSaveToFileBtn)
+        val copy = root.findViewById<View>(R.id.backupExportCopyBtn)
+
+        fillPasswords(sheet, "correct horse battery", "different password")
+        save.performClick()
+        assertTrue(save.isEnabled)
+        assertTrue(copy.isEnabled)
+
+        fillPasswords(sheet, "correct horse battery")
+        repeat(3) { save.performClick() }
+        copy.performClick()
+        assertFalse(save.isEnabled)
+        assertFalse(copy.isEnabled)
+        idle()
+        val activity = controller!!.get()
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, waitForStartedActivity().intent.action)
+        shadowOf(activity).nextStartedActivityForResult
+
+        // Give any additional encryption time to finish.
+        val until = System.currentTimeMillis() + 1_500
+        while (System.currentTimeMillis() < until) {
+            idle()
+            Thread.sleep(20)
+        }
+        assertNull(shadowOf(activity).peekNextStartedActivityForResult())
+        assertNull(clipboard().primaryClip)
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun backClosesTheExportSheetWithoutExporting() {
+        val sheet = openExportSheet()
+        fillPasswords(sheet, "correct horse battery")
+        sheet.requireDialog().onBackPressed()
+        idle()
+        assertNull(exportSheet(controller!!.get()))
+        assertNull(shadowOf(controller!!.get()).peekNextStartedActivityForResult())
+        assertNull(clipboard().primaryClip)
+    }
+
     private fun openExportSheet(): BackupExportBottomSheet {
         val built = Robolectric.buildActivity(SettingsActivity::class.java)
         built.get().setTheme(R.style.AppThemeV3)

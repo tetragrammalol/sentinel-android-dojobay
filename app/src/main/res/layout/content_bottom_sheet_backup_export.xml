@@ -32,6 +32,7 @@
 
         <com.google.android.material.textfield.TextInputEditText
             android:id="@+id/backupExportPasswordInput"
+            android:saveEnabled="false"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:imeOptions="actionNext|flagNoPersonalizedLearning"
@@ -56,6 +57,7 @@
 
         <com.google.android.material.textfield.TextInputEditText
             android:id="@+id/backupExportConfirmInput"
+            android:saveEnabled="false"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:imeOptions="actionDone|flagNoPersonalizedLearning"

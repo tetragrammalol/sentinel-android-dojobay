@@ -187,10 +187,6 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
             parentFragmentManager.clearFragmentResult(ExplorerOptionsBottomSheet.REQUEST_KEY)
             onExplorerOptionChosen(bundle)
         }
-        parentFragmentManager.setFragmentResultListener(BackupExportBottomSheet.REQUEST_KEY, this) { _, bundle ->
-            parentFragmentManager.clearFragmentResult(BackupExportBottomSheet.REQUEST_KEY)
-            onBackupExportChosen(bundle)
-        }
     }
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
@@ -1149,17 +1145,20 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
 
     private fun export() {
         if (parentFragmentManager.findFragmentByTag(BackupExportBottomSheet.TAG) != null) return
-        BackupExportBottomSheet.newInstance()
-            .show(parentFragmentManager, BackupExportBottomSheet.TAG)
+        BackupExportBottomSheet.newInstance(
+            secure = screenshotsBlocked(prefsUtil.displaySecure, prefsUtil.hideAsTasks)
+        ).show(parentFragmentManager, BackupExportBottomSheet.TAG)
     }
 
-    /** #789: the export sheet answered with a confirmed password and an exit. */
-    private fun onBackupExportChosen(bundle: Bundle) {
-        val password = bundle.getString(BackupExportBottomSheet.RESULT_PASSWORD).orEmpty()
-        val copyToClipBoard = bundle.getBoolean(BackupExportBottomSheet.RESULT_COPY_TO_CLIPBOARD, false)
-        if (!isAdded) return
+    /** #789: the export sheet answered with a confirmed password and an exit. Takes ownership of [secret]. */
+    internal fun onBackupExportChosen(secret: CharArray, copyToClipBoard: Boolean) {
+        if (!isAdded) {
+            secret.fill('\u0000')
+            return
+        }
         // The sheet already refused these; guard again before any encryption.
-        if (BackupExportPassword.check(password, password) != null) {
+        if (secret.all { it.isWhitespace() }) {
+            secret.fill('\u0000')
             Toast.makeText(
                 context,
                 "Password cannot be empty - backup not created",
@@ -1167,62 +1166,68 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
             ).show()
             return
         }
-        settingsScope.launch {
-            // #289: do not encrypt an empty snapshot when collections
-            // were never loaded.
-            val payloadText = try {
-                withContext(Dispatchers.IO) {
-                    ExportImportUtil().makePayload().toString()
+        val job = settingsScope.launch {
+            try {
+                // #289: do not encrypt an empty snapshot when collections
+                // were never loaded.
+                val payloadText = try {
+                    withContext(Dispatchers.IO) {
+                        ExportImportUtil().makePayload().toString()
+                    }
+                } catch (e: CollectionsNotLoadedException) {
+                    Timber.e(e, "export refused: collections not loaded")
+                    Toast.makeText(
+                        context,
+                        "Backup not created. Unlock the wallet and try again.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
                 }
-            } catch (e: CollectionsNotLoadedException) {
-                Timber.e(e, "export refused: collections not loaded")
-                Toast.makeText(
-                    context,
-                    "Backup not created. Unlock the wallet and try again.",
-                    Toast.LENGTH_LONG
-                ).show()
-                return@launch
-            }
-            // #355: the Argon2id encrypt is the app's longest
-            // wait; both exits below dismiss the overlay.
-            kdfOverlay.show("Encrypting backup\u2026")
-            val payloadEncrypted = try {
-                withContext(Dispatchers.IO) {
-                    ExportImportUtil().encryptBackup(payloadText, password)
+                // #355: the Argon2id encrypt is the app's longest
+                // wait; both exits below dismiss the overlay.
+                kdfOverlay.show("Encrypting backup\u2026")
+                val payloadEncrypted = try {
+                    withContext(Dispatchers.IO) {
+                        ExportImportUtil().encryptBackup(payloadText, String(secret))
+                    }
+                } catch (e: Exception) {
+                    kdfOverlay.dismiss()
+                    Toast.makeText(context, "Could not create backup", Toast.LENGTH_LONG).show()
+                    return@launch
                 }
-            } catch (e: Exception) {
                 kdfOverlay.dismiss()
-                Toast.makeText(context, "Could not create backup", Toast.LENGTH_LONG).show()
-                return@launch
-            }
-            kdfOverlay.dismiss()
-            exportedBackUp = payloadEncrypted
-            if (copyToClipBoard) {
-                val cm = context?.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager?
-                // #789: keep the encrypted backup out of clipboard previews.
-                val clipData = SensitiveClipboard.sensitivePlainText("Sentinel BackUp", payloadEncrypted)
-                if (cm != null) {
-                    cm.setPrimaryClip(clipData)
-                    Toast.makeText(context, getString(R.string.copied_to_clipboard), Toast.LENGTH_SHORT).show()
+                exportedBackUp = payloadEncrypted
+                if (copyToClipBoard) {
+                    val cm = context?.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager?
+                    // #789: keep the encrypted backup out of clipboard previews.
+                    val clipData = SensitiveClipboard.sensitivePlainText("Sentinel BackUp", payloadEncrypted)
+                    if (cm != null) {
+                        SensitiveClipboard.copy(context, cm, clipData)
+                        Toast.makeText(context, getString(R.string.copied_to_clipboard), Toast.LENGTH_SHORT).show()
+                    }
+                    view?.let { it1 -> (activity as SentinelActivity).showFloatingSnackBar(it1, getString(R.string.copied_to_clipboard)) }
+                } else {
+                    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    intent.addCategory(Intent.CATEGORY_OPENABLE)
+                    intent.type = "text/plain"
+                    val current = Calendar.getInstance().time
+                    val formatter = SimpleDateFormat("dd-MM-yyyy", Locale.getDefault())
+                    // #404: the envelope just built carries the
+                    // network when the keychain is unanimous; put
+                    // that word in the file name. Mixed or empty
+                    // wallets keep today's name - the envelope is
+                    // the single verdict, never a second one.
+                    val declaredNetwork = JSONObject(payloadEncrypted).optString("network", "")
+                    val networkWord = if (declaredNetwork.isEmpty()) "" else "_$declaredNetwork"
+                    intent.putExtra(Intent.EXTRA_TITLE, "sentinel_backup${networkWord}_${formatter.format(current)}.txt")
+                    startDocumentPickerForResult(intent, REQ_CODE_WRITE_BACKUP)
                 }
-                view?.let { it1 -> (activity as SentinelActivity).showFloatingSnackBar(it1, getString(R.string.copied_to_clipboard)) }
-            } else {
-                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
-                intent.addCategory(Intent.CATEGORY_OPENABLE)
-                intent.type = "text/plain"
-                val current = Calendar.getInstance().time
-                val formatter = SimpleDateFormat("dd-MM-yyyy", Locale.getDefault())
-                // #404: the envelope just built carries the
-                // network when the keychain is unanimous; put
-                // that word in the file name. Mixed or empty
-                // wallets keep today's name - the envelope is
-                // the single verdict, never a second one.
-                val declaredNetwork = JSONObject(payloadEncrypted).optString("network", "")
-                val networkWord = if (declaredNetwork.isEmpty()) "" else "_$declaredNetwork"
-                intent.putExtra(Intent.EXTRA_TITLE, "sentinel_backup${networkWord}_${formatter.format(current)}.txt")
-                startDocumentPickerForResult(intent, REQ_CODE_WRITE_BACKUP)
-            }
+            } finally {
+                secret.fill('\u0000')
+          }
         }
+        // Also wipes when the fragment is destroyed before the job starts.
+        job.invokeOnCompletion { secret.fill('\u0000') }
     }
 
     /**

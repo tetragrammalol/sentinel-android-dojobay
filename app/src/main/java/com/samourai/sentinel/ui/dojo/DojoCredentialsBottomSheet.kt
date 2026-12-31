@@ -219,7 +219,7 @@ class DojoCredentialsBottomSheet : GenericBottomSheet() {
         val clipboard =
             requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         // #789: pairing payload, API key, and error line stay out of clipboard previews.
-        clipboard.setPrimaryClip(SensitiveClipboard.sensitivePlainText(label, value))
+        SensitiveClipboard.copy(context, clipboard, SensitiveClipboard.sensitivePlainText(label, value))
         Toast.makeText(requireContext(), R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show()
     }
 

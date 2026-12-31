@@ -1074,7 +1074,58 @@ class ReusedAddressSwapTest {
         assertEquals(fresh, result.destinationAddress)
     }
 
+    private fun sweepCheckWith(
+        original: String,
+        selected: PubKeyModel,
+        collections: List<PubKeyCollection>,
+        history: Set<String>,
+    ) = runBlocking {
+        com.samourai.sentinel.ui.tools.sweep.checkSweepDestination(
+            originalAddress = original,
+            selectedPub = selected,
+            collections = collections,
+            params = params,
+            activeIsTestnet = false,
+            historyOf = { _, _ -> history },
+            labelled = emptySet(),
+            isRecentlyPaid = { false },
+            keptOriginal = false,
+            syncStateOf = { FreshnessState.CONFIRMED },
+            lastSyncOf = { 1_764_000_000_000L },
+        )
+    }
+
     @Test
+    fun `a sweep does not claim an address the chosen account does not derive when the scan misses it`() {
+        // An address of another account, which the scan of Desktop cannot find.
+        val foreign = Account(params, seedByte = 77, receive = 2, change = 1).receiveAt(0)
+        val result = sweepCheckWith(foreign, spending.pub, listOf(desktop(lastRefreshed = 1_764_000_000_000L)), setOf(foreign))
+        assertEquals(DestinationSwapStatus.Unchanged, result.status)
+        assertEquals(foreign, result.destinationAddress)
+    }
+
+    @Test
+    fun `a sweep still recognises the chosen account current address when it is used`() {
+        val current = spending.receiveAt(2)
+        seedHistory(current)
+        val result = sweepCheckWith(current, spending.pub, listOf(desktop(lastRefreshed = 1_764_000_000_000L)), setOf(current))
+        val status = result.status as DestinationSwapStatus.AutoSwapped
+        assertEquals(current, status.originalAddress)
+        assertEquals(spending.receiveAt(3), result.destinationAddress)
+    }
+
+    @Test
+    fun `a sweep to a used single watched address keeps it and warns only`() {
+        val watched = spending.receiveAt(0)
+        val watchedPub = PubKeyModel(pubKey = watched, label = "Watched", type = AddressTypes.ADDRESS)
+        val col = PubKeyCollection(collectionLabel = "Watched", id = "watched", pubs = arrayListOf(watchedPub))
+        seedHistory(watched)
+        val result = sweepCheckWith(watched, watchedPub, listOf(col), setOf(watched))
+        val status = result.status as DestinationSwapStatus.WarningOnly
+        assertEquals(DestinationWarningKind.SINGLE_ADDRESS, status.kind)
+        assertEquals(watched, result.destinationAddress)
+    }
+
     fun `a sweep keeps the original used address when the user chose to keep it`() {
         val used = spending.receiveAt(0)
         val result = sweepCheck(used, setOf(used), kept = true)

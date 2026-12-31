@@ -1,5 +1,6 @@
 package com.samourai.sentinel.ui.tools.sweep
 
+import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.ui.collectionDetails.send.DestinationSwapStatus
@@ -11,6 +12,7 @@ import com.samourai.sentinel.ui.collectionDetails.send.derivedReceiveAddress
 import com.samourai.sentinel.ui.collectionDetails.send.evaluateDestinationReuse
 import com.samourai.sentinel.ui.collectionDetails.send.firstFresh
 import com.samourai.sentinel.ui.collectionDetails.send.identifyOwnOutputs
+import com.samourai.sentinel.ui.collectionDetails.send.accountNumberOf
 import com.samourai.sentinel.ui.collectionDetails.send.ownScriptKey
 import com.samourai.sentinel.ui.collectionDetails.send.scriptForAddress
 import org.bitcoinj.core.NetworkParameters
@@ -57,14 +59,13 @@ internal suspend fun checkSweepDestination(
         val key = m.collectionId to m.pubKey
         if (key !in histories) histories[key] = historyOf(m.collectionId, m.pubKey)
     }
-    // The chosen account itself is always a match for its own address, even
-    // when the scan window did not reach it.
+    // When the scan did not find the address, claim it for the chosen account
+    // only if that account really derives it: a single watched address must be
+    // that very address, and an HD account must derive it on its receive chain
+    // at its stored counter (the address Sweep pays). Anything else is not
+    // assumed to be ours, so it is left unchanged.
     val effectiveMatches = matches.ifEmpty {
-        collections.flatMap { c ->
-            c.pubs.filter { it.pubKey == selectedPub.pubKey }.map { p ->
-                OwnOutputMatch(c.id, c.collectionLabel, p.pubKey, 0, selectedPub.account_index, null)
-            }
-        }
+        verifiedSelectedMatch(originalAddress, selectedPub, collections, params)
     }
     val keptKey = if (keptOriginal) ownScriptKey(script) else null
     val status = evaluateDestinationReuse(
@@ -108,4 +109,29 @@ internal suspend fun checkSweepDestination(
     )
     val destination = (status as? DestinationSwapStatus.AutoSwapped)?.freshAddress ?: originalAddress
     return SweepDestinationCheck(originalAddress, destination, status)
+}
+
+/**
+ * The chosen sweep account as an own match for [originalAddress], or an
+ * empty list when the account does not derive that address.
+ */
+private fun verifiedSelectedMatch(
+    originalAddress: String,
+    selectedPub: PubKeyModel,
+    collections: List<PubKeyCollection>,
+    params: NetworkParameters,
+): List<OwnOutputMatch> {
+    val holders = collections.flatMap { c ->
+        c.pubs.filter { it.pubKey == selectedPub.pubKey }.map { c to it }
+    }
+    if (holders.isEmpty()) return emptyList()
+    if (selectedPub.type == AddressTypes.ADDRESS) {
+        if (selectedPub.pubKey.trim() != originalAddress.trim()) return emptyList()
+        return holders.map { (c, p) -> OwnOutputMatch(c.id, c.collectionLabel, p.pubKey, null, null, null) }
+    }
+    val index = selectedPub.account_index
+    val derived = derivedReceiveAddress(selectedPub.pubKey, selectedPub.type, index) ?: return emptyList()
+    if (derived != originalAddress.trim()) return emptyList()
+    val account = accountNumberOf(selectedPub.pubKey)
+    return holders.map { (c, p) -> OwnOutputMatch(c.id, c.collectionLabel, p.pubKey, 0, index, account) }
 }

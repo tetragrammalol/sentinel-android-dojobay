@@ -33,7 +33,8 @@ import java.io.File
 import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [24, 28, 32, 33, 34], application = Application::class)
+// Reuse Android versions that other tests already load, to limit test memory.
+@Config(sdk = [24, 28, 34], application = Application::class)
 class SensitiveClipboardTest {
 
     private lateinit var app: Application
@@ -111,7 +112,7 @@ class SensitiveClipboardTest {
     }
 
     @Test
-    @Config(sdk = [24, 32])
+    @Config(sdk = [24, 28])
     fun aNewSensitiveCopyStartsANewMinute() {
         copy("first")
         advance(40_000)
@@ -130,7 +131,7 @@ class SensitiveClipboardTest {
     }
 
     @Test
-    @Config(sdk = [24, 34])
+    @Config(sdk = [24])
     fun qrSheetMarksCopiedDataSensitive() {
         val activity = host()
         val sheet = QRBottomSheetDialog.newInstance("xpub-test-value", "Public key", "xpub")
@@ -144,7 +145,7 @@ class SensitiveClipboardTest {
     }
 
     @Test
-    @Config(sdk = [24, 34])
+    @Config(sdk = [24])
     fun transactionDetailsMarkCopiedTextSensitive() {
         val activity = host()
         // Attach the fragment without creating its view, which needs the

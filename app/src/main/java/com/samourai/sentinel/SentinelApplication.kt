@@ -92,11 +92,11 @@ class SentinelApplication : Application() {
             // covers every call site at once is the planted Tree.
             Timber.plant(MaskingDebugTree())
         } else {
-            val cacheDir = File(this.applicationContext.cacheDir.toURI())
-            if (!cacheDir.exists()) {
-                cacheDir.mkdir()
+            val logsDir = File(this.applicationContext.cacheDir, "logs")
+            if (!logsDir.exists()) {
+                logsDir.mkdirs()
             }
-            Timber.plant(CrashReportingTree(cacheDir))
+            Timber.plant(CrashReportingTree(logsDir))
         }
         scheduleAutoOriginMigration()
     }
@@ -311,6 +311,8 @@ class SentinelApplication : Application() {
             CoroutineScope(Dispatchers.IO).launch {
                 try {
                     val file = File("${dir}/error_dump.log")
+                    // Android can evict cache subdirectories while the app is running.
+                    dir.mkdirs()
                     if (!file.exists()) {
                         file.createNewFile()
                     }

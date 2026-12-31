@@ -82,8 +82,13 @@ class PinVault(
         }
         val existing = store.pinKeyMaterial
         if (!existing.isNullOrBlank()) {
-            install(pin, openDek(pin, existing))
-            resealIfUnsealed(existing)
+            val opened = openDekWithKek(pin, existing)
+            try {
+                install(pin, opened.dek)
+                resealIfUnsealed(existing, opened)
+            } finally {
+                opened.wipeKek()
+            }
             markIfSealed()
             store.pinEnabled = true
             // The wrap opened. A leftover verifier is no longer the only way in.
@@ -216,8 +221,8 @@ class PinVault(
         }
         val material = store.pinKeyMaterial
         if (!material.isNullOrBlank()) {
-            val dek = try {
-                openDek(pin, material)
+            val opened = try {
+                openDekWithKek(pin, material)
             } catch (e: WrongPinException) {
                 throttle?.recordFailure()
                 return UnlockResult.WrongPin
@@ -233,11 +238,15 @@ class PinVault(
                 Timber.w(e, "Unlock material could not be opened")
                 return UnlockResult.Unavailable(UNAVAILABLE)
             }
-            install(pin, dek)
-            // #791: the wrap opened, so the PIN was right. A later payload
-            // rewrite must not keep the user throttled.
-            throttle?.reset()
-            resealIfUnsealed(material)
+            try {
+                install(pin, opened.dek)
+                // #791: the wrap opened, so the PIN was right. A later payload
+                // rewrite must not keep the user throttled.
+                throttle?.reset()
+                resealIfUnsealed(material, opened)
+            } finally {
+                opened.wipeKek()
+            }
             markIfSealed()
             // #788: the wrap opened. Drop a leftover verifier now. Payload
             // files that still need a rewrite are tried again next unlock.
@@ -501,14 +510,15 @@ class PinVault(
             record.writeForPinRemoval(raw, plain)
         } catch (e: PayloadChangedException) {
             val again = record.readRaw() ?: return
-            record.writeForPinRemoval(again, plainOf(again, key, pin))
+            record.writeForPinRemoval(again, plainOf(again, key, pin, record.name))
         }
     }
 
-    private fun plainOf(raw: String, key: ByteArray?, pin: String?): String = when {
+    private fun plainOf(raw: String, key: ByteArray?, pin: String?, fileName: String): String = when {
         PayloadCipher.isModern(raw) -> PayloadCipher.decrypt(
             raw,
             key ?: throw IllegalStateException("No data key to read the payload"),
+            fileName,
         )
         isLegacyOpenSslPayload(raw) -> AESUtil.decryptSHA256(
             raw,
@@ -551,7 +561,7 @@ class PinVault(
         val reads = ArrayList<Pair<PayloadRecord, Pair<String, String>>>()
         for (record in records) {
             val raw = record.readRaw() ?: continue
-            reads.add(record to (raw to plainOf(raw, access.dataKey, access.pin)))
+            reads.add(record to (raw to plainOf(raw, access.dataKey, access.pin, record.name)))
         }
         val keep = access.dataKey?.copyOf()
         val savedPin = access.pin
@@ -667,13 +677,14 @@ class PinVault(
 
     /**
      * #790: seals an unsealed wrap once the keystore works again, after
-     * [material] has just opened with the PIN. Only the outer layer
-     * changes: salt, KDF parameters and the inner wrap stay as they are,
-     * so no second key derivation runs and the format is unchanged. The
-     * new value is written only after it has been opened again. Any
+     * [material] has just opened with the PIN. Salt, KDF parameters and
+     * the format stay as they are, and the existing KEK is reused, so no
+     * second key derivation runs. A v2 inner wrap is re-encrypted with
+     * sealed=true in its AAD; a v1 inner wrap stays as it is. The new
+     * value is written only after it has been opened again. Any
      * failure leaves the unsealed wrap (still flagged) for the next unlock.
      */
-    private fun resealIfUnsealed(material: String) {
+    private fun resealIfUnsealed(material: String, opened: OpenedWrap) {
         if (!sealer.seals) {
             return
         }
@@ -682,7 +693,26 @@ class PinVault(
             if (json.optBoolean("sealed", false)) {
                 return
             }
-            val inner = decode(json.optString("wrap"))
+            val inner = if (opened.version == WRAP_VERSION_V2) {
+                val aad = pinWrapAad(
+                    version = WRAP_VERSION_V2,
+                    kdf = opened.kdf,
+                    memoryKiB = opened.memoryKiB,
+                    iterations = opened.iterations,
+                    parallelism = opened.parallelism,
+                    sealed = true,
+                )
+                val rewrapped = AesGcm.encrypt(opened.kek, opened.dek, aad)
+                val back = AesGcm.decrypt(opened.kek, rewrapped, aad)
+                try {
+                    check(back.contentEquals(opened.dek)) { "rewrap did not round-trip" }
+                } finally {
+                    back.fill(0)
+                }
+                rewrapped
+            } else {
+                decode(json.optString("wrap"))
+            }
             val sealed = sealer.seal(inner)
             check(sealer.open(sealed).contentEquals(inner)) { "seal did not round-trip" }
             json.put("sealed", true)
@@ -744,20 +774,55 @@ class PinVault(
                 Argon2Kdf.PIN_PARALLELISM,
                 AesGcm.KEY_LEN
             )
-            val inner = AesGcm.encrypt(kek, dek)
-            val sealedWrap = trySeal(inner)
+            val sealedAad = pinWrapAad(
+                version = WRAP_VERSION_V2,
+                kdf = KDF_ARGON2ID,
+                memoryKiB = Argon2Kdf.PIN_MEMORY_KIB,
+                iterations = Argon2Kdf.PIN_ITERATIONS,
+                parallelism = Argon2Kdf.PIN_PARALLELISM,
+                sealed = true,
+            )
+            val sealedWrap = if (sealer.seals) {
+                val innerForSeal = AesGcm.encrypt(kek, dek, sealedAad)
+                val back = AesGcm.decrypt(kek, innerForSeal, sealedAad)
+                try {
+                    check(back.contentEquals(dek)) { "wrap did not round-trip" }
+                } finally {
+                    back.fill(0)
+                }
+                trySeal(innerForSeal)
+            } else {
+                // Log the unavailable reason once via trySeal's warning path.
+                trySeal(ByteArray(0))
+            }
             if (sealedWrap == null && !allowUnsealed) {
                 // #790: keep the sealed wrap already stored.
                 throw SealUnavailableException()
             }
             val sealed = sealedWrap != null
-            val stored = sealedWrap ?: inner
-            val back = AesGcm.decrypt(kek, inner)
-            check(back.contentEquals(dek)) { "wrap did not round-trip" }
-            back.fill(0)
+            val stored = if (sealed) {
+                sealedWrap!!
+            } else {
+                val unsealedAad = pinWrapAad(
+                    version = WRAP_VERSION_V2,
+                    kdf = KDF_ARGON2ID,
+                    memoryKiB = Argon2Kdf.PIN_MEMORY_KIB,
+                    iterations = Argon2Kdf.PIN_ITERATIONS,
+                    parallelism = Argon2Kdf.PIN_PARALLELISM,
+                    sealed = false,
+                )
+                val innerUnsealed = AesGcm.encrypt(kek, dek, unsealedAad)
+                val back = AesGcm.decrypt(kek, innerUnsealed, unsealedAad)
+                try {
+                    check(back.contentEquals(dek)) { "wrap did not round-trip" }
+                } finally {
+                    back.fill(0)
+                }
+                innerUnsealed
+            }
             return JSONObject()
-                .put("v", 1)
-                .put("kdf", "argon2id")
+                .put("v", WRAP_VERSION_V2)
+                .put("kdf", KDF_ARGON2ID)
                 .put("salt", Base64.toBase64String(salt))
                 .put("memoryKiB", Argon2Kdf.PIN_MEMORY_KIB)
                 .put("iterations", Argon2Kdf.PIN_ITERATIONS)
@@ -771,7 +836,31 @@ class PinVault(
         }
     }
 
+    private class OpenedWrap(
+        val dek: ByteArray,
+        val kek: ByteArray,
+        val version: Int,
+        val kdf: String,
+        val memoryKiB: Int,
+        val iterations: Int,
+        val parallelism: Int,
+    ) {
+        fun wipeKek() {
+            kek.fill(0)
+        }
+    }
+
     private fun openDek(pin: String, material: String, ignoreRemovedSeal: Boolean = false): ByteArray {
+        val opened = openDekWithKek(pin, material, ignoreRemovedSeal)
+        opened.wipeKek()
+        return opened.dek
+    }
+
+    private fun openDekWithKek(
+        pin: String,
+        material: String,
+        ignoreRemovedSeal: Boolean = false,
+    ): OpenedWrap {
         val json = try {
             // #555: stored material is untrusted input; SafeJson caps
             // depth and value count before org.json runs.
@@ -779,22 +868,31 @@ class PinVault(
         } catch (e: Exception) {
             throw SealUnavailableException(e)
         }
-        val memoryKiB = json.optInt("memoryKiB", -1)
-        val iterations = json.optInt("iterations", -1)
-        val parallelism = json.optInt("parallelism", -1)
-        if (json.optString("kdf") != "argon2id" ||
-            memoryKiB < 8 * 1024 || memoryKiB > 256 * 1024 ||
-            iterations < 1 || iterations > 8 ||
-            parallelism != 1
+        val version = intField(json, "v")
+        if (version != WRAP_VERSION_V1 && version != WRAP_VERSION_V2) {
+            throw SealUnavailableException()
+        }
+        val kdf = json.opt("kdf") as? String
+        val memoryKiB = intField(json, "memoryKiB") ?: -1
+        val iterations = intField(json, "iterations") ?: -1
+        val parallelism = intField(json, "parallelism") ?: -1
+        // #793 / #609: allow-list check before decoding or KDF allocation.
+        if (kdf != KDF_ARGON2ID ||
+            !Argon2Kdf.isAllowedPinProfile(memoryKiB, iterations, parallelism)
         ) {
             throw SealUnavailableException()
         }
+        val sealed = if (version == WRAP_VERSION_V2) {
+            json.opt("sealed") as? Boolean ?: throw SealUnavailableException()
+        } else {
+            json.optBoolean("sealed", false)
+        }
         val salt = decode(json.optString("salt"))
-        if (salt.size < 16 || salt.size > 64) {
+        if (salt.size < Argon2Kdf.MIN_SALT_LEN || salt.size > Argon2Kdf.MAX_SALT_LEN) {
             throw SealUnavailableException()
         }
         val wrap = decode(json.optString("wrap"))
-        val inner = if (json.optBoolean("sealed", false)) {
+        val inner = if (sealed) {
             if (!sealer.seals) {
                 throw SealUnavailableException()
             }
@@ -824,21 +922,41 @@ class PinVault(
             wrap
         }
         val pinChars = pin.toCharArray()
-        val kek = Argon2Kdf.derive(
-            pinChars,
-            salt,
-            memoryKiB,
-            iterations,
-            parallelism,
-            AesGcm.KEY_LEN
-        )
-        try {
-            return AesGcm.decrypt(kek, inner)
-        } catch (e: AuthTagException) {
-            throw WrongPinException()
+        val kek = try {
+            Argon2Kdf.derive(
+                pinChars,
+                salt,
+                memoryKiB,
+                iterations,
+                parallelism,
+                AesGcm.KEY_LEN
+            )
         } finally {
             pinChars.fill('\u0000')
+        }
+        try {
+            val aad = if (version == WRAP_VERSION_V2) {
+                pinWrapAad(version, kdf, memoryKiB, iterations, parallelism, sealed)
+            } else {
+                null
+            }
+            val dek = AesGcm.decrypt(kek, inner, aad)
+            return OpenedWrap(dek, kek, version, kdf, memoryKiB, iterations, parallelism)
+        } catch (e: AuthTagException) {
             kek.fill(0)
+            throw WrongPinException()
+        } catch (e: Exception) {
+            kek.fill(0)
+            throw e
+        }
+    }
+
+    private fun intField(json: JSONObject, key: String): Int? {
+        if (!json.has(key) || json.isNull(key)) return null
+        return when (val v = json.opt(key)) {
+            is Int -> v
+            is Long -> if (v in Int.MIN_VALUE..Int.MAX_VALUE) v.toInt() else null
+            else -> null
         }
     }
 
@@ -871,7 +989,27 @@ class PinVault(
     }
 
     companion object {
+        internal const val WRAP_VERSION_V1 = 1
+        internal const val WRAP_VERSION_V2 = 2
+        private const val KDF_ARGON2ID = "argon2id"
         private const val SALT_LEN = 16
+
+        internal fun pinWrapAad(
+            version: Int,
+            kdf: String,
+            memoryKiB: Int,
+            iterations: Int,
+            parallelism: Int,
+            sealed: Boolean,
+        ): ByteArray = (
+            "sentinel-pin-wrap\u0000" +
+                "v=$version\u0000" +
+                "kdf=$kdf\u0000" +
+                "m=$memoryKiB\u0000" +
+                "t=$iterations\u0000" +
+                "p=$parallelism\u0000" +
+                "sealed=$sealed"
+            ).toByteArray(Charsets.UTF_8)
         private const val UNAVAILABLE = "Could not open saved unlock data. Try again."
         internal const val SEAL_KEY_LOST =
             "Device keystore lost the key for your saved PIN data. Restore from a backup."

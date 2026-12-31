@@ -1,5 +1,7 @@
 package com.samourai.sentinel.core.access
 
+import kotlin.coroutines.cancellation.CancellationException
+
 import com.samourai.sentinel.ui.utils.PrefsUtil
 
 /**
@@ -165,7 +167,15 @@ class PinAttemptThrottle(
         /** Monotonic milliseconds since boot. Falls back to wall time only off-device. */
         internal fun monotonicNowMs(): Long = try {
             android.os.SystemClock.elapsedRealtime()
-        } catch (t: Throwable) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: VirtualMachineError) {
+            throw e
+        } catch (_: Exception) {
+            System.currentTimeMillis()
+        } catch (_: LinkageError) {
+            System.currentTimeMillis()
+        } catch (_: AssertionError) {
             System.currentTimeMillis()
         }
 
@@ -190,7 +200,15 @@ class PinAttemptThrottle(
                         0,
                     )
                 }
-            } catch (t: Throwable) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: VirtualMachineError) {
+                throw e
+            } catch (_: Exception) {
+                0
+            } catch (_: LinkageError) {
+                0
+            } catch (_: AssertionError) {
                 0
             }
         }

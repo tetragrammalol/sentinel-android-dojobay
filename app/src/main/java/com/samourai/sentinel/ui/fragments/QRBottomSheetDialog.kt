@@ -168,6 +168,7 @@ class QRBottomSheetDialog() : GenericBottomSheet() {
         shareQrButton.setOnClickListener {
             val strFileName = AppUtil.getInstance(requireContext()).receiveQRFilename
             val file = File(strFileName)
+            file.parentFile?.mkdirs()
             if (!file.exists()) {
                 try {
                     file.createNewFile()
@@ -177,10 +178,10 @@ class QRBottomSheetDialog() : GenericBottomSheet() {
             }
 
             try {
-                val fos = FileOutputStream(file);
-                file.setReadable(true, false)
                 val bitmap = (qRImage.drawable as BitmapDrawable).bitmap
-                bitmap.compress(Bitmap.CompressFormat.PNG, 0, fos)
+                FileOutputStream(file).use { fos ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 0, fos)
+                }
                 val intent = Intent()
                 intent.action = Intent.ACTION_SEND
                 intent.type = "image/png"
@@ -190,6 +191,7 @@ class QRBottomSheetDialog() : GenericBottomSheet() {
                             requireContext(),
                             requireContext()
                                     .packageName + ".provider", file))
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 } else {
                     intent.putExtra(Intent.EXTRA_STREAM, Uri.fromFile(file))
                 }

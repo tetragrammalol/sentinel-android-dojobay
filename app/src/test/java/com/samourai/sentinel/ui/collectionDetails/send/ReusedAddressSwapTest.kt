@@ -874,6 +874,214 @@ class ReusedAddressSwapTest {
         }
     }
 
+    // --- restored drafts ---
+
+    private fun seedRepositoryCollections() {
+        val repo = GlobalContext.get().get<CollectionRepository>()
+        val field = CollectionRepository::class.java.getDeclaredField("pubKeyCollections")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val list = field.get(repo) as ArrayList<PubKeyCollection>
+        synchronized(list) {
+            list.clear()
+            list.add(desktop(lastRefreshed = 1_764_000_000_000L))
+        }
+    }
+
+    private fun capture(vm: SendViewModel, label: String = "Studio rent"): SendDraft =
+        vm.captureDraft("desktop", "Desktop", label, DraftFeeChoice.Preset(DraftFeePreset.NORMAL))
+
+    @Test
+    fun `a restored single draft brings back the swap card for an earlier swap`() {
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        seedRepositoryCollections()
+        val vm = sendViewModel()
+        val swapped = pasteStatus(vm, used) as DestinationSwapStatus.AutoSwapped
+        assertEquals(spending.receiveAt(2), swapped.freshAddress)
+        val draft = capture(vm)
+        assertEquals(used, draft.payments.single().swappedFromAddress)
+
+        // Leaving the Send screen releases the addresses it held.
+        viewModels.clear()
+        val restored = sendViewModel()
+        restored.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        restored.restoreDraft(draft)
+        waitUntil { restored.destinationSwapStatus.value is DestinationSwapStatus.AutoSwapped }
+        val card = restored.destinationSwapStatus.value as DestinationSwapStatus.AutoSwapped
+        assertEquals(used, card.originalAddress)
+        assertEquals(spending.receiveAt(2), card.freshAddress)
+        assertEquals(spending.receiveAt(2), restored.destinationAddress())
+    }
+
+    @Test
+    fun `a restored single draft whose fresh address was used while away swaps again and keeps the first original`() {
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        seedRepositoryCollections()
+        val vm = sendViewModel()
+        pasteStatus(vm, used) as DestinationSwapStatus.AutoSwapped
+        val draft = capture(vm)
+
+        // index 2, the fresh address saved with the draft, is used while away
+        seedHistory(spending.receiveAt(2))
+        // Leaving the Send screen releases the addresses it held.
+        viewModels.clear()
+        val restored = sendViewModel()
+        restored.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        restored.restoreDraft(draft)
+        waitUntil {
+            val st = restored.destinationSwapStatus.value as? DestinationSwapStatus.AutoSwapped
+            st != null && st.freshAddress == spending.receiveAt(3)
+        }
+        val card = restored.destinationSwapStatus.value as DestinationSwapStatus.AutoSwapped
+        assertEquals("the first original stays on the card", used, card.originalAddress)
+        assertEquals(spending.receiveAt(3), restored.destinationAddress())
+    }
+
+    @Test
+    fun `a restored single draft keeps a kept original address and shows the kept card`() {
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        seedRepositoryCollections()
+        val vm = sendViewModel()
+        pasteStatus(vm, used) as DestinationSwapStatus.AutoSwapped
+        vm.keepOriginalDestination()
+        val draft = capture(vm)
+        assertEquals(used, draft.payments.single().keptUsedAddress)
+
+        // Leaving the Send screen releases the addresses it held.
+        viewModels.clear()
+        val restored = sendViewModel()
+        restored.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        restored.restoreDraft(draft)
+        waitUntil { restored.destinationSwapStatus.value is DestinationSwapStatus.KeptOriginal }
+        assertEquals(used, restored.destinationAddress())
+    }
+
+    private fun batchDraft(vararg payments: DraftPayment): SendDraft = SendDraft(
+        sourceCollectionId = "desktop",
+        sourceCollectionName = "Desktop",
+        fromPubKey = spending.pub.pubKey,
+        fromPubLabel = "Desktop",
+        isBatchMode = true,
+        payments = payments.toList(),
+        feeChoice = DraftFeeChoice.Preset(DraftFeePreset.NORMAL),
+    )
+
+    @Test
+    fun `a restored batch draft swaps a row whose own address was used while away and keeps its label`() {
+        seedRepositoryCollections()
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        val draft = batchDraft(
+            DraftPayment(address = used, amountSats = 20_000L, label = "Studio rent"),
+            DraftPayment(address = spending.receiveAt(5), amountSats = 30_000L, label = "Savings"),
+        )
+        // Leaving the Send screen releases the addresses it held.
+        viewModels.clear()
+        val restored = sendViewModel()
+        restored.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        restored.restoreDraft(draft)
+        waitUntil { restored.batchState.value?.rows?.firstOrNull()?.swapInfo != null }
+        val rows = restored.batchState.value!!.rows
+        val first = rows[0]
+        assertNotNull("the used row must swap", first.swapInfo)
+        assertEquals(used, first.swapInfo!!.originalAddress)
+        assertTrue("fresh address differs", first.address != used)
+        assertEquals("Studio rent", first.label)
+        assertEquals(20_000L, first.amountSats)
+        assertEquals("Savings", rows[1].label)
+        val status = batchRowSwapStatus(first) as DestinationSwapStatus.AutoSwapped
+        assertEquals(used, status.originalAddress)
+    }
+
+    @Test
+    fun `a restored batch draft brings back the swap card of a row swapped before it was saved`() {
+        seedRepositoryCollections()
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        vm.enterBatchMode()
+        val ids = vm.batchState.value!!.rows.map { it.id }
+        vm.setBatchRowAddress(ids[0], used, BatchEntrySource.PASTED)
+        waitUntil { vm.batchState.value!!.rows[0].swapInfo != null }
+        val fresh = vm.batchState.value!!.rows[0].address
+        assertTrue(fresh != used)
+        val draft = capture(vm)
+        assertTrue(draft.isBatchMode)
+        assertEquals(used, draft.payments[0].swappedFromAddress)
+
+        // Leaving the Send screen releases the addresses it held.
+        viewModels.clear()
+        val restored = sendViewModel()
+        restored.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        restored.restoreDraft(draft)
+        waitUntil { restored.batchState.value?.rows?.firstOrNull()?.swapInfo != null }
+        val row = restored.batchState.value!!.rows[0]
+        assertEquals(fresh, row.address)
+        assertEquals(used, row.swapInfo?.originalAddress)
+    }
+
+    @Test
+    fun `a shared but unpaid batch row says it was already shared`() {
+        seedRepositoryCollections()
+        val shared = spending.receiveAt(1)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        vm.enterBatchMode()
+        val ids = vm.batchState.value!!.rows.map { it.id }
+        vm.setBatchRowAddress(ids[0], shared, BatchEntrySource.PASTED)
+        waitUntil { vm.batchState.value!!.rows[0].swapInfo != null }
+        val status = batchRowSwapStatus(vm.batchState.value!!.rows[0]) as DestinationSwapStatus.AutoSwapped
+        assertEquals(DestinationSwapReason.HANDED_OUT, status.reason)
+    }
+
+    // --- sweep ---
+
+    private fun sweepCheck(original: String, history: Set<String>, kept: Boolean = false) = runBlocking {
+        com.samourai.sentinel.ui.tools.sweep.checkSweepDestination(
+            originalAddress = original,
+            selectedPub = spending.pub,
+            collections = listOf(desktop(lastRefreshed = 1_764_000_000_000L)),
+            params = params,
+            activeIsTestnet = false,
+            historyOf = { _, _ -> history },
+            labelled = emptySet(),
+            isRecentlyPaid = { false },
+            keptOriginal = kept,
+            syncStateOf = { FreshnessState.CONFIRMED },
+            lastSyncOf = { 1_764_000_000_000L },
+        )
+    }
+
+    @Test
+    fun `a sweep to a used own address swaps to a fresh address of the same account`() {
+        val used = spending.receiveAt(0)
+        val result = sweepCheck(used, setOf(used))
+        val status = result.status as DestinationSwapStatus.AutoSwapped
+        assertEquals(used, status.originalAddress)
+        assertEquals(spending.receiveAt(2), result.destinationAddress)
+        assertEquals(spending.receiveAt(2), status.freshAddress)
+    }
+
+    @Test
+    fun `a sweep to a fresh own address stays unchanged`() {
+        val fresh = spending.receiveAt(2)
+        val result = sweepCheck(fresh, setOf(spending.receiveAt(0)))
+        assertEquals(DestinationSwapStatus.Unchanged, result.status)
+        assertEquals(fresh, result.destinationAddress)
+    }
+
+    @Test
+    fun `a sweep keeps the original used address when the user chose to keep it`() {
+        val used = spending.receiveAt(0)
+        val result = sweepCheck(used, setOf(used), kept = true)
+        assertTrue("kept original shows the kept card, got " + result.status, result.status is DestinationSwapStatus.KeptOriginal)
+        assertEquals(used, result.destinationAddress)
+    }
+
     companion object {
         private lateinit var server: MockWebServer
         private val served = HashMap<String, String>()

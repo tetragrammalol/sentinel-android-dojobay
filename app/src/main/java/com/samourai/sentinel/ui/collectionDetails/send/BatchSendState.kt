@@ -40,6 +40,8 @@ internal data class BatchRowSwapInfo(
     val freshCollectionName: String? = null,
     /** True when the original came from a scanned BIP21 payment request. */
     val fromBip21Request: Boolean = false,
+    /** The shared rule's own reason, so a shared but unpaid address still reads "already shared". */
+    val detailReason: DestinationSwapReason? = null,
 )
 
 internal data class BatchPaymentRow(
@@ -468,6 +470,7 @@ internal object BatchReducer {
         originalWhirlpool: WhirlpoolAccount? = null,
         originalCollectionId: String? = null,
         originalCollectionName: String? = null,
+        detailReason: DestinationSwapReason? = null,
     ): BatchSendState {
         val nextRows = state.rows.map { row ->
             if (row.id != rowId) return@map row
@@ -497,6 +500,7 @@ internal object BatchReducer {
                     originalWhirlpool = origin?.originalWhirlpool ?: originalWhirlpool,
                     freshCollectionName = collectionName,
                     fromBip21Request = origin?.fromBip21Request ?: row.fromBip21Request,
+                    detailReason = origin?.detailReason ?: detailReason,
                 ),
                 restoredSwapOrigin = null,
                 keptSwapInfo = null,

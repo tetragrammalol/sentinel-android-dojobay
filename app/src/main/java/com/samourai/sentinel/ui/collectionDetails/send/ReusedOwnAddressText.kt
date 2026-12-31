@@ -379,7 +379,7 @@ internal fun renderDestinationSwapCardViews(
 internal fun batchRowSwapStatus(row: BatchPaymentRow): DestinationSwapStatus {
     val swap = row.swapInfo
     if (swap != null) {
-        val reason = when (swap.reason) {
+        val reason = swap.detailReason ?: when (swap.reason) {
             BatchSwapReason.DUPLICATE_OWN -> DestinationSwapReason.DUPLICATE_OWN
             BatchSwapReason.RESTORED_TAKEN -> DestinationSwapReason.USED_SINCE_SELECTED
             BatchSwapReason.USED -> DestinationSwapReason.RECEIVED_FUNDS
@@ -417,7 +417,8 @@ internal fun batchRowSwapStatus(row: BatchPaymentRow): DestinationSwapStatus {
                 start = 0,
                 historyKeys = emptyList(),
             ).takeIf { row.ownPubKey != null },
-            reason = if (info?.reason == BatchSwapReason.DUPLICATE_OWN) DestinationSwapReason.DUPLICATE_OWN else DestinationSwapReason.RECEIVED_FUNDS,
+            reason = info?.detailReason
+                ?: if (info?.reason == BatchSwapReason.DUPLICATE_OWN) DestinationSwapReason.DUPLICATE_OWN else DestinationSwapReason.RECEIVED_FUNDS,
             keptViaReentry = row.keptViaReentry,
             fromBip21Request = row.fromBip21Request,
         )

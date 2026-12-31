@@ -2964,6 +2964,7 @@ class SendViewModel : ViewModel() {
                 originalCollectionId = it.originalCollectionId,
                 originalCollectionName = it.originalCollectionLabel,
                 reason = if (it.reason == DestinationSwapReason.DUPLICATE_OWN) BatchSwapReason.DUPLICATE_OWN else BatchSwapReason.USED,
+                detailReason = it.reason,
                 originalChain = it.originalChain,
                 originalWhirlpool = it.originalWhirlpool,
                 freshCollectionName = it.freshCollectionLabel,
@@ -2984,6 +2985,7 @@ class SendViewModel : ViewModel() {
                     originalCollectionId = it.originalCollectionId,
                     originalCollectionName = it.originalCollectionLabel,
                     reason = BatchSwapReason.USED,
+                    detailReason = it.reason,
                     originalChain = it.originalChain,
                     originalWhirlpool = it.originalWhirlpool,
                     fromBip21Request = it.fromBip21Request,
@@ -3466,6 +3468,7 @@ class SendViewModel : ViewModel() {
                             originalWhirlpool = status.originalWhirlpool,
                             originalCollectionId = status.originalCollectionId,
                             originalCollectionName = status.originalCollectionLabel,
+                            detailReason = status.reason,
                         )
                         if (status.freshness != FreshnessState.CONFIRMED) {
                             updateBatchRow(rowId) { it.copy(freshnessUnconfirmed = status.freshCollectionLabel) }
@@ -3486,6 +3489,7 @@ class SendViewModel : ViewModel() {
                                     originalCollectionId = status.originalCollectionId,
                                     originalCollectionName = status.originalCollectionLabel,
                                     reason = BatchSwapReason.USED,
+                                    detailReason = status.reason,
                                     originalChain = status.originalChain,
                                     originalWhirlpool = status.originalWhirlpool,
                                     fromBip21Request = status.fromBip21Request,

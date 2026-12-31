@@ -44,6 +44,7 @@ class CommunityDojoAdapter(
         val flag: TextView = view.findViewById(R.id.communityDojoFlag)
         val name: TextView = view.findViewById(R.id.communityDojoName)
         val subtitle: TextView = view.findViewById(R.id.communityDojoSubtitle)
+        val explorer: TextView = view.findViewById(R.id.communityDojoExplorer)
         val signer: TextView = view.findViewById(R.id.communityDojoSigner)
         val warning: TextView = view.findViewById(R.id.communityDojoSignerWarning)
         val copyButton: ImageButton = view.findViewById(R.id.communityDojoCopyButton)
@@ -87,6 +88,14 @@ class CommunityDojoAdapter(
             val failure = (item.check as DojoBaySignatures.NodeCheck.Unverified).failure
             communityDojoSubtitle(node) + "\n" +
                 context.getString(R.string.community_dojo_unverified, context.getString(failureText(failure)))
+        }
+        val explorerLine = communityDojoExplorerLine(node)
+        if (explorerLine == null) {
+            holder.explorer.visibility = View.GONE
+            holder.explorer.text = ""
+        } else {
+            holder.explorer.text = explorerLine
+            holder.explorer.visibility = View.VISIBLE
         }
         bindSigner(holder, item)
         holder.itemView.alpha = if (verified != null) 1f else 0.5f

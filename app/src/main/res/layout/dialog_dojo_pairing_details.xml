@@ -184,6 +184,18 @@
             android:textColor="@color/white"
             android:textSize="13sp"
             tools:text="http://explorer.example" />
+
+        <!-- #733: what pairing means for explorer lookups. -->
+        <TextView
+            android:id="@+id/dojoPairingExplorerNote"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:textColor="#9A9A9A"
+            android:textSize="12sp"
+            android:visibility="gone"
+            tools:text="@string/dojo_pairing_explorer_note_tor"
+            tools:visibility="visible" />
     </LinearLayout>
 
     <!--

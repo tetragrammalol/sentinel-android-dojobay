@@ -38,6 +38,7 @@ import com.samourai.sentinel.core.DojoChainWhisper
 import com.samourai.sentinel.core.DojoReportedVersion
 import com.samourai.sentinel.core.NetworkClassifier
 import com.samourai.sentinel.core.SentinelState
+import com.samourai.sentinel.data.txfacts.TxFactsResolver
 import com.samourai.sentinel.databinding.FragmentBottomsheetViewPagerBinding
 import com.samourai.sentinel.helpers.SafeJson
 import com.samourai.sentinel.helpers.fromJSON
@@ -1177,6 +1178,18 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
         // No Dojo version before Pair. Once paired, Sentinel shows the
         // version the Dojo itself reports (DojoReportedVersion).
         bindDetailRow(view, R.id.dojoPairingExplorerRow, R.id.dojoPairingExplorerValue, rows.explorer)
+        // #733: say what the explorer is for. The note mentions Tor only
+        // for an onion explorer.
+        val explorerNote = view.findViewById<TextView>(R.id.dojoPairingExplorerNote)
+        if (rows.explorer == null) {
+            explorerNote.visibility = View.GONE
+        } else {
+            explorerNote.setText(
+                if (TxFactsResolver.isOnionHost(rows.explorer)) R.string.dojo_pairing_explorer_note_tor
+                else R.string.dojo_pairing_explorer_note
+            )
+            explorerNote.visibility = View.VISIBLE
+        }
         val decision = networkDecision
         val appNetworkName = networkName(prefsUtil.testnet == true)
         val evidenceName = (declaredNetwork ?: NetworkClassifier.fromUrl(pairingUrl))

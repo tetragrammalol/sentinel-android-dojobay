@@ -640,6 +640,8 @@
     <string name="dojo_pairing_row_jurisdiction" translatable="false">Jurisdiction</string>
     <string name="dojo_pairing_row_url" translatable="false">Dojo URL</string>
     <string name="dojo_pairing_row_explorer" translatable="false">Explorer</string>
+    <string name="dojo_pairing_explorer_note_tor" translatable="false">Transaction lookups will use this explorer over Tor.</string>
+    <string name="dojo_pairing_explorer_note" translatable="false">Transaction lookups will use this explorer.</string>
     <string name="dojo_pairing_success_title" translatable="false">Dojo paired</string>
     <string name="dojo_pairing_success_message" translatable="false">Sentinel is now paired with</string>
 

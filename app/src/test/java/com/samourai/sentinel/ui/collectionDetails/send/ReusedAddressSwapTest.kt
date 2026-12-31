@@ -1038,6 +1038,189 @@ class ReusedAddressSwapTest {
         assertEquals(DestinationSwapReason.HANDED_OUT, status.reason)
     }
 
+    // --- whirlpool, watched addresses, row removal ---
+
+    private lateinit var postmix: Account
+
+    private fun whirlpoolCollection(withDeposit: Boolean = true): PubKeyCollection {
+        postmix = Account(params, seedByte = 31, receive = 3, change = 0, account = WhirlpoolAccount.POSTMIX.number)
+        val pubs = arrayListOf<PubKeyModel>()
+        if (withDeposit) pubs.add(spending.pub)
+        pubs.add(postmix.pub.copy(label = "Postmix"))
+        return PubKeyCollection(collectionLabel = "Desktop", id = "desktop", pubs = pubs, isImportFromWallet = true).also {
+            it.lastRefreshed = 1_764_000_000_000L
+        }
+    }
+
+    private fun seedCollections(col: PubKeyCollection) {
+        val repo = GlobalContext.get().get<CollectionRepository>()
+        val field = CollectionRepository::class.java.getDeclaredField("pubKeyCollections")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val list = field.get(repo) as ArrayList<PubKeyCollection>
+        synchronized(list) {
+            list.clear()
+            list.add(col)
+        }
+    }
+
+    @Test
+    fun `a used Postmix address in a batch row swaps to a fresh Deposit address, never inside Postmix`() {
+        val col = whirlpoolCollection()
+        seedCollections(col)
+        val used = postmix.receiveAt(1)
+        seedHistory(used)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(col) }
+        vm.enterBatchMode()
+        val id = vm.batchState.value!!.rows[0].id
+        vm.setBatchRowAddress(id, used, BatchEntrySource.PASTED)
+        waitUntil { vm.batchState.value!!.rows[0].swapInfo != null || vm.batchState.value!!.rows[0].batchWarning != null }
+        val row = vm.batchState.value!!.rows[0]
+        assertNotNull("Postmix row swaps", row.swapInfo)
+        assertEquals(spending.pub.pubKey, row.ownPubKey)
+        assertTrue("fresh address is a Deposit address", (0..10).any { spending.receiveAt(it) == row.address })
+        assertTrue("never a Postmix address", (0..10).none { postmix.receiveAt(it) == row.address })
+        val status = batchRowSwapStatus(row) as DestinationSwapStatus.AutoSwapped
+        assertEquals(WhirlpoolAccount.POSTMIX, status.originalWhirlpool)
+    }
+
+    @Test
+    fun `a used Postmix address on single send swaps to a fresh Deposit address`() {
+        val col = whirlpoolCollection()
+        seedCollections(col)
+        val used = postmix.receiveAt(1)
+        seedHistory(used)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(col) }
+        vm.setDestinationAddress(used)
+        waitUntil { vm.destinationSwapStatus.value != DestinationSwapStatus.Unchanged }
+        val status = vm.destinationSwapStatus.value as DestinationSwapStatus.AutoSwapped
+        assertEquals(spending.pub.pubKey, status.freshPubKey)
+        assertEquals(WhirlpoolAccount.POSTMIX, status.originalWhirlpool)
+    }
+
+    @Test
+    fun `a used Postmix address with no Deposit account warns only on a batch row`() {
+        val col = whirlpoolCollection(withDeposit = false)
+        seedCollections(col)
+        val used = postmix.receiveAt(1)
+        seedHistory(used)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(col) }
+        vm.enterBatchMode()
+        val id = vm.batchState.value!!.rows[0].id
+        vm.setBatchRowAddress(id, used, BatchEntrySource.PASTED)
+        waitUntil { vm.batchState.value!!.rows[0].batchWarning != null }
+        val row = vm.batchState.value!!.rows[0]
+        assertEquals(used, row.address)
+        assertEquals(DestinationWarningKind.NO_DEPOSIT_ACCOUNT, row.batchWarning?.kind)
+    }
+
+    @Test
+    fun `a used single watched address on a batch row keeps it and warns only`() {
+        val watched = Account(params, seedByte = 55, receive = 0, change = 0).receiveAt(0)
+        val col = PubKeyCollection(
+            collectionLabel = "Watched",
+            id = "watched",
+            pubs = arrayListOf(PubKeyModel(pubKey = watched, label = "Watched", type = AddressTypes.ADDRESS)),
+        )
+        seedCollections(col)
+        runBlocking {
+            db.txDao().insertAll(listOf(Tx(
+                hash = "h-watched", time = 1L, associatedPubKey = watched,
+                collectionId = "watched", version = 1, locktime = 0, result = 1L,
+                inputs = emptyList(), out = listOf(Out(0, 1000L, watched, null)),
+                block_height = 1L, confirmations = 1,
+            )))
+        }
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(col) }
+        vm.enterBatchMode()
+        val id = vm.batchState.value!!.rows[0].id
+        vm.setBatchRowAddress(id, watched, BatchEntrySource.PASTED)
+        waitUntil { vm.batchState.value!!.rows[0].batchWarning != null }
+        val row = vm.batchState.value!!.rows[0]
+        assertEquals(watched, row.address)
+        assertEquals(DestinationWarningKind.SINGLE_ADDRESS, row.batchWarning?.kind)
+    }
+
+    @Test
+    fun `removing a swapped batch row and undoing it brings back the same swap card`() {
+        seedRepositoryCollections()
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        vm.enterBatchMode()
+        vm.addBatchPayment()
+        val ids = vm.batchState.value!!.rows.map { it.id }
+        vm.setBatchRowAddress(ids[0], used, BatchEntrySource.PASTED)
+        waitUntil { vm.batchState.value!!.rows[0].swapInfo != null }
+        vm.setBatchRowLabel(ids[0], "Studio rent")
+        val fresh = vm.batchState.value!!.rows[0].address
+        val undo = vm.removeBatchPayment(ids[0])
+        assertNotNull(undo)
+        assertTrue(vm.batchState.value!!.rows.none { it.id == ids[0] })
+        vm.undoRemoveBatchPayment(undo!!)
+        waitFor(400)
+        val row = vm.batchState.value!!.rows.first { it.id == ids[0] }
+        assertEquals(fresh, row.address)
+        assertEquals("Studio rent", row.label)
+        val status = batchRowSwapStatus(row) as DestinationSwapStatus.AutoSwapped
+        assertEquals(used, status.originalAddress)
+        assertEquals(fresh, status.freshAddress)
+    }
+
+    @Test
+    fun `removing a batch row down to one payment carries its swap card to single send`() {
+        seedRepositoryCollections()
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        vm.enterBatchMode()
+        val ids = vm.batchState.value!!.rows.map { it.id }
+        vm.setBatchRowAddress(ids[0], used, BatchEntrySource.PASTED)
+        waitUntil { vm.batchState.value!!.rows[0].swapInfo != null }
+        val fresh = vm.batchState.value!!.rows[0].address
+        vm.removeBatchPayment(ids[1])
+        waitFor(300)
+        assertFalse(vm.isBatchMode())
+        val status = vm.destinationSwapStatus.value as DestinationSwapStatus.AutoSwapped
+        assertEquals(used, status.originalAddress)
+        assertEquals(fresh, status.freshAddress)
+        assertEquals(fresh, vm.destinationAddress())
+    }
+
+    @Test
+    fun `composing while a destination check runs freezes the address and a later reuse finding marks the review stale`() {
+        seedRepositoryCollections()
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        vm.walkAddressVerified = { address, pub, index ->
+            entered.countDown()
+            release.await(20, java.util.concurrent.TimeUnit.SECONDS)
+            walkAddressMatches(address, pub.pubKey, pub.type, index)
+        }
+        vm.setDestinationAddress(used)
+        assertTrue("the check reaches the fresh walk", entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        compose(vm, used, "Studio rent")
+        val reviewed = vm.getPsbtBytes()!!.copyOf()
+        release.countDown()
+        waitUntil { vm.offerReview.value == OfferReviewState.STALE }
+        assertEquals(OfferReviewState.STALE, vm.offerReview.value)
+        assertEquals("the composed destination stays as shown", used, vm.destinationAddress())
+        assertTrue("the composed PSBT is untouched", reviewed.contentEquals(vm.getPsbtBytes()))
+        val decision = offerReviewDecision(vm.offerReview.value!!)
+        assertEquals("Recompose with fresh address", decision.recomposeLabel)
+        assertTrue(decision.recomposeEnabled)
+    }
+
     // --- sweep ---
 
     private fun sweepCheck(original: String, history: Set<String>, kept: Boolean = false) = runBlocking {

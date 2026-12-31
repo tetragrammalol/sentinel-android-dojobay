@@ -8,6 +8,7 @@ import androidx.lifecycle.Observer
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.samourai.sentinel.R
+import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.data.Utxo
@@ -3574,7 +3575,32 @@ class SendViewModel : ViewModel() {
         batchRowCheckJobs.remove(rowId)?.cancel()
         val collections = readOwnOutputCollections()
         val col = collections.firstOrNull { it.id == collectionId } ?: return
-        val pub = col.pubs.firstOrNull { it.pubKey == pubKeyStr } ?: return
+        var pub = col.pubs.firstOrNull { it.pubKey == pubKeyStr } ?: return
+        var collectionId = collectionId
+        // Whirlpool accounts and single watched addresses never supply a fresh
+        // address. Walk the Deposit account of the same type instead, and when
+        // there is none, leave the row as it is and warn.
+        if (pub.type == AddressTypes.ADDRESS || !isPlainAccount(accountNumberOf(pub.pubKey))) {
+            val form = ownScriptFormOf(pub.type)
+            val deposit = form?.let { depositFor(col, pub, it, SentinelState.isTestNet()) }
+            if (deposit == null) {
+                if (reason != null) {
+                    updateBatchRow(rowId) {
+                        it.copy(
+                            cannotSwapReason = if (pub.type == AddressTypes.ADDRESS) {
+                                "This is a single watched address, so there is no fresh address to swap in."
+                            } else {
+                                "No Deposit account of this address type, so there is no fresh address to swap in."
+                            },
+                        )
+                    }
+                    prepareSpend()
+                }
+                return
+            }
+            pub = deposit
+        }
+        val pubKeyStr = pub.pubKey
         val colName = col.collectionLabel.ifBlank { col.id }
         val fromId = selectedCollectionId()
         val stateNow = _batchState.value ?: return

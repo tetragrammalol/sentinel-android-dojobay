@@ -295,7 +295,8 @@ class BatchSendStateTest {
         assertEquals(1, summaryBefore.duplicateExternalGroups.size)
         assertTrue(summaryBefore.duplicateExternalGroups[0].canMerge)
         assertTrue(summaryBefore.duplicateExternalGroups[0].hasMax)
-        assertTrue(summaryBefore.hasBlockingIssue)
+        // Duplicate external destinations warn and offer optional merge; they never block Compose.
+        assertFalse(summaryBefore.hasBlockingIssue)
 
         val (merged, undo) = BatchReducer.mergeExternalDuplicates(state, addrA.lowercase()) { it.lowercase() }
         assertNotNull(undo)

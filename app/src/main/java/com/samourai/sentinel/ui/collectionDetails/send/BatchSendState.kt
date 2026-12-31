@@ -345,7 +345,7 @@ internal object BatchReducer {
             val swap = row.swapInfo
             val isReentry = swap != null &&
                 swap.canReenterToKeep &&
-                (source == BatchEntrySource.PASTED || source == BatchEntrySource.SCANNED) &&
+                source != BatchEntrySource.PICKED &&
                 trimmed.isNotEmpty() &&
                 sameScript(trimmed, swap.originalAddress)
 
@@ -731,8 +731,6 @@ internal object BatchReducer {
 
         val hasBlocking = anyRowInvalid ||
             tenPaymentNeedsMax ||
-            dupExternal.isNotEmpty() ||
-            dupOwn.isNotEmpty() ||
             postmixRefused.isNotEmpty() ||
             outputCount > TransactionComposer.MAX_BATCH_OUTPUTS
 

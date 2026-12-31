@@ -3220,7 +3220,8 @@ class SendViewModel : ViewModel() {
                     is FreshWalk.Exhausted -> {
                         updateBatchRow(rowId) {
                             it.copy(
-                                ownVerified = false,
+                                // When swapping an already-entered address, warn only instead of blocking Compose.
+                                ownVerified = reason != null && it.address.isNotBlank(),
                                 cannotSwapReason = "No unused address found within 100 indexes.",
                             )
                         }
@@ -3566,9 +3567,7 @@ class SendViewModel : ViewModel() {
         if (summary.postmixRefusedRowIds.isNotEmpty()) {
             return block(SpendBlocker.BATCH_POSTMIX_UNSUPPORTED)
         }
-        if (summary.duplicateExternalGroups.isNotEmpty() || summary.duplicateOwnGroups.isNotEmpty()) {
-            return block(SpendBlocker.BATCH_DUPLICATE_DESTINATION)
-        }
+        // Duplicate destinations warn and offer optional merge; they do not block Compose.
         if (summary.hasBlockingIssue) {
             return block(SpendBlocker.BATCH_INCOMPLETE)
         }

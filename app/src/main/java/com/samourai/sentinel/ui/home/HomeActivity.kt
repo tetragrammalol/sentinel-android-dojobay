@@ -143,6 +143,7 @@ class HomeActivity : SentinelActivity() {
         ) { _, _ ->
             supportFragmentManager.clearFragmentResult(REQUEST_KEY_DOJO_SETUP)
             onDojoSetupFinished()
+            renderNoDojoCard()
         }
 
         binding.toolbarIcon.setOnClickListener {
@@ -168,6 +169,33 @@ class HomeActivity : SentinelActivity() {
         // finished setup (restores), gated on notificationPromptDone.
         setUp()
 
+        // #223: the "No Dojo connected" card follows sheet changes, so it
+        // comes back when the setup sheet or a first-run choice closes.
+        supportFragmentManager.registerFragmentLifecycleCallbacks(
+            object : androidx.fragment.app.FragmentManager.FragmentLifecycleCallbacks() {
+                override fun onFragmentViewDestroyed(
+                    fm: androidx.fragment.app.FragmentManager,
+                    f: androidx.fragment.app.Fragment,
+                ) {
+                    if (f is DojoConfigureBottomSheet || f is ConfirmBottomSheet) {
+                        binding.root.post { renderNoDojoCard() }
+                    }
+                }
+
+                override fun onFragmentStarted(
+                    fm: androidx.fragment.app.FragmentManager,
+                    f: androidx.fragment.app.Fragment,
+                ) {
+                    if (f is DojoConfigureBottomSheet || f is ConfirmBottomSheet) {
+                        renderNoDojoCard()
+                    }
+                }
+            },
+            false,
+        )
+        binding.noDojoCardConnect.setOnClickListener { showDojoSetUpBottomSheet() }
+        renderNoDojoCard()
+
         setUpCollectionList()
 
         model.getCollections().observe(this, {
@@ -185,6 +213,8 @@ class HomeActivity : SentinelActivity() {
             else
                 binding.welcomeMessage.visibility = View.VISIBLE
 
+            homeCollectionsEmpty = it.isEmpty()
+            updateNoDojoCardAlignment()
             collectionsAdapter.update(it)
         })
 
@@ -222,6 +252,15 @@ class HomeActivity : SentinelActivity() {
         model.getFiatBalance().observe(this) { applyBalanceDisplayMode() }
 
         binding.fab.setBackgroundResource(R.drawable.background_gradient);
+        // The welcome text shares the area behind the floating New button.
+        // Follow the button as the sync banner appears, grows or disappears.
+        val welcomeClearanceListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updateWelcomeClearance()
+        }
+        binding.bottomStack.addOnLayoutChangeListener(welcomeClearanceListener)
+        binding.fab.addOnLayoutChangeListener(welcomeClearanceListener)
+        (binding.welcomeMessage.parent as View).addOnLayoutChangeListener(welcomeClearanceListener)
+        binding.welcomeMessage.addOnLayoutChangeListener(welcomeClearanceListener)
 
         binding.fab.setOnClickListener {
             // #432: the FAB ask stays - this door leads to the xpub sheet,
@@ -558,6 +597,7 @@ class HomeActivity : SentinelActivity() {
 
     override fun onAdmittedResume() {
         super.onAdmittedResume()
+        renderNoDojoCard()
         // #787: the lock cleared the rows. Put the in-memory list back
         // once the session is open again. It was not written empty.
         if (walletSurfaceOpen()) {
@@ -708,6 +748,73 @@ class HomeActivity : SentinelActivity() {
             // scan page asks when the user actually opens the camera; the
             // community-list and Paste paths pair without one entirely.
             showDojoSetUpBottomSheet()
+        }
+    }
+
+    /**
+     * #223: shows or hides the quiet "No Dojo connected" card. It is not
+     * a dialog and blocks nothing. Shown only while no Dojo is paired,
+     * after setup has started, and never while the first-run choice, the
+     * network choice or the Dojo setup sheet is up, or while the session
+     * is locked.
+     */
+    private fun renderNoDojoCard() {
+        if (isFinishing || isDestroyed) return
+        val fm = supportFragmentManager
+        val firstRunPending = prefsUtil.firstRun == true &&
+            AppUtil.getInstance(applicationContext).isSideLoaded
+        val show = noDojoCardVisible(
+            dojoPaired = !prefsUtil.apiEndPoint.isNullOrEmpty(),
+            setupStarted = !firstRunPending,
+            setupSheetShowing = fm.findFragmentByTag(TAG_FIRST_RUN_RESTORE_SHEET) != null ||
+                fm.findFragmentByTag(TAG_FIRST_RUN_NETWORK_SHEET) != null ||
+                fm.findFragmentByTag(TAG_DOJO_SETUP) != null,
+            sessionUnlocked = sessionIsUnlocked() && walletSurfaceOpen(),
+        )
+        binding.noDojoCard.visibility = if (show) View.VISIBLE else View.GONE
+        updateNoDojoCardAlignment()
+    }
+
+    private var homeCollectionsEmpty = true
+
+    /** Lines the card up with the welcome text or the collection rows below it. */
+    private fun updateNoDojoCardAlignment() {
+        val showing = binding.noDojoCard.visibility == View.VISIBLE
+        val inset = resources.getDimensionPixelSize(
+            if (homeCollectionsEmpty) R.dimen.spacing_xlarge else R.dimen.home_collection_horizontal_inset,
+        )
+        val cardParams = binding.noDojoCard.layoutParams as ViewGroup.MarginLayoutParams
+        if (cardParams.marginStart != inset || cardParams.marginEnd != inset) {
+            cardParams.marginStart = inset
+            cardParams.marginEnd = inset
+            binding.noDojoCard.layoutParams = cardParams
+        }
+        val welcomeParams = binding.welcomeMessage.layoutParams as ViewGroup.MarginLayoutParams
+        val top = resources.getDimensionPixelSize(
+            if (showing) R.dimen.list_item_spacing else R.dimen.spacing_xlarge,
+        )
+        if (welcomeParams.topMargin != top) {
+            welcomeParams.topMargin = top
+            binding.welcomeMessage.layoutParams = welcomeParams
+        }
+    }
+
+    private fun updateWelcomeClearance() {
+        val welcome = binding.welcomeMessage
+        val parent = welcome.parent as View
+        val fab = binding.fab
+        val text = welcome.getChildAt(0) ?: return
+        if (parent.height <= 0 || fab.height <= 0) return
+        val parentLocation = IntArray(2)
+        val fabLocation = IntArray(2)
+        parent.getLocationInWindow(parentLocation)
+        fab.getLocationInWindow(fabLocation)
+        val bottomMargin = (welcome.layoutParams as ViewGroup.MarginLayoutParams).bottomMargin
+        val availableBottom = parentLocation[1] + parent.height - bottomMargin
+        val gap = (8 * resources.displayMetrics.density + 0.5f).toInt()
+        val clearance = (availableBottom - fabLocation[1] + gap).coerceAtLeast(0)
+        if (text.paddingBottom != clearance) {
+            text.setPaddingRelative(text.paddingStart, text.paddingTop, text.paddingEnd, clearance)
         }
     }
 
@@ -1211,3 +1318,15 @@ class HomeActivity : SentinelActivity() {
         const val REQUEST_KEY_DOJO_SETUP = "home_dojo_setup_result"
     }
 }
+
+/**
+ * #223: whether Home shows the "No Dojo connected" card. [setupSheetShowing]
+ * covers the first-run restore choice, the first-run network choice and the
+ * Dojo setup sheet itself.
+ */
+internal fun noDojoCardVisible(
+    dojoPaired: Boolean,
+    setupStarted: Boolean,
+    setupSheetShowing: Boolean,
+    sessionUnlocked: Boolean,
+): Boolean = !dojoPaired && setupStarted && !setupSheetShowing && sessionUnlocked

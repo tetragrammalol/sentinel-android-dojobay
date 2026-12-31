@@ -314,7 +314,40 @@ class PairingAckGate {
         awaitingConfirmation = false
         return true
     }
+
+    /**
+     * #223: Try again on the setup sheet's failure page. The failed
+     * attempt spent the gate with Pair, and the user is back on the
+     * first page to pick and confirm again, so the next selection must
+     * open a fresh pre-pair dialog. Nothing is sent by re-arming.
+     */
+    @Synchronized
+    fun rearmAfterFailure() {
+        declined = false
+        spent = false
+        awaitingConfirmation = false
+    }
 }
+
+/**
+ * #223: why a pairing failed, as far as the sheet can say it safely.
+ * Each value maps to one fixed string; none carries an address, a
+ * status code or exception text (#264).
+ */
+enum class PairingFailureReason { TOR_NOT_CONNECTED, DOJO_NO_ANSWER, DOJO_REFUSED, UNKNOWN }
+
+/**
+ * #223: what a failed pairing does to the setup sheet. While no Dojo is
+ * paired, the sheet stays open on its failure page. When a Dojo is
+ * already paired (a replacement that failed), the old pairing is still
+ * in place, so "Nothing was paired" would be false: that case keeps the
+ * previous toast and close.
+ */
+enum class PairingFailureOutcome { SHOW_FAILURE_PAGE, TOAST_AND_CLOSE }
+
+fun pairingFailureOutcome(dojoAlreadyPaired: Boolean): PairingFailureOutcome =
+    if (dojoAlreadyPaired) PairingFailureOutcome.TOAST_AND_CLOSE
+    else PairingFailureOutcome.SHOW_FAILURE_PAGE
 
 /**
  * Where DON'T PAIR goes. A listing picked from the Community Dojos list
@@ -562,6 +595,7 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         setUpViewPager()
+        setUpFailurePage()
         // #181: no sheet-side page wiring anymore. Every page event
         // travels fragment -> sheet at event time: each page resolves
         // (parentFragment as? DojoConfigureBottomSheet) inside its own
@@ -578,6 +612,16 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
         // cover - maybeStartConnect() gates both fires on selection
         // and payload.
         //validate payload that is passed
+        if (savedInstanceState?.getBoolean(STATE_FAILURE_SHOWN, false) == true) {
+            // #223: a recreated sheet stays on the failure page. A passed
+            // payload must not restart the attempt by itself.
+            failurePageShown = true
+            failureReason = runCatching {
+                PairingFailureReason.valueOf(savedInstanceState.getString(STATE_FAILURE_REASON).orEmpty())
+            }.getOrDefault(PairingFailureReason.UNKNOWN)
+            payloadPassed = null
+            renderFailurePage()
+        }
         payloadPassed?.let {
             if (dojoUtil.validate(it)) {
                 payload = it
@@ -601,6 +645,13 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
         pairingConfirmDialog = null
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // #223: keep the failure page across recreation.
+        outState.putBoolean(STATE_FAILURE_SHOWN, failurePageShown)
+        outState.putString(STATE_FAILURE_REASON, failureReason.name)
+    }
+
     override fun onDestroyView() {
         dismissPairingConfirmDialog()
         // The scan page shares this dialog window. Closing the sheet
@@ -613,6 +664,9 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
         // #231: the page-selected callback dies with the pager's view.
         pagerCallback?.let { binding.pager.unregisterOnPageChangeCallback(it) }
         pagerCallback = null
+        // The failed pairing details live only while this view shows the
+        // failure page. A recreated view never gets them back.
+        if (failurePageShown) clearFailedPairingDetails()
         super.onDestroyView()
     }
 
@@ -737,7 +791,7 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
      * spot.
      */
     private fun maybeStartConnect() {
-        if (connectStarted) return
+        if (connectStarted || failurePageShown) return
         if (binding.pager.currentItem != 2) return
         if (payload.isBlank()) {
             // #231: a restore that lands on page 2 has lost the
@@ -886,7 +940,7 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
                         if (!ready) {
                             if (pairingConfirmedWaitingForTor) {
                                 pairingConfirmedWaitingForTor = false
-                                dismissAllOrToast(false)
+                                dismissAllOrToast(false, PairingFailureReason.TOR_NOT_CONNECTED)
                             } else {
                                 torProgressShown = false
                                 torOffShown = true
@@ -910,7 +964,7 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
                     waitingForTurnOnTorReady = false
                     if (pairingConfirmedWaitingForTor) {
                         pairingConfirmedWaitingForTor = false
-                        dismissAllOrToast(false)
+                        dismissAllOrToast(false, PairingFailureReason.TOR_NOT_CONNECTED)
                     } else {
                         torProgressShown = false
                         torOffShown = true
@@ -957,7 +1011,7 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
         torDeferJob = lifecycleScope.launch {
             val ready = SentinelTorManager.awaitTorReady(TOR_READY_TIMEOUT_MS)
             if (ready) setDojoPost()
-            else dismissAllOrToast(false)
+            else dismissAllOrToast(false, PairingFailureReason.TOR_NOT_CONNECTED)
         }
     }
 
@@ -969,7 +1023,7 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
     private fun setDojoFailClosed() {
         torDeferJob?.cancel()
         torDeferJob = null
-        dismissAllOrToast(false)
+        dismissAllOrToast(false, PairingFailureReason.TOR_NOT_CONNECTED)
     }
 
     private fun setDojoPost() {
@@ -995,7 +1049,7 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
                 PairingLoginCallback(
                     // #261: newly reachable AFTER consent - the deliberate
                     // wording lives in dismissAllOrToast.
-                    onRejected = { dismissAllOrToast(false) },
+                    onRejected = { dismissAllOrToast(false, PairingFailureReason.DOJO_REFUSED) },
                     // #261: consent is already spent - the Pair tap preceded
                     // this response - so a 200 commits directly. The
                     // pairing, the auth tokens and the Dojo's reported
@@ -1005,7 +1059,7 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
                     onLogin = { login -> mainHandler.post { commitPairing(pairing, login) } },
                     // #176 / #261: nothing is decided on the OkHttp
                     // dispatcher thread; no auto-retry.
-                    onTransportFailure = { mainHandler.post { dismissAllOrToast(false) } },
+                    onTransportFailure = { mainHandler.post { dismissAllOrToast(false, PairingFailureReason.DOJO_NO_ANSWER) } },
                 )
             )
         } catch (e: Exception) {
@@ -1460,7 +1514,10 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
      * #176 auto-retry arm dies too: a retry starts a fresh decision in
      * a fresh sheet, never a re-POST behind a spent gate.
      */
-    fun dismissAllOrToast(wasResponseSuccessful: Boolean) {
+    fun dismissAllOrToast(
+        wasResponseSuccessful: Boolean,
+        reason: PairingFailureReason = PairingFailureReason.UNKNOWN,
+    ) {
         if (wasResponseSuccessful) {
             dojoSuccessShown = true
             renderConnectPageState()
@@ -1485,11 +1542,165 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
         }
         else {
             mainHandler.post {
+                // #223: with no Dojo paired, keep the sheet open on the
+                // failure page instead of closing on a toast.
+                if (isAdded && _binding != null &&
+                    pairingFailureOutcome(dojoUtil.isDojoEnabled() || !prefsUtil.apiEndPoint.isNullOrEmpty()) == PairingFailureOutcome.SHOW_FAILURE_PAGE
+                ) {
+                    showPairingFailurePage(reason)
+                    return@post
+                }
                 dismiss()
                 if (context != null)
                     Toast.makeText(context, getString(R.string.dojo_pairing_failed), Toast.LENGTH_LONG).show()
             }
         }
+    }
+
+    // ---- #223: the failure page ----
+
+    private var failurePageShown = false
+    private var failureReason = PairingFailureReason.UNKNOWN
+
+    /**
+     * Keeps the sheet open on the failure page. The failed attempt is
+     * over: its Tor wait and observers are stopped here, and nothing is
+     * resent, and its payload is cleared now. Try again starts from a
+     * new selection.
+     */
+    private fun showPairingFailurePage(reason: PairingFailureReason) {
+        torDeferJob?.cancel()
+        torDeferJob = null
+        torTurnOnJob?.cancel()
+        torTurnOnJob = null
+        removeTurnOnTorObserver()
+        pairingConfirmedWaitingForTor = false
+        waitingForTurnOnTorReady = false
+        dismissPairingConfirmDialog()
+        communityDojoList()?.dismissAllowingStateLoss()
+        // The failed pairing details stay in memory while this page is
+        // open, so Try again can retry the same Dojo. They are never
+        // saved, and they are cleared when the page is left.
+        payloadPassed = null
+        failurePageShown = true
+        failureReason = reason
+        renderFailurePage()
+    }
+
+    private fun renderFailurePage() {
+        val b = _binding ?: return
+        if (!failurePageShown) {
+            b.dojoSetupFailure.visibility = View.GONE
+            b.pager.visibility = View.VISIBLE
+            return
+        }
+        b.pager.visibility = View.GONE
+        b.dojoSetupFailure.visibility = View.VISIBLE
+        val reasonText = when (failureReason) {
+            PairingFailureReason.TOR_NOT_CONNECTED -> R.string.dojo_setup_failed_reason_tor
+            PairingFailureReason.DOJO_NO_ANSWER -> R.string.dojo_setup_failed_reason_no_answer
+            PairingFailureReason.DOJO_REFUSED -> R.string.dojo_setup_failed_reason_refused
+            PairingFailureReason.UNKNOWN -> null
+        }
+        if (reasonText == null) {
+            b.dojoSetupFailureReason.visibility = View.GONE
+            b.dojoSetupFailureReason.text = ""
+        } else {
+            b.dojoSetupFailureReason.text = getString(reasonText)
+            b.dojoSetupFailureReason.visibility = View.VISIBLE
+        }
+    }
+
+    private fun setUpFailurePage() {
+        binding.dojoSetupFailureTryAgain.setOnClickListener { onFailureTryAgain() }
+        binding.dojoSetupFailureChooseAnother.setOnClickListener { onFailureChooseAnotherDojo() }
+        // The longer label wraps onto a second line at large font sizes
+        // instead of being cut off.
+        binding.dojoSetupFailureChooseAnother.setSingleLine(false)
+        binding.dojoSetupFailureChooseAnother.maxLines = 2
+        binding.dojoSetupFailureChooseAnother.ellipsize = null
+        binding.dojoSetupFailureNotNow.setOnClickListener {
+            // Not now closes the sheet. A cancel fires nothing (#159).
+            clearFailedPairingDetails()
+            dismiss()
+        }
+    }
+
+    /** Drops the failed pairing details held in memory for Try again. */
+    private fun clearFailedPairingDetails() {
+        payload = ""
+        payloadPassed = null
+        pendingSnapshot.discard()
+        pendingSignerPin.discard()
+        pickedFromList = false
+    }
+
+    /** Resets the failed attempt's connect state so a new attempt starts clean. */
+    private fun resetFailedAttemptState() {
+        connectStarted = false
+        torOffShown = false
+        waitingForTurnOnTorReady = false
+        pairingConfirmedWaitingForTor = false
+        torTurnOnJob?.cancel()
+        torTurnOnJob = null
+        removeTurnOnTorObserver()
+        torDeferJob?.cancel()
+        torDeferJob = null
+        torProgressShown = false
+        torSuccessShown = false
+        dojoProgressShown = false
+        dojoSuccessShown = false
+        networkDecision = PairingNetworkDecision.Proceed
+        pairingAckGate.rearmAfterFailure()
+        dismissPairingConfirmDialog()
+        communityDojoList()?.dismissAllowingStateLoss()
+    }
+
+    /**
+     * Try again: retries the same Dojo when its details are still held in
+     * memory. The retry goes back to the connect page and opens the same
+     * pre-pair confirmation again, so the network and chain checks are
+     * recomputed and shown, and nothing is sent until the user taps Pair.
+     * The Tor gate then runs again at the Pair tap. If the details are
+     * gone (for example after recreation, which never restores them) or
+     * no longer validate, Try again falls back to choosing a Dojo.
+     * Nothing is retried without this tap.
+     */
+    private fun onFailureTryAgain() {
+        if (!failurePageShown) return
+        val held = payload
+        if (held.isBlank() || ImportLimits.exceedsSensitivePaste(held) || !dojoUtil.validate(held)) {
+            onFailureChooseAnotherDojo()
+            return
+        }
+        failurePageShown = false
+        failureReason = PairingFailureReason.UNKNOWN
+        resetFailedAttemptState()
+        renderFailurePage()
+        // Latch before moving, so the page-selected callback does not
+        // start a second attempt.
+        connectStarted = true
+        binding.pager.setCurrentItem(2, false)
+        startTorAndPresentPairing()
+        renderConnectPageState()
+        applyPairingScanWindow()
+    }
+
+    /**
+     * Choose another Dojo: back to the first page, so the user picks a
+     * Dojo and confirms again. The failed pairing details are cleared
+     * and the old pairing is never resent.
+     */
+    private fun onFailureChooseAnotherDojo() {
+        if (!failurePageShown) return
+        failurePageShown = false
+        failureReason = PairingFailureReason.UNKNOWN
+        clearFailedPairingDetails()
+        resetFailedAttemptState()
+        renderFailurePage()
+        binding.pager.setCurrentItem(0, false)
+        renderConnectPageState()
+        applyPairingScanWindow()
     }
 
 
@@ -1622,6 +1833,9 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
 
         /** The Community Dojos list, a child sheet of this one. */
         internal const val COMMUNITY_DOJO_LIST_TAG = "community_dojo_list"
+
+        private const val STATE_FAILURE_SHOWN = "dojo_setup_failure_shown"
+        private const val STATE_FAILURE_REASON = "dojo_setup_failure_reason"
 
         /**
          * [pairingScan] is true when this sheet's camera will scan a

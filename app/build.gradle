@@ -295,6 +295,9 @@ def logcatGates = files(
 )
 tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
     inputs.files(logcatGates)
+    // Robolectric's Android jars bundle an older CBOR library. Use the same
+    // CBOR library as the app, which Hummingbird needs for secure decoding.
+    systemProperty "org.robolectric.packagesToNotAcquire", "co.nstant.in.cbor."
     // Robolectric fetches its android-all jars at test time. Maven Central
     // rate-limits shared GitHub runner IPs (HTTP 429); CI can pass a mirror.
     def robolectricRepoUrl = findProperty("sentinel.robolectricRepoUrl")

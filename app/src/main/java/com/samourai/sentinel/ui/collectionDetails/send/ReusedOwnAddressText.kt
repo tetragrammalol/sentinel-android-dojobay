@@ -221,7 +221,7 @@ internal fun renderDestinationSwapCard(
     syncNoteText: String? = null,
 ) {
     val root = binding.reusedAddressCard
-    val model = buildDestinationSwapCardModel(status, syncNoteText)
+    val model = buildDestinationSwapCardModel(destinationSwapCardText(root.context), status, syncNoteText)
     if (model == null) {
         cancelPendingReuseAnnounceClear(root)
         dropReuseLiveRegion(root)
@@ -331,7 +331,7 @@ internal fun renderDestinationSwapCardViews(
     syncNoteText: String? = null,
 ) {
     val root = views.root
-    val model = buildDestinationSwapCardModel(status, syncNoteText)
+    val model = buildDestinationSwapCardModel(destinationSwapCardText(root.context), status, syncNoteText)
     if (model == null) {
         root.visibility = View.GONE
         return

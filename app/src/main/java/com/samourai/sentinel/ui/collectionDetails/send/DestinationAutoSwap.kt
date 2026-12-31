@@ -1,5 +1,7 @@
 package com.samourai.sentinel.ui.collectionDetails.send
 
+import com.samourai.sentinel.R
+
 import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
@@ -413,149 +415,148 @@ internal data class DestinationSwapCardModel(
     val actionLabel: String? = null,
 )
 
-internal fun whirlpoolDisplayName(account: WhirlpoolAccount): String = when (account) {
-    WhirlpoolAccount.PREMIX -> "Premix"
-    WhirlpoolAccount.POSTMIX -> "Postmix"
-    WhirlpoolAccount.BAD_BANK -> "Bad Bank"
+/** Looks up the amber card's text. Production reads string resources. */
+internal fun interface DestinationSwapCardText {
+    fun get(id: Int, vararg args: Any): String
+}
+
+internal fun destinationSwapCardText(context: android.content.Context): DestinationSwapCardText =
+    DestinationSwapCardText { id, args ->
+        if (args.isEmpty()) context.getString(id) else context.getString(id, *args)
+    }
+
+internal fun whirlpoolDisplayName(text: DestinationSwapCardText, account: WhirlpoolAccount): String = when (account) {
+    WhirlpoolAccount.PREMIX -> text.get(R.string.swap_card_whirlpool_premix)
+    WhirlpoolAccount.POSTMIX -> text.get(R.string.swap_card_whirlpool_postmix)
+    WhirlpoolAccount.BAD_BANK -> text.get(R.string.swap_card_whirlpool_bad_bank)
 }
 
 internal fun buildDestinationSwapCardModel(
+    text: DestinationSwapCardText,
     status: DestinationSwapStatus,
     syncNoteText: String? = null,
 ): DestinationSwapCardModel? = when (status) {
     DestinationSwapStatus.Unchanged -> null
 
     is DestinationSwapStatus.AutoSwapped -> {
-        val origCollection = status.originalCollectionLabel.trim().ifEmpty { "your collection" }
-        val freshCollection = status.freshCollectionLabel.trim().ifEmpty { "your collection" }
+        val origCollection = status.originalCollectionLabel.trim().ifEmpty { text.get(R.string.swap_card_your_collection) }
+        val freshCollection = status.freshCollectionLabel.trim().ifEmpty { text.get(R.string.swap_card_your_collection) }
         val origPosition = formatOriginalPosition(
+            text = text,
             collection = origCollection,
             whirlpool = status.originalWhirlpool,
             chain = status.originalChain,
             index = status.originalIndex,
         )
         val freshCaption = if (status.originalWhirlpool != null) {
-            "Fresh ($freshCollection Deposit, receive #${status.freshIndex})"
+            text.get(R.string.swap_card_fresh_caption_deposit, freshCollection, status.freshIndex)
         } else {
-            "Fresh ($freshCollection, receive #${status.freshIndex})"
+            text.get(R.string.swap_card_fresh_caption, freshCollection, status.freshIndex)
         }
         val body = when {
             status.originalWhirlpool != null -> {
-                val wpName = whirlpoolDisplayName(status.originalWhirlpool)
-                "This $origCollection $wpName address was already used. Switched to a fresh Deposit address in $freshCollection because Whirlpool accounts are not for receiving."
+                val wpName = whirlpoolDisplayName(text, status.originalWhirlpool)
+                text.get(R.string.swap_card_body_whirlpool, origCollection, wpName, freshCollection)
             }
             status.reason == DestinationSwapReason.DUPLICATE_OWN ->
-                "Another payment already uses this $origCollection address. A fresh address helps keep your payments private."
+                text.get(R.string.swap_card_body_duplicate, origCollection)
             status.reason == DestinationSwapReason.HANDED_OUT ->
-                "This address was already shared. A fresh address helps keep your payments private."
+                text.get(R.string.swap_card_body_shared)
             status.reason == DestinationSwapReason.USED_SINCE_SELECTED ->
-                "This $origCollection address was used while you were away. A fresh address helps keep your payments private."
+                text.get(R.string.swap_card_body_used_while_away, origCollection)
             else ->
-                "This $origCollection address was already used. A fresh address helps keep your payments private."
-        }
-        val extraNote = if (status.fromBip21Request) {
-            "This payment request asked for the original address."
-        } else {
-            null
+                text.get(R.string.swap_card_body_used, origCollection)
         }
         DestinationSwapCardModel(
-            title = "Switched to a fresh address",
+            title = text.get(R.string.swap_card_title_switched),
             body = body,
-            originalCaption = "Original ($origPosition)",
+            originalCaption = text.get(R.string.swap_card_original_caption, origPosition),
             originalAddress = status.originalAddress,
             freshCaption = freshCaption,
             freshAddress = status.freshAddress,
-            extraNote = extraNote,
+            extraNote = bip21Note(text, status.fromBip21Request),
             syncNote = syncNoteText?.takeIf { it.isNotBlank() },
-            actionLabel = "Keep original address",
+            actionLabel = text.get(R.string.swap_card_keep_original),
         )
     }
 
     is DestinationSwapStatus.KeptOriginal -> {
         val body = when {
-            status.originalWhirlpool != null -> {
-                val wpName = whirlpoolDisplayName(status.originalWhirlpool)
-                "Paying a used $wpName address links payments on chain and bypasses Whirlpool."
-            }
+            status.originalWhirlpool != null ->
+                text.get(R.string.swap_card_kept_whirlpool, whirlpoolDisplayName(text, status.originalWhirlpool))
             status.reason == DestinationSwapReason.HANDED_OUT ->
-                "This address was already shared. Reusing it can link your payments on chain."
+                text.get(R.string.swap_card_kept_shared)
             else ->
-                "Reusing it links your payments on chain."
-        }
-        val extraNote = if (status.fromBip21Request) {
-            "This payment request asked for the original address."
-        } else {
-            null
+                text.get(R.string.swap_card_kept_reuse)
         }
         DestinationSwapCardModel(
-            title = "You're using the original address",
+            title = text.get(R.string.swap_card_title_kept),
             body = body,
-            extraNote = extraNote,
-            actionLabel = if (status.target != null) "Use fresh address" else null,
+            extraNote = bip21Note(text, status.fromBip21Request),
+            actionLabel = if (status.target != null) text.get(R.string.swap_card_use_fresh) else null,
         )
     }
 
     is DestinationSwapStatus.WarningOnly -> {
+        val usedTitle = if (status.reason == ReuseReason.HANDED_OUT) {
+            text.get(R.string.swap_card_already_shared)
+        } else {
+            text.get(R.string.swap_card_already_used)
+        }
         when (status.kind) {
             DestinationWarningKind.EXTERNAL_USED -> DestinationSwapCardModel(
-                title = "You paid this address before",
-                body = "Paying it again links those payments on chain.",
+                title = text.get(R.string.swap_card_external_title),
+                body = text.get(R.string.swap_card_external_body),
             )
             DestinationWarningKind.SINGLE_ADDRESS -> DestinationSwapCardModel(
-                title = if (status.reason == ReuseReason.HANDED_OUT) {
-                    "This address was already shared"
-                } else {
-                    "This address was already used"
-                },
-                body = "This is a single watched address, so Sentinel cannot derive a fresh one. Ask the wallet holding this key for a new address.",
+                title = usedTitle,
+                body = text.get(R.string.swap_card_single_body),
             )
             DestinationWarningKind.NO_DEPOSIT_ACCOUNT -> {
-                val col = status.collectionLabels.firstOrNull()?.ifBlank { "This collection" } ?: "This collection"
+                val col = status.collectionLabels.firstOrNull()?.ifBlank { null }
+                    ?: text.get(R.string.swap_card_this_collection)
                 DestinationSwapCardModel(
-                    title = "This address was already used",
-                    body = "$col has no Deposit account of this address type, so Sentinel cannot swap to a fresh address. Whirlpool accounts are not for receiving.",
+                    title = text.get(R.string.swap_card_already_used),
+                    body = text.get(R.string.swap_card_no_deposit_body, col),
                 )
             }
             DestinationWarningKind.NO_FRESH_ADDRESS -> {
-                val col = status.collectionLabels.firstOrNull()?.ifBlank { "your collection" } ?: "your collection"
+                val col = status.collectionLabels.firstOrNull()?.ifBlank { null }
+                    ?: text.get(R.string.swap_card_your_collection)
                 DestinationSwapCardModel(
-                    title = if (status.reason == ReuseReason.HANDED_OUT) {
-                        "This address was already shared"
-                    } else {
-                        "This address was already used"
-                    },
-                    body = "No fresh address was found in $col within the next 100 addresses. Reusing it links your payments on chain.",
+                    title = usedTitle,
+                    body = text.get(R.string.swap_card_no_fresh_body, col),
                 )
             }
             DestinationWarningKind.MULTIPLE_COLLECTIONS -> {
                 val names = status.collectionLabels.joinToString(", ")
                 DestinationSwapCardModel(
-                    title = if (status.reason == ReuseReason.HANDED_OUT) {
-                        "This address was already shared"
-                    } else {
-                        "This address was already used"
-                    },
-                    body = "This address appears in more than one collection ($names), so Sentinel kept it rather than guessing. Pick a fresh address from the collection you want to pay.",
+                    title = usedTitle,
+                    body = text.get(R.string.swap_card_multiple_body, names),
                 )
             }
         }
     }
 }
 
+private fun bip21Note(text: DestinationSwapCardText, fromBip21: Boolean): String? =
+    if (fromBip21) text.get(R.string.swap_card_bip21_note) else null
+
 private fun formatOriginalPosition(
+    text: DestinationSwapCardText,
     collection: String,
     whirlpool: WhirlpoolAccount?,
     chain: Int?,
     index: Int?,
 ): String {
     val chainPart = when {
-        chain == null || index == null -> "single watched address"
-        chain == 1 -> "change #$index"
-        else -> "receive #$index"
+        chain == null || index == null -> text.get(R.string.swap_card_position_single)
+        chain == 1 -> text.get(R.string.swap_card_position_change, index)
+        else -> text.get(R.string.swap_card_position_receive, index)
     }
     return if (whirlpool != null) {
-        "$collection ${whirlpoolDisplayName(whirlpool)}, $chainPart"
+        text.get(R.string.swap_card_position_whirlpool, collection, whirlpoolDisplayName(text, whirlpool), chainPart)
     } else {
-        "$collection, $chainPart"
+        text.get(R.string.swap_card_position_collection, collection, chainPart)
     }
 }

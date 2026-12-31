@@ -1166,7 +1166,7 @@ class PreviewBottomSheet : GenericBottomSheet() {
 
     private fun renderSweepSwapCard() {
         val b = _binding ?: return
-        val model = com.samourai.sentinel.ui.collectionDetails.send.buildDestinationSwapCardModel(sweepSwapStatus)
+        val model = com.samourai.sentinel.ui.collectionDetails.send.buildDestinationSwapCardModel(com.samourai.sentinel.ui.collectionDetails.send.destinationSwapCardText(b.root.context), sweepSwapStatus)
         if (model == null) {
             b.sweepSwapCard.visibility = View.GONE
             return

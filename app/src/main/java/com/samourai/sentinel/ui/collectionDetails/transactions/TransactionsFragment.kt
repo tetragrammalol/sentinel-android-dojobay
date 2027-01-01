@@ -390,7 +390,7 @@ class TransactionsFragment : Fragment() {
             rate = rate,
         ) { value ->
             MonetaryUtil.getInstance().getFiatFormat(prefsUtil.selectedCurrency).format(value)
-        }
+        }.let { com.samourai.sentinel.data.hatafuri.HatafuriFiat.format(it, prefsUtil) }
 
     private fun setUpToolBar() {
         // #879: only the page on screen owns the support action bar.

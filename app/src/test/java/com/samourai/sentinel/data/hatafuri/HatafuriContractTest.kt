@@ -337,10 +337,12 @@ class HatafuriContractTest {
         val earlier = now - 20 * 60 * 1000L
         fetch(Reply(200, reading("height" to 900001, "data_time" to time(later)).toString()))
         assertEquals(hashA, prefs.hatafuriBlockHash)
+        assertEquals(900001L, prefs.hatafuriHeight)
 
         fetch(Reply(200, reading("height" to 900000, "data_time" to time(earlier),
             "block_hash" to hashB, "price" to 50100).toString()))
         assertEquals(hashB, prefs.hatafuriBlockHash)
+        assertEquals(900000L, prefs.hatafuriHeight)
         assertEquals(earlier, prefs.hatafuriDataTime)
         assertEquals(50100L, prefs.hatafuriPrice)
         assertEquals(HatafuriPriceNote.Note.NONE, note())

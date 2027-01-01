@@ -994,12 +994,21 @@
     <string name="price_source_coingecko" translatable="false">coingecko.com</string>
     <string name="price_source_cryptocompare" translatable="false">cryptocompare.com</string>
     <string name="price_source_cexio" translatable="false">cex.io</string>
-    <string name="price_source_hatafuri" translatable="false">Hatafuri (your node)</string>
+    <string name="price_source_hatafuri" translatable="false">Hatafuri (on-chain, USD)</string>
     <string name="price_may_be_out_of_date" translatable="false">Price may be out of date</string>
     <string name="hatafuri_about_title" translatable="false">About Hatafuri</string>
-    <string name="hatafuri_about" translatable="false">24-hour smoothed indicative price. Needs a mainnet, unpruned node.</string>
-    <string name="hatafuri_about_testnet" translatable="false">Hatafuri is available on mainnet only and needs an unpruned node. It provides a 24-hour smoothed indicative price.</string>
+    <string name="hatafuri_about" translatable="false">24-hour smoothed indicative USD price. Needs a mainnet, unpruned node.</string>
+    <string name="hatafuri_about_testnet" translatable="false">Hatafuri is available on mainnet only and needs an unpruned node. It provides a 24-hour smoothed indicative USD price.</string>
     <string name="price_hatafuri_mainnet_only" translatable="false">Hatafuri is available on mainnet only</string>
     <string name="price_source_hatafuri_testnet" translatable="false">Hatafuri (mainnet only)</string>
+    <string name="hatafuri_status_title" translatable="false">Last Hatafuri reading</string>
+    <string name="hatafuri_status_reading" translatable="false">Block %1$s · %2$s</string>
+    <string name="hatafuri_status_age_only" translatable="false">Last reading %1$s</string>
+    <string name="hatafuri_status_out_of_date" translatable="false">%1$s · %2$s</string>
+    <string name="hatafuri_status_none" translatable="false">No Hatafuri price yet</string>
+    <string name="hatafuri_age_now" translatable="false">just now</string>
+    <string name="hatafuri_age_minutes" translatable="false">%1$d min ago</string>
+    <string name="hatafuri_age_hours" translatable="false">%1$d h ago</string>
+    <string name="hatafuri_age_days" translatable="false">%1$d d ago</string>
     <string name="price_hatafuri_usd_only" translatable="false">Hatafuri provides USD prices only</string>
 </resources>

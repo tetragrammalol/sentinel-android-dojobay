@@ -288,6 +288,10 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        val statusBinding = com.samourai.sentinel.data.hatafuri.HatafuriStatusBinding(
+            requireContext(), prefsUtil, exchangeRateRepository
+        ) { renderHatafuriStatus(it) }
+        viewLifecycleOwner.lifecycle.addObserver(statusBinding)
 
         // #296: pad arrivals and departures all pass through the back
         // stack; one listener follows them.
@@ -619,6 +623,14 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
             summary = getString(if (testnet) R.string.hatafuri_about_testnet else R.string.hatafuri_about)
         }
         findPreference<ListPreference>("exchangeSelection")?.let { refreshExchangeEntries(it) }
+        renderHatafuriStatus(com.samourai.sentinel.data.hatafuri.HatafuriStatus.text(requireContext(), prefsUtil))
+    }
+
+    private fun renderHatafuriStatus(status: String?) {
+        findPreference<Preference>("hatafuriStatus")?.apply {
+            isVisible = status != null
+            summary = status ?: ""
+        }
     }
 
     private fun refreshExchangeEntries(preference: ListPreference) {
@@ -703,6 +715,7 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                     prefsUtil.hatafuriPrice = 0L
                     prefsUtil.hatafuriDataTime = 0L
                     prefsUtil.hatafuriBlockHash = ""
+                    prefsUtil.hatafuriHeight = -1L
                     com.samourai.sentinel.data.hatafuri.HatafuriResponseCache.clear()
                 }
                 prefsUtil.hatafuriOnion = checked.baseUrl

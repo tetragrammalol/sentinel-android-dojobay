@@ -260,7 +260,10 @@ class SendFragment : Fragment() {
 
         // #921: quiet Hatafuri note under the amount fields. Text only,
         // never blocks entering an amount or composing.
-        fragmentSpendBinding.priceNote.bindPriceNote(this.viewLifecycleOwner)
+        fragmentSpendBinding.priceNote.bindPriceNote(
+            this.viewLifecycleOwner,
+            onRefresh = { updateHatafuriFiatPrefix() },
+        )
         exchangeRateRepository.getRateLive().observe(this.viewLifecycleOwner) {
             rate = it
             DecimalFormat.getNumberInstance().currency = Currency.getInstance(rate.currency)
@@ -1158,7 +1161,9 @@ class SendFragment : Fragment() {
         fragmentSpendBinding.fiatEditText.addTextChangedListener {
             val text = cappedEditableText(it)
             onFiatValueChange(text)
+            updateHatafuriFiatPrefix()
         }
+        updateHatafuriFiatPrefix()
         fragmentSpendBinding.btcEditText.addTextChangedListener {
             val text = cappedEditableText(it)
             onBtcValueChanged(text)
@@ -1377,6 +1382,18 @@ class SendFragment : Fragment() {
         fragmentSpendBinding.btcEditText.setText(value)
         fragmentSpendBinding.btcEditText.text?.length?.let { fragmentSpendBinding.btcEditText.setSelection(it) }
         isBTCEditing = false
+    }
+
+    /** #921: show the estimate mark without adding it to the numeric input. */
+    private fun updateHatafuriFiatPrefix() {
+        if (_fragmentSpendBinding == null) return
+        val layout = fragmentSpendBinding.fiatEditTextLayout
+        val prefix = com.samourai.sentinel.data.hatafuri.HatafuriFiat.sendPrefix(
+            prefsUtil, fragmentSpendBinding.fiatEditText.text
+        )
+        if ((layout.prefixText?.toString() ?: "") != (prefix ?: "")) {
+            layout.prefixText = prefix
+        }
     }
 
     private fun setFiatEdit(value: String) {

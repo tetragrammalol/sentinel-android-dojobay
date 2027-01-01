@@ -78,7 +78,7 @@ class CollectionDetailsViewModel(private val pubKeyCollection: PubKeyCollection)
                 return try {
                     val fiatRate = MonetaryUtil.getInstance().getFiatFormat(prefsUtil.selectedCurrency)
                             .format((balance / 1e8) * rate.rate)
-                    "$fiatRate ${rate.currency}"
+                    com.samourai.sentinel.data.hatafuri.HatafuriFiat.format("$fiatRate ${rate.currency}", prefsUtil)
                 } catch (e: Exception) {
                     "00.00 ${rate.currency}"
                 }

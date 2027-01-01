@@ -29,6 +29,8 @@ class ExchangeRateRepository {
 
     private var job: Job? = null;
     private val selectionLock = Any()
+    @Volatile private var hatafuriJob: Job? = null
+    @Volatile private var hatafuriLastAttempt: Long? = null
     private val prefsUtil: PrefsUtil by KoinJavaComponent.inject(PrefsUtil::class.java);
     private val rateLiveData: MutableLiveData<Rate> = MutableLiveData()
     private val message: MutableLiveData<String> = MutableLiveData()
@@ -132,6 +134,11 @@ class ExchangeRateRepository {
         if (prefsUtil.fiatDisabled!!) {
             return;
         }
+        val hatafuri = selectedExchange.getKey() == HatafuriPriceNote.HATAFURI_KEY
+        if (hatafuri && !com.samourai.sentinel.data.hatafuri.HatafuriForeground.allowed()) {
+            Timber.i("hatafuri price fetch skipped: app in background")
+            return
+        }
         // #384: fiat prices leave the device only through Tor. With Tor
         // off and no Dojo paired, a fetch told the selected exchange that
         // someone at this IP runs Sentinel - and the rate is only useful
@@ -153,8 +160,17 @@ class ExchangeRateRepository {
         // #530: a failure stays the real throwable. invokeOnCompletion
         // skips emitChanges whenever the cause is non-null, and the
         // scope handler contains it. A fake cancellation hid both.
-        job = apiScope.launch {
+        val started = apiScope.launch {
             selectedExchange.fetch()
+        }
+        job = started
+        hatafuriJob = if (hatafuri) started else null
+        if (hatafuri) {
+            hatafuriLastAttempt = android.os.SystemClock.elapsedRealtime()
+            // The app may have moved to the background while this job started.
+            if (!com.samourai.sentinel.data.hatafuri.HatafuriForeground.allowed()) {
+                cancelHatafuriForBackground()
+            }
         }
         job?.invokeOnCompletion {
             if (it != null) {
@@ -163,6 +179,24 @@ class ExchangeRateRepository {
                 emitChanges()
             }
             noteTick.postValue(System.nanoTime())
+        }
+    }
+
+    internal fun lastHatafuriAttempt(): Long? = hatafuriLastAttempt
+
+    /** Periodic foreground poll. Never polls another exchange or restarts an active request. */
+    internal fun pollHatafuri() {
+        if (prefsUtil.exchangeSelection != HatafuriPriceNote.HATAFURI_KEY) return
+        if (!com.samourai.sentinel.data.hatafuri.HatafuriForeground.allowed()) return
+        if (job?.isActive == true) return
+        fetch()
+    }
+
+    internal fun cancelHatafuriForBackground() {
+        val current = hatafuriJob ?: return
+        if (current.isActive) {
+            current.cancel()
+            hatafuriLastAttempt = null
         }
     }
 

@@ -71,6 +71,7 @@ val PREFS_OMITTED_FROM_BACKUP = setOf(
     "hatafuriDataTime",
     "hatafuriLastFetchFailed",
     "hatafuriBlockHash",
+    "hatafuriHeight",
 )
 const val XPUB = "xpub"
 const val SCRAMBLE_PIN = "scramblePin"
@@ -137,6 +138,8 @@ class PrefsUtil(context: Context) : Preferences(context, "${context.packageName}
     var hatafuriLastFetchFailed by booleanPref(defaultValue = false)
     // #921: identifies the block of the last good Hatafuri reading.
     var hatafuriBlockHash by stringPref(defaultValue = "")
+    // #921: height of the last good Hatafuri reading; -1 when unknown.
+    var hatafuriHeight by longPref(defaultValue = -1L)
     var exchangeRate by longPref(defaultValue = 1L)
     var selectedCurrency by stringPref(defaultValue = "USD")
     var refreshToken: String?

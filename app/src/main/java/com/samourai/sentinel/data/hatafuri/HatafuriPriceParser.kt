@@ -37,7 +37,7 @@ object HatafuriPriceParser {
 
     sealed class Outcome {
         /** A fresh, healthy, valid reading. */
-        data class Fresh(val priceUsd: Long, val dataTimeMs: Long, val blockHash: String) : Outcome()
+        data class Fresh(val priceUsd: Long, val dataTimeMs: Long, val blockHash: String, val height: Long? = null) : Outcome()
 
         /** Well formed, but Hatafuri reports it as not healthy or stale, or it is too old. */
         data class NotFresh(val reason: String, val degraded: Boolean = false) : Outcome()
@@ -94,7 +94,9 @@ object HatafuriPriceParser {
 
         if (stale) return Outcome.NotFresh("stale, " + describe(json))
         if (nowMs - dataTime > STALE_AFTER_MS) return Outcome.NotFresh("older than two hours")
-        return Outcome.Fresh(price, dataTime, blockHash.lowercase(Locale.US))
+        // Height is shown in Settings only; it never rejects a reading.
+        val height = wholeNumber(json, "height")?.takeIf { it >= 0L }
+        return Outcome.Fresh(price, dataTime, blockHash.lowercase(Locale.US), height)
     }
 
     /** False when the new price is more than 1.5 times away from the last good one, either way. */

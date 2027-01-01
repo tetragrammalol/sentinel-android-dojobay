@@ -70,7 +70,7 @@ class HatafuriPriceSourceTest {
         assertEquals(49145L, again.hatafuriPrice)
 
         val backup = prefs.export()
-        for (key in listOf("hatafuriOnion", "hatafuriPrice", "hatafuriDataTime", "hatafuriLastFetchFailed", "hatafuriBlockHash")) {
+        for (key in listOf("hatafuriOnion", "hatafuriPrice", "hatafuriDataTime", "hatafuriLastFetchFailed", "hatafuriBlockHash", "hatafuriHeight")) {
             assertTrue(key, key in PREFS_OMITTED_FROM_BACKUP)
             assertFalse(key, backup.has(key))
         }

@@ -51,6 +51,10 @@ class HatafuriPriceProvider : ExchangeProviderImpl {
     override fun getKey(): String = KEY
 
     override suspend fun fetch() {
+        if (!com.samourai.sentinel.data.hatafuri.HatafuriForeground.allowed()) {
+            Timber.i("hatafuri price fetch skipped: app in background")
+            return
+        }
         // USD only: never label a USD figure with another currency, and
         // never ask anyone else for a price instead.
         if (prefsUtil.selectedCurrency != "USD") {
@@ -115,6 +119,7 @@ class HatafuriPriceProvider : ExchangeProviderImpl {
                     if (prefsUtil.hatafuriBlockHash != outcome.blockHash) {
                         prefsUtil.hatafuriBlockHash = outcome.blockHash
                     }
+                    prefsUtil.hatafuriHeight = outcome.height ?: -1L
                     prefsUtil.hatafuriPrice = outcome.priceUsd
                     prefsUtil.hatafuriDataTime = outcome.dataTimeMs
                     prefsUtil.hatafuriLastFetchFailed = false
@@ -135,6 +140,9 @@ class HatafuriPriceProvider : ExchangeProviderImpl {
 
     /** One request. A 304 reuses the body saved with its ETag and is parsed again now. */
     private suspend fun read(url: String): HatafuriPriceParser.Outcome {
+        if (!com.samourai.sentinel.data.hatafuri.HatafuriForeground.allowed()) {
+            throw CancellationException("Hatafuri request stopped in background")
+        }
         val cached = HatafuriResponseCache.get(url)
         val builder = Request.Builder().url(url).get()
         if (cached != null) builder.header("If-None-Match", cached.etag)

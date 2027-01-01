@@ -1298,7 +1298,7 @@ class HomeViewModel : ViewModel() {
             rate = rate,
         ) { value ->
             MonetaryUtil.getInstance().getFiatFormat(prefsUtil.selectedCurrency).format(value)
-        }
+        }.let { com.samourai.sentinel.data.hatafuri.HatafuriFiat.format(it, prefsUtil) }
 
     private fun updateBalance() {
         val collections = repository.collectionsLiveData.value ?: return

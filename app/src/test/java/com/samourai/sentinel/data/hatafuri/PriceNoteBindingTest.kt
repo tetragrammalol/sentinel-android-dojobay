@@ -81,7 +81,7 @@ class PriceNoteBindingTest {
             .get<ExchangeRateRepository>(ExchangeRateRepository::class.java).getExchanges()
         assertEquals(listOf("coingecko.com", "cryptocompare.com", "cex.io", "hatafuri"), keys)
         assertEquals(
-            listOf("coingecko.com", "cryptocompare.com", "cex.io", "Hatafuri (your node)"),
+            listOf("coingecko.com", "cryptocompare.com", "cex.io", "Hatafuri (on-chain, USD)"),
             keys.map { priceSourceLabel(app, it) },
         )
     }

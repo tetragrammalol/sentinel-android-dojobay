@@ -39,6 +39,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import okio.ByteString
 import org.json.JSONException
 import org.json.JSONObject
+import org.koin.core.context.GlobalContext
 import org.koin.java.KoinJavaComponent.inject
 import timber.log.Timber
 
@@ -60,6 +61,12 @@ class WebSocketHandler : WebSocketListener() {
             by inject(CollectionRepository::class.java)
     private val prefsUtil: PrefsUtil by inject(PrefsUtil::class.java)
     private val reconnectPolicy = ReconnectPolicy()
+    /**
+     * #917. Looked up on each use, and absent only in tests that build the
+     * handler without it, where the socket behaves as before.
+     */
+    private val liveUpdates: DojoLiveUpdatesController?
+        get() = GlobalContext.getOrNull()?.getOrNull<DojoLiveUpdatesController>()
     private val torResetFloorMs = 5_000L
     private var lastTorState: EnumTorState? = null
     private var lastTorOnResetMs = 0L
@@ -95,6 +102,8 @@ class WebSocketHandler : WebSocketListener() {
                 val prev = lastTorState
                 lastTorState = it.state
                 if (prev == it.state) return@observeForever
+                // #917: the delayed-updates note names Tor or the Dojo.
+                liveUpdates?.refreshCause()
                 when (it.state) {
                     EnumTorState.ON -> {
                         // #135: ON is published at boot=5; acting here fired
@@ -210,6 +219,7 @@ class WebSocketHandler : WebSocketListener() {
                 torState.progressIndicator == 100 &&
                 SentinelTorManager.getProxy() != null
         if (torGateRequired && !torReady) {
+            liveUpdates?.onReconnectAttemptFailed()
             // QA rounds 2-3 (PR #45): this block was silent, which made
             // "Tor never restarted in background" indistinguishable from
             // "nothing attempted". Log every deferral.
@@ -263,10 +273,12 @@ class WebSocketHandler : WebSocketListener() {
             // tick. Mirror :158's degrade exactly.
             Timber.e(e, "Websocket connect aborted: no API endpoint configured")
             synchronized(socketMutex) { socketState = SocketState.IDLE }
+            liveUpdates?.onReconnectAttemptFailed()
             return null
         } catch (e: Exception) {
             Timber.e(e)
             synchronized(socketMutex) { socketState = SocketState.IDLE }
+            liveUpdates?.onReconnectAttemptFailed()
             return null
         }
 
@@ -281,6 +293,7 @@ class WebSocketHandler : WebSocketListener() {
             } catch (e: Exception) {
                 Timber.e(e)
                 synchronized(socketMutex) { socketState = SocketState.IDLE }
+                liveUpdates?.onReconnectAttemptFailed()
                 scheduleReconnect()
             }
         }
@@ -330,14 +343,19 @@ class WebSocketHandler : WebSocketListener() {
      * into the 4-socket subscription pattern (#41).
      */
     private fun onTerminal(webSocket: WebSocket) {
+        var wasConnected = false
         val isCurrent = synchronized(socketMutex) {
             if (webSocket !== socket) return
+            wasConnected = socketState == SocketState.CONNECTED
             socketState = SocketState.IDLE
             acceptedOrigin = null
             true
         }
         if (!isCurrent) return
         socketStatus = Status.DISCONNECTED
+        // #917: a drop of an open socket and a failed reconnect attempt
+        // both count toward the polling fallback.
+        if (wasConnected) liveUpdates?.onSocketDisconnected() else liveUpdates?.onReconnectAttemptFailed()
         scheduleReconnect()
     }
 
@@ -360,7 +378,9 @@ class WebSocketHandler : WebSocketListener() {
      * warranted (Tor circuit up, re-auth completed).
      */
     private fun resetAndReconnect(reason: String) {
+        var wasConnected = false
         synchronized(socketMutex) {
+            wasConnected = socketState == SocketState.CONNECTED
             reconnectJob?.cancel()
             reconnectJob = null
             socket?.cancel()
@@ -369,6 +389,7 @@ class WebSocketHandler : WebSocketListener() {
             acceptedOrigin = null
         }
         socketStatus = Status.DISCONNECTED
+        if (wasConnected) liveUpdates?.onSocketDisconnected()
         reconnectPolicy.reset()
         connect(reason)
     }
@@ -378,7 +399,9 @@ class WebSocketHandler : WebSocketListener() {
      * external trigger (Tor back up, network back, UI connect) re-arms us.
      */
     private fun closeAndStop() {
+        var wasConnected = false
         synchronized(socketMutex) {
+            wasConnected = socketState == SocketState.CONNECTED
             reconnectJob?.cancel()
             reconnectJob = null
             socket?.cancel()
@@ -387,6 +410,7 @@ class WebSocketHandler : WebSocketListener() {
             acceptedOrigin = null
         }
         socketStatus = Status.DISCONNECTED
+        if (wasConnected) liveUpdates?.onSocketDisconnected()
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
@@ -456,6 +480,8 @@ class WebSocketHandler : WebSocketListener() {
         if (subscribeNewTx(webSocket) == SubscribeResult.SENT) {
             DojoPushNotices.clear()
         }
+        // #917: re-subscribed, so catch up on anything pushed while down.
+        liveUpdates?.onSocketOpened()
     }
 
     private enum class SubscribeResult { SENT, MISMATCH, FAILED }

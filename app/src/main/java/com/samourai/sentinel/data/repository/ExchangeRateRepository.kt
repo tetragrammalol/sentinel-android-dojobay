@@ -38,6 +38,10 @@ class ExchangeRateRepository {
     private var selectedExchange: ExchangeProviderImpl = exchanges.first()
 
     init {
+        // #920: selectedExchange starts as CoinGecko, so apply the saved
+        // source here. Otherwise every restart fetched from CoinGecko
+        // until the user changed the Exchange setting again.
+        reloadChanges()
         emitChanges()
     }
 
@@ -62,6 +66,9 @@ class ExchangeRateRepository {
     }
 
     fun fetch() {
+        // #920: the provider used is always the saved one, even if the
+        // preference changed without going through the Settings listener.
+        reloadChanges()
         if (prefsUtil.fiatDisabled!!) {
             return;
         }

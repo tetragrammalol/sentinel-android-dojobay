@@ -290,14 +290,17 @@ class HomeActivity : SentinelActivity() {
         // #917: quiet note while live updates from the Dojo websocket are
         // delayed. Display only; it never blocks an action.
         liveUpdatesNoteJob = lifecycleScope.launch {
-            liveUpdates.state.collect { state ->
-                val text = if (SentinelState.isDojoEnabled()) {
-                    liveUpdatesNoteText(this@HomeActivity, state)
-                } else {
-                    null
-                }
-                paintLiveUpdatesNote(binding.liveUpdatesNote, text)
-            }
+            bindLiveUpdatesNote(
+                states = liveUpdates.state,
+                textFor = { state ->
+                    if (SentinelState.isDojoEnabled()) {
+                        liveUpdatesNoteText(this@HomeActivity, state)
+                    } else {
+                        null
+                    }
+                },
+                render = { text -> paintLiveUpdatesNote(binding.liveUpdatesNote, text) },
+            )
         }
 
         // NOTE: the toolbar indicator is wired up in setNetWorkMenu(), once the

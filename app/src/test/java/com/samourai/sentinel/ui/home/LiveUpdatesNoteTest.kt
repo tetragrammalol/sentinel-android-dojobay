@@ -4,7 +4,16 @@ import android.app.Application
 import android.view.View
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
+import com.samourai.sentinel.service.DojoLiveUpdatesController
 import com.samourai.sentinel.service.LiveUpdatesCause
+import com.samourai.sentinel.ui.collectionDetails.receive.RECEIVE_NOTE_GRACE_MS
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import com.samourai.sentinel.service.LiveUpdatesPhase
 import com.samourai.sentinel.service.LiveUpdatesState
 import org.junit.Assert.assertEquals
@@ -65,5 +74,117 @@ class LiveUpdatesNoteTest {
         assertFalse(view.isClickable)
         paintLiveUpdatesNote(view, null)
         assertEquals(View.GONE, view.visibility)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun TestScope.bind(states: MutableStateFlow<LiveUpdatesState>): TextView {
+        val view = TextView(ctx)
+        view.visibility = View.GONE
+        backgroundScope.launch {
+            bindLiveUpdatesNote(
+                states = states,
+                textFor = { liveUpdatesNoteText(ctx, it) },
+                render = { paintLiveUpdatesNote(view, it) },
+                clock = { testScheduler.currentTime },
+            )
+        }
+        runCurrent()
+        return view
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `a brief drop that recovers within the Receive grace delay never shows the note`() = runTest {
+        val states = MutableStateFlow(LiveUpdatesState())
+        val view = bind(states)
+        states.value = LiveUpdatesState(LiveUpdatesPhase.RECONNECTING, LiveUpdatesCause.DOJO)
+        runCurrent()
+        assertEquals(View.GONE, view.visibility)
+
+        advanceTimeBy(RECEIVE_NOTE_GRACE_MS - 1)
+        runCurrent()
+        assertEquals(View.GONE, view.visibility)
+
+        states.value = LiveUpdatesState(LiveUpdatesPhase.LIVE, null)
+        runCurrent()
+        assertEquals(View.GONE, view.visibility)
+        advanceTimeBy(RECEIVE_NOTE_GRACE_MS * 3)
+        runCurrent()
+        assertEquals(View.GONE, view.visibility)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `a drop that lasts shows the latest note after the Receive grace delay and recovery hides it at once`() = runTest {
+        val states = MutableStateFlow(LiveUpdatesState())
+        val view = bind(states)
+        states.value = LiveUpdatesState(LiveUpdatesPhase.RECONNECTING, LiveUpdatesCause.TOR)
+        runCurrent()
+        advanceTimeBy(RECEIVE_NOTE_GRACE_MS / 2)
+        runCurrent()
+
+        // A later update does not restart the grace delay.
+        val polling = LiveUpdatesState(LiveUpdatesPhase.DEGRADED_POLLING, LiveUpdatesCause.DOJO)
+        states.value = polling
+        runCurrent()
+        assertEquals(View.GONE, view.visibility)
+
+        advanceTimeBy(RECEIVE_NOTE_GRACE_MS - RECEIVE_NOTE_GRACE_MS / 2)
+        runCurrent()
+        assertEquals(View.VISIBLE, view.visibility)
+        assertEquals(liveUpdatesNoteText(ctx, polling), view.text.toString())
+
+        val tor = LiveUpdatesState(LiveUpdatesPhase.DEGRADED_POLLING, LiveUpdatesCause.TOR)
+        states.value = tor
+        runCurrent()
+        assertEquals(View.VISIBLE, view.visibility)
+        assertEquals(liveUpdatesNoteText(ctx, tor), view.text.toString())
+
+        states.value = LiveUpdatesState(LiveUpdatesPhase.LIVE, null)
+        runCurrent()
+        assertEquals(View.GONE, view.visibility)
+
+        // The next drop gets its own grace delay.
+        states.value = LiveUpdatesState(LiveUpdatesPhase.RECONNECTING, LiveUpdatesCause.DOJO)
+        runCurrent()
+        assertEquals(View.GONE, view.visibility)
+        advanceTimeBy(RECEIVE_NOTE_GRACE_MS)
+        runCurrent()
+        assertEquals(View.VISIBLE, view.visibility)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `cancelling the binding cancels a pending note and a new binding applies the grace delay`() = runTest {
+        val controller = DojoLiveUpdatesController(
+            scope = backgroundScope,
+            refreshWatched = {},
+            syncRoundInFlight = { false },
+            causeNow = { LiveUpdatesCause.DOJO },
+        )
+        controller.onSocketOpened()
+        controller.onSocketDisconnected()
+        val states = MutableStateFlow(controller.state.value)
+        val rendered = mutableListOf<String?>()
+        val job = backgroundScope.launch {
+            bindLiveUpdatesNote(
+                states = states,
+                textFor = { liveUpdatesNoteText(ctx, it) },
+                render = { rendered.add(it) },
+                clock = { testScheduler.currentTime },
+            )
+        }
+        runCurrent()
+        job.cancel()
+        runCurrent()
+        advanceTimeBy(RECEIVE_NOTE_GRACE_MS * 2)
+        runCurrent()
+        assertTrue(rendered.all { it == null })
+
+        val view = bind(states)
+        assertEquals(View.GONE, view.visibility)
+        advanceTimeBy(RECEIVE_NOTE_GRACE_MS)
+        runCurrent()
+        assertEquals(View.VISIBLE, view.visibility)
     }
 }

@@ -913,6 +913,11 @@
     <string name="send_reuse_no_fresh">No fresh address was found in %1$s within the next 100 addresses.</string>
     <string name="send_reuse_sync_never">never</string>
     <!-- #729: one message when Sentinel cannot confirm an own address is unused: on the picked address, the swap card and the review. %1$s is the collection, %2$s the last time it synced. -->
+    <!-- #917: live updates from the Dojo websocket are delayed. -->
+    <string name="live_updates_reconnecting_tor">Live updates are delayed while Tor reconnects. Your balance updates when the connection is back.</string>
+    <string name="live_updates_reconnecting_dojo">Live updates are delayed while Sentinel reconnects to your Dojo. Your balance updates when the connection is back.</string>
+    <string name="live_updates_polling_tor">Live updates are delayed because Tor is not connected. Sentinel keeps checking for updates in the meantime.</string>
+    <string name="live_updates_polling_dojo">Live updates are delayed because the connection to your Dojo keeps dropping. Sentinel keeps checking for updates in the meantime.</string>
     <string name="send_freshness_syncing">Sentinel couldn\'t confirm this address is unused yet: %1$s is syncing now. Last synced: %2$s.</string>
     <string name="send_freshness_failed">Sentinel couldn\'t confirm this address is unused: the last sync of %1$s failed. Last synced: %2$s.</string>
     <string name="send_freshness_incomplete">Sentinel couldn\'t confirm this address is unused: the last sync of %1$s did not read all of its history. Last synced: %2$s.</string>

@@ -79,6 +79,7 @@ internal sealed interface DestinationSwapStatus {
         val fromBip21Request: Boolean = false,
         val freshness: FreshnessState = FreshnessState.CONFIRMED,
         val lastGoodSync: Long = 0L,
+        val redirectedFromSelectedAccount: Boolean = false,
     ) : DestinationSwapStatus
 
     /**
@@ -111,6 +112,7 @@ internal sealed interface DestinationSwapStatus {
         val reason: ReuseReason? = null,
         val chain: Int? = null,
         val index: Int? = null,
+        val accountSelection: Boolean = false,
     ) : DestinationSwapStatus
 }
 
@@ -454,6 +456,15 @@ internal fun buildDestinationSwapCardModel(
             text.get(R.string.swap_card_fresh_caption, freshCollection, status.freshIndex)
         }
         val body = when {
+            status.redirectedFromSelectedAccount && status.originalWhirlpool != null ->
+                text.get(
+                    R.string.swap_card_body_selected_whirlpool,
+                    origCollection,
+                    whirlpoolDisplayName(text, status.originalWhirlpool),
+                    freshCollection,
+                )
+            status.redirectedFromSelectedAccount ->
+                text.get(R.string.swap_card_body_selected_redirect, freshCollection)
             status.originalWhirlpool != null -> {
                 val wpName = whirlpoolDisplayName(text, status.originalWhirlpool)
                 text.get(R.string.swap_card_body_whirlpool, origCollection, wpName, freshCollection)
@@ -498,6 +509,21 @@ internal fun buildDestinationSwapCardModel(
     }
 
     is DestinationSwapStatus.WarningOnly -> {
+        if (status.accountSelection) {
+            val col = status.collectionLabels.firstOrNull()?.ifBlank { null }
+                ?: text.get(R.string.swap_card_this_collection)
+            val body = when (status.kind) {
+                DestinationWarningKind.SINGLE_ADDRESS ->
+                    text.get(R.string.swap_card_single_body)
+                DestinationWarningKind.NO_FRESH_ADDRESS ->
+                    text.get(R.string.swap_card_selected_no_fresh_body, col)
+                else -> text.get(R.string.swap_card_selected_no_deposit_body, col)
+            }
+            DestinationSwapCardModel(
+                title = text.get(R.string.swap_card_selected_warning_title),
+                body = body,
+            )
+        } else {
         val usedTitle = if (status.reason == ReuseReason.HANDED_OUT) {
             text.get(R.string.swap_card_already_shared)
         } else {
@@ -535,6 +561,7 @@ internal fun buildDestinationSwapCardModel(
                     body = text.get(R.string.swap_card_multiple_body, names),
                 )
             }
+        }
         }
     }
 }

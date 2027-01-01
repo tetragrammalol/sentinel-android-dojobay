@@ -1942,6 +1942,11 @@ class SendViewModel : ViewModel() {
      * publishes.
      */
     fun setOwnDestination(collectionId: String, pub: PubKeyModel) {
+        if (pub.type == AddressTypes.ADDRESS || !isPlainAccount(accountNumberOf(pub.pubKey))) {
+            val collection = readOwnOutputCollections().firstOrNull { it.id == collectionId }
+            startRedirectedOwnWalk(collectionId, pub, collection, depositForOwnDestination(collection, pub))
+            return
+        }
         startOwnWalk(
             collectionId = collectionId,
             pub = pub,
@@ -1950,6 +1955,115 @@ class SendViewModel : ViewModel() {
             exclude = emptySet(),
             fromSwap = false,
         )
+    }
+
+    private data class OwnRedirect(
+        val source: PubKeyModel,
+        val collectionLabel: String,
+    )
+
+    private fun depositForOwnDestination(collection: PubKeyCollection?, pub: PubKeyModel): PubKeyModel? {
+        if (collection == null) return null
+        return ownScriptFormOf(pub.type)?.let { depositFor(collection, pub, it, SentinelState.isTestNet()) }
+    }
+
+    private fun startRedirectedOwnWalk(
+        collectionId: String,
+        pub: PubKeyModel,
+        collection: PubKeyCollection?,
+        deposit: PubKeyModel?,
+        exclude: Set<String> = emptySet(),
+        fromSwap: Boolean = false,
+        expected: Pair<String, Int>? = null,
+    ) {
+        if (deposit == null || pubIsCrossNetwork(pub, SentinelState.isTestNet())) {
+            // The walk refuses a cross-network key, or shows the warning
+            // card when there is no Deposit account to use.
+            invalidateReviewedSnapshot()
+            ownDestinationJob?.cancel()
+            ++destinationGeneration
+            lastConfirmedFromSwap = false
+            clearOwnFreshness()
+            if (pubIsCrossNetwork(pub, SentinelState.isTestNet())) {
+                destination = Destination.External("")
+                address = ""
+                destinationWalkedIndex = null
+                _reusedAddress.value = null
+                _destinationNotice.value =
+                    if (SentinelState.isTestNet()) R.string.send_destination_cross_network_testnet
+                    else R.string.send_destination_cross_network_mainnet
+                clearPendingSingleRestore()
+                prepareSpend()
+                return
+            }
+            failOwnDestinationRedirect(
+                pub = pub,
+                collectionLabel = collection?.collectionLabel.orEmpty(),
+                noDeposit = true,
+                keepTypedAddress = expected != null,
+            )
+            return
+        }
+        val holders = readOwnOutputCollections().plus(listOfNotNull(collection)).flatMap { c ->
+            c.pubs.filter { it.pubKey == deposit.pubKey }.map { c.id to it }
+        }
+        startOwnWalk(
+            collectionId = collectionId,
+            pub = deposit,
+            start = (holders.maxOfOrNull { it.second.account_index } ?: deposit.account_index)
+                .coerceAtLeast(deposit.account_index),
+            historyKeys = (holders.map { it.first to it.second.pubKey } + (collectionId to deposit.pubKey)).distinct(),
+            exclude = exclude,
+            fromSwap = fromSwap,
+            expected = expected,
+            redirect = OwnRedirect(pub, collection?.collectionLabel.orEmpty()),
+        )
+    }
+
+    private fun clearPendingSingleRestore() {
+        pendingSingleOwnOldAddress = null
+        pendingSingleSwapOrigin = null
+        pendingSingleFromBip21 = false
+    }
+
+    /** No fresh address can be derived for this selection: keep what was saved, if anything, and only warn. */
+    private fun failOwnDestinationRedirect(
+        pub: PubKeyModel,
+        collectionLabel: String,
+        noDeposit: Boolean,
+        keepTypedAddress: Boolean = false,
+    ) {
+        val saved = pendingSingleOwnOldAddress
+        clearPendingSingleRestore()
+        ownOutputWarmJob?.cancel()
+        ownOutputWarmJob = null
+        ownOutputWarmAddress = null
+        _reusedAddress.value = null
+        clearOwnFreshness()
+        val retained = if (keepTypedAddress) {
+            address
+        } else if (!saved.isNullOrBlank()) {
+            saved
+        } else if (pub.type == AddressTypes.ADDRESS) {
+            pub.pubKey.trim()
+        } else {
+            ""
+        }
+        if (!keepTypedAddress) {
+            destination = Destination.External(retained)
+            address = retained
+            destinationWalkedIndex = null
+        }
+        _destinationSwapStatus.value = DestinationSwapStatus.WarningOnly(
+            address = retained,
+            kind = if (!noDeposit) DestinationWarningKind.NO_FRESH_ADDRESS
+                else if (pub.type == AddressTypes.ADDRESS) DestinationWarningKind.SINGLE_ADDRESS
+                else DestinationWarningKind.NO_DEPOSIT_ACCOUNT,
+            collectionLabels = listOf(collectionLabel),
+            whirlpool = if (pub.type == AddressTypes.ADDRESS) null else WhirlpoolAccount.of(accountNumberOf(pub.pubKey)),
+            accountSelection = true,
+        )
+        prepareSpend()
     }
 
     /**
@@ -2135,6 +2249,10 @@ class SendViewModel : ViewModel() {
         exclude: Set<String>,
         activeIsTestnet: Boolean,
     ): Pair<FreshWalk, Boolean> {
+        // Final guard for every fresh-address walk, including sync rechecks.
+        if (pub.type == AddressTypes.ADDRESS || !isPlainAccount(accountNumberOf(pub.pubKey))) {
+            return FreshWalk.Exhausted(emptyList()) to false
+        }
         val historyAddresses = HashSet<String>()
         for ((collectionId, pubKey) in historyKeys.distinct()) {
             txDao.getAllForPub(collectionId, pubKey)
@@ -2182,6 +2300,7 @@ class SendViewModel : ViewModel() {
         fromSwap: Boolean,
         expected: Pair<String, Int>? = null,
         attempt: Int = 0,
+        redirect: OwnRedirect? = null,
     ) {
         invalidateReviewedSnapshot()
         ownDestinationJob?.cancel()
@@ -2204,6 +2323,18 @@ class SendViewModel : ViewModel() {
         // (#646 leg 4) - and any future caller of this door inherits
         // the refusal.
         val activeIsTestnet = SentinelState.isTestNet()
+        if (!pubIsCrossNetwork(pub, activeIsTestnet) &&
+            (pub.type == AddressTypes.ADDRESS || !isPlainAccount(accountNumberOf(pub.pubKey)))
+        ) {
+            // The same exclusion as batch rows: use the Deposit account of
+            // this address type, or warn without deriving a fresh address.
+            val col = readOwnOutputCollections().firstOrNull { it.id == collectionId }
+            startRedirectedOwnWalk(
+                collectionId, pub, col, depositForOwnDestination(col, pub),
+                exclude = exclude, fromSwap = fromSwap, expected = expected,
+            )
+            return
+        }
         if (pubIsCrossNetwork(pub, activeIsTestnet)) {
             destination = Destination.External("")
             address = ""
@@ -2243,6 +2374,7 @@ class SendViewModel : ViewModel() {
                         // address while this walk ran. Walk again, past it.
                         startOwnWalk(
                             collectionId, pub, start, historyKeys, exclude, fromSwap, expected, attempt + 1,
+                            redirect = redirect,
                         )
                         return@withContext
                     }
@@ -2287,13 +2419,16 @@ class SendViewModel : ViewModel() {
                             _destinationSwapStatus.value = DestinationSwapStatus.AutoSwapped(
                                 originalAddress = savedOrigin ?: oldRestoredAddr,
                                 originalCollectionId = collectionId,
-                                originalCollectionLabel = collection?.collectionLabel.orEmpty(),
-                                originalChain = 0,
+                                originalCollectionLabel = collection?.collectionLabel ?: redirect?.collectionLabel.orEmpty(),
+                                originalChain = if (redirect?.source?.type == AddressTypes.ADDRESS) null else 0,
                                 originalIndex = null,
-                                originalWhirlpool = null,
+                                originalWhirlpool = redirect?.source
+                                    ?.takeIf { it.type != AddressTypes.ADDRESS }
+                                    ?.let { WhirlpoolAccount.of(accountNumberOf(it.pubKey)) },
+                                redirectedFromSelectedAccount = redirect != null,
                                 freshAddress = found.address,
                                 freshCollectionId = collectionId,
-                                freshCollectionLabel = collection?.collectionLabel.orEmpty(),
+                                freshCollectionLabel = collection?.collectionLabel ?: redirect?.collectionLabel.orEmpty(),
                                 freshPubKey = pub.pubKey,
                                 freshIndex = found.index,
                                 reason = DestinationSwapReason.USED_SINCE_SELECTED,
@@ -2315,7 +2450,9 @@ class SendViewModel : ViewModel() {
                         // The walk found an address the re-derivation does
                         // not reproduce. Refuse - never hand out an
                         // unmatched pair.
-                        if (expected != null) {
+                        if (redirect != null && expected == null) {
+                            failOwnDestinationRedirect(redirect.source, redirect.collectionLabel, noDeposit = false)
+                        } else if (expected != null) {
                             // A swap must leave the typed address untouched
                             // and re-preview the card, the same as a preview
                             // that moved on.
@@ -2329,7 +2466,9 @@ class SendViewModel : ViewModel() {
                     }
                     else -> {
                         destinationWalkedIndex = null
-                        if (expected != null) {
+                        if (redirect != null && expected == null) {
+                            failOwnDestinationRedirect(redirect.source, redirect.collectionLabel, noDeposit = false)
+                        } else if (expected != null) {
                             // A swap that finds no fresh address keeps To
                             // as typed; the card re-reads and shows its
                             // no-fresh-address state.
@@ -3987,7 +4126,17 @@ class SendViewModel : ViewModel() {
                     pendingSingleOwnOldAddress = ownTarget.lastAddress?.takeIf { it.isNotBlank() }
                     pendingSingleSwapOrigin = payment.swappedFromAddress
                     pendingSingleFromBip21 = payment.fromBip21Request
-                    setOwnDestination(ownTarget.collectionId, pub)
+                    if (pub.type == AddressTypes.ADDRESS || !isPlainAccount(accountNumberOf(pub.pubKey))) {
+                        // Check the saved account against its collection before
+                        // restoring: Whirlpool and watched addresses never supply
+                        // a fresh address.
+                        pendingSingleOwnOldAddress = pendingSingleOwnOldAddress
+                            ?: payment.address.takeIf { it.isNotBlank() }
+                        val deposit = depositForOwnDestination(col, pub)
+                        startRedirectedOwnWalk(ownTarget.collectionId, pub, col, deposit)
+                    } else {
+                        setOwnDestination(ownTarget.collectionId, pub)
+                    }
                 } else {
                     setDestinationAddress(payment.address)
                 }

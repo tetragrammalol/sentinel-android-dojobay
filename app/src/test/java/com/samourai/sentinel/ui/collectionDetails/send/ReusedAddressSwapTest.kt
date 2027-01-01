@@ -1221,6 +1221,145 @@ class ReusedAddressSwapTest {
         assertTrue(decision.recomposeEnabled)
     }
 
+    private fun mixedCollection(kind: WhirlpoolAccount, withDeposit: Boolean): Pair<Account, PubKeyCollection> {
+        val mixed = Account(params, seedByte = 31, receive = 3, change = 0, account = kind.number)
+        val pubs = arrayListOf(mixed.pub.copy(label = "Mixed"))
+        if (withDeposit) pubs.add(spending.pub)
+        val col = PubKeyCollection(collectionLabel = "Desktop", id = "desktop", pubs = pubs, isImportFromWallet = true)
+        col.lastRefreshed = 1_764_000_000_000L
+        seedCollections(col)
+        return mixed to col
+    }
+
+    private fun ownDestinationDraft(vm: SendViewModel, pub: PubKeyModel, savedAddress: String): SendDraft {
+        val draft = capture(vm)
+        return draft.copy(
+            payments = listOf(
+                DraftPayment(
+                    address = savedAddress,
+                    amountSats = 50_000L,
+                    entrySource = BatchEntrySource.PICKED,
+                    ownTarget = DraftOwnTarget("desktop", "Desktop", pub.pubKey, savedAddress),
+                ),
+            ),
+        )
+    }
+
+    private fun recordWalks(vm: SendViewModel): MutableList<String> {
+        val walked = java.util.Collections.synchronizedList(mutableListOf<String>())
+        vm.walkAddressVerified = { address, pub, index ->
+            walked += pub.pubKey
+            walkAddressMatches(address, pub.pubKey, pub.type, index)
+        }
+        return walked
+    }
+
+    @Test
+    fun `picking a Whirlpool account on single send uses a fresh Deposit address`() {
+        for (kind in WhirlpoolAccount.values()) {
+            viewModels.clear()
+            val (mixed, col) = mixedCollection(kind, withDeposit = true)
+            val vm = sendViewModel()
+            vm.ownOutputCollections = { listOf(col) }
+            val walked = recordWalks(vm)
+            vm.setOwnDestination("desktop", col.pubs.first())
+            waitUntil { vm.destinationWalkIndex() != null }
+            assertEquals(kind.name, spending.receiveAt(2), vm.destinationAddress())
+            assertEquals(listOf(spending.pub.pubKey), walked.toList())
+            assertNotEquals(mixed.receiveAt(3), vm.destinationAddress())
+        }
+    }
+
+    @Test
+    fun `picking a Whirlpool account or watched address on single send without Deposit warns only`() {
+        for (kind in WhirlpoolAccount.values()) {
+            viewModels.clear()
+            val (_, col) = mixedCollection(kind, withDeposit = false)
+            // A Whirlpool account renamed "Deposit" is still not a Deposit account.
+            col.pubs[0] = col.pubs[0].copy(label = "Deposit")
+            seedCollections(col)
+            val vm = sendViewModel()
+            vm.ownOutputCollections = { listOf(col) }
+            val walked = recordWalks(vm)
+            vm.setOwnDestination("desktop", col.pubs.first())
+            waitFor(100)
+            val warning = vm.destinationSwapStatus.value as DestinationSwapStatus.WarningOnly
+            assertEquals(DestinationWarningKind.NO_DEPOSIT_ACCOUNT, warning.kind)
+            assertEquals(kind, warning.whirlpool)
+            assertNull(vm.destinationAddress())
+            assertTrue(walked.isEmpty())
+            assertNull(buildDestinationSwapCardModel(
+                destinationSwapCardText(ApplicationProvider.getApplicationContext<Application>()), warning,
+            )!!.actionLabel)
+        }
+
+        viewModels.clear()
+        val watched = outside
+        val watchedPub = PubKeyModel(pubKey = watched, label = "Watched", type = AddressTypes.ADDRESS)
+        val col = PubKeyCollection(collectionLabel = "Watched", id = "watched", pubs = arrayListOf(watchedPub))
+        seedCollections(col)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(col) }
+        val walked = recordWalks(vm)
+        vm.setOwnDestination("watched", watchedPub)
+        waitFor(100)
+        val warning = vm.destinationSwapStatus.value as DestinationSwapStatus.WarningOnly
+        assertEquals(DestinationWarningKind.SINGLE_ADDRESS, warning.kind)
+        assertEquals(watched, vm.destinationAddress())
+        assertTrue(walked.isEmpty())
+    }
+
+    @Test
+    fun `a restored single draft on a Whirlpool account swaps to a fresh Deposit address`() {
+        for (kind in WhirlpoolAccount.values()) {
+            viewModels.clear()
+            val (mixed, col) = mixedCollection(kind, withDeposit = true)
+            val saved = mixed.receiveAt(3)
+            val vm = sendViewModel()
+            vm.ownOutputCollections = { listOf(col) }
+            val walked = recordWalks(vm)
+            val draft = ownDestinationDraft(vm, col.pubs.first(), saved).copy(psbtExportedOrShared = true)
+            vm.restoreDraft(draft)
+            waitUntil { vm.destinationSwapStatus.value is DestinationSwapStatus.AutoSwapped }
+            val status = vm.destinationSwapStatus.value as DestinationSwapStatus.AutoSwapped
+            assertEquals(saved, status.originalAddress)
+            assertEquals(kind, status.originalWhirlpool)
+            assertEquals(spending.pub.pubKey, status.freshPubKey)
+            assertEquals(spending.receiveAt(2), vm.destinationAddress())
+            assertEquals(listOf(spending.pub.pubKey), walked.toList())
+            assertTrue(vm.draftRestoreChanges.value.orEmpty().contains(DraftRestoreChange.AlreadyPreparedForSigning))
+        }
+    }
+
+    @Test
+    fun `a restored single draft on a Whirlpool account without Deposit keeps its address and warns`() {
+        val (mixed, col) = mixedCollection(WhirlpoolAccount.POSTMIX, withDeposit = false)
+        val saved = mixed.receiveAt(3)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(col) }
+        val walked = recordWalks(vm)
+        vm.restoreDraft(ownDestinationDraft(vm, col.pubs.first(), saved))
+        waitFor(200)
+        val warning = vm.destinationSwapStatus.value as DestinationSwapStatus.WarningOnly
+        assertEquals(DestinationWarningKind.NO_DEPOSIT_ACCOUNT, warning.kind)
+        assertEquals(saved, vm.destinationAddress())
+        assertTrue(walked.isEmpty())
+    }
+
+    @Test
+    fun `a redirected single send whose Deposit address cannot be verified warns only`() {
+        val (mixed, col) = mixedCollection(WhirlpoolAccount.POSTMIX, withDeposit = true)
+        val saved = mixed.receiveAt(3)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(col) }
+        vm.walkAddressVerified = { _, _, _ -> false }
+        vm.restoreDraft(ownDestinationDraft(vm, col.pubs.first(), saved))
+        waitUntil { vm.destinationSwapStatus.value is DestinationSwapStatus.WarningOnly }
+        val warning = vm.destinationSwapStatus.value as DestinationSwapStatus.WarningOnly
+        assertEquals(DestinationWarningKind.NO_FRESH_ADDRESS, warning.kind)
+        assertEquals(saved, vm.destinationAddress())
+    }
+
     // --- sweep ---
 
     private fun sweepCheck(original: String, history: Set<String>, kept: Boolean = false) = runBlocking {

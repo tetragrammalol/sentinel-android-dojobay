@@ -35,4 +35,9 @@
     <string name="swap_card_no_deposit_body">%1$s has no Deposit account of this address type, so Sentinel cannot swap to a fresh address. Whirlpool accounts are not for receiving.</string>
     <string name="swap_card_no_fresh_body">No fresh address was found in %1$s within the next 100 addresses. Reusing it links your payments on chain.</string>
     <string name="swap_card_multiple_body">This address appears in more than one collection (%1$s), so Sentinel kept it rather than guessing. Pick a fresh address from the collection you want to pay.</string>
+    <string name="swap_card_body_selected_whirlpool">Whirlpool accounts are not for receiving. Sentinel switched from %1$s %2$s to a fresh Deposit address in %3$s.</string>
+    <string name="swap_card_body_selected_redirect">Sentinel switched to a fresh Deposit address in %1$s.</string>
+    <string name="swap_card_selected_warning_title">Sentinel did not choose a fresh address</string>
+    <string name="swap_card_selected_no_deposit_body">%1$s has no Deposit account of this address type. Choose another collection or enter a fresh address. Whirlpool accounts are not for receiving.</string>
+    <string name="swap_card_selected_no_fresh_body">Sentinel could not verify a fresh address in %1$s. Choose another collection or enter a fresh address.</string>
 </resources>

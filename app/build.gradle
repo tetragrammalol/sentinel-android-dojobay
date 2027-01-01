@@ -295,6 +295,9 @@ def logcatGates = files(
 )
 tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
     inputs.files(logcatGates)
+    // Robolectric's Android jars bundle an older CBOR library. Use the same
+    // CBOR library as the app, which Hummingbird needs for secure decoding.
+    systemProperty "org.robolectric.packagesToNotAcquire", "co.nstant.in.cbor."
     // Robolectric fetches its android-all jars at test time. Maven Central
     // rate-limits shared GitHub runner IPs (HTTP 429); CI can pass a mirror.
     def robolectricRepoUrl = findProperty("sentinel.robolectricRepoUrl")
@@ -401,7 +404,7 @@ implementation 'it.unimi.dsi:fastutil:8.3.0'   // boltzmann public API exposes f
     implementation "io.matthewnelson.kmp-tor:runtime:2.6.0"
     implementation "io.github.rodvar.kmp-tor:resource-noexec-tor:409.16.0"
     implementation (project(':hummingbird-android'))
-    implementation ('com.sparrowwallet:hummingbird:1.7.4')
+    implementation ('com.sparrowwallet:hummingbird:1.8.0')
 }
 
 // #573: lock the classpaths that ship in a release APK. The resolved

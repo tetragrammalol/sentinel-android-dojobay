@@ -54,11 +54,6 @@ internal suspend fun checkSweepDestination(
     } catch (_: Exception) {
         emptyList()
     }
-    val histories = HashMap<Pair<String, String>, Set<String>>()
-    for (m in matches) {
-        val key = m.collectionId to m.pubKey
-        if (key !in histories) histories[key] = historyOf(m.collectionId, m.pubKey)
-    }
     // When the scan did not find the address, claim it for the chosen account
     // only if that account really derives it: a single watched address must be
     // that very address, and an HD account must derive it on its receive chain
@@ -66,6 +61,12 @@ internal suspend fun checkSweepDestination(
     // assumed to be ours, so it is left unchanged.
     val effectiveMatches = matches.ifEmpty {
         verifiedSelectedMatch(originalAddress, selectedPub, collections, params)
+    }
+    // Include the verified fallback so its Dojo history is checked too.
+    val histories = HashMap<Pair<String, String>, Set<String>>()
+    for (m in effectiveMatches) {
+        val key = m.collectionId to m.pubKey
+        if (key !in histories) histories[key] = historyOf(m.collectionId, m.pubKey)
     }
     val keptKey = if (keptOriginal) ownScriptKey(script) else null
     val status = evaluateDestinationReuse(

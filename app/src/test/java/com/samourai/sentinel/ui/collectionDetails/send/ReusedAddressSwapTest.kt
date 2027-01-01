@@ -1309,6 +1309,48 @@ class ReusedAddressSwapTest {
         assertEquals(watched, result.destinationAddress)
     }
 
+    @Test
+    fun `a sweep whose scan misses the chosen address still swaps on Dojo history reuse`() {
+        // The chosen account's counter is ahead of the collection snapshot, so
+        // the scan misses the address and only the verified fallback finds it.
+        val ahead = spending.pub.copy(account_index = 200)
+        val current = spending.receiveAt(200)
+        val col = desktop(lastRefreshed = 1_764_000_000_000L)
+        val scanned = identifyOwnOutputs(listOf(scriptOf(current)), listOf(col), params, false)
+        assertTrue("the scan must miss this address", scanned[ownScriptKey(scriptOf(current))].orEmpty().isEmpty())
+
+        val fresh = sweepCheckWith(current, ahead, listOf(col), emptySet())
+        assertEquals(DestinationSwapStatus.Unchanged, fresh.status)
+        assertEquals(current, fresh.destinationAddress)
+
+        val requested = mutableListOf<Pair<String, String>>()
+        val result = runBlocking {
+            com.samourai.sentinel.ui.tools.sweep.checkSweepDestination(
+                originalAddress = current,
+                selectedPub = ahead,
+                collections = listOf(col),
+                params = params,
+                activeIsTestnet = false,
+                historyOf = { c, p ->
+                    requested += c to p
+                    if (c == "desktop" && p == spending.pub.pubKey) setOf(current) else emptySet()
+                },
+                labelled = emptySet(),
+                isRecentlyPaid = { false },
+                keptOriginal = false,
+                syncStateOf = { FreshnessState.CONFIRMED },
+                lastSyncOf = { 1_764_000_000_000L },
+            )
+        }
+        assertTrue(requested.contains("desktop" to spending.pub.pubKey))
+        assertTrue("Dojo history must swap the used address, got " + result.status, result.status is DestinationSwapStatus.AutoSwapped)
+        val status = result.status as DestinationSwapStatus.AutoSwapped
+        assertEquals(current, status.originalAddress)
+        assertEquals(DestinationSwapReason.RECEIVED_FUNDS, status.reason)
+        assertEquals(spending.receiveAt(200 + 1), result.destinationAddress)
+    }
+
+    @Test
     fun `a sweep keeps the original used address when the user chose to keep it`() {
         val used = spending.receiveAt(0)
         val result = sweepCheck(used, setOf(used), kept = true)

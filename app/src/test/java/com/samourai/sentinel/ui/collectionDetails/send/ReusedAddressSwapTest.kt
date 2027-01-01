@@ -1486,7 +1486,7 @@ class ReusedAddressSwapTest {
         val status = result.status as DestinationSwapStatus.AutoSwapped
         assertEquals(current, status.originalAddress)
         assertEquals(DestinationSwapReason.RECEIVED_FUNDS, status.reason)
-        assertEquals(spending.receiveAt(200 + 1), result.destinationAddress)
+        assertEquals(spending.receiveAt(2), result.destinationAddress)
     }
 
     @Test

@@ -1062,8 +1062,10 @@ class BatchSendFragmentUiTest {
             assertEquals(View.VISIBLE, action.visibility)
 
             // Binding the row again shows the same note.
-            state.value = state.value!!.let { it.copy(rows = it.rows.toList()) }
-            state.value = state.value!!.copy()
+            note.visibility = View.GONE
+            val render = SendFragment::class.java.getDeclaredMethod("renderBatchSendState", BatchSendState::class.java)
+            render.isAccessible = true
+            render.invoke(fragment, state.value!!)
             settle()
             assertEquals(View.VISIBLE, rows(fragment).getChildAt(0).findViewById<View>(R.id.batchRowSwapSyncNote).visibility)
 
@@ -1074,10 +1076,11 @@ class BatchSendFragmentUiTest {
             assertTrue(note.text.toString(), note.text.toString().contains("failed"))
             assertTrue(action.isEnabled)
 
+            health.clear(zpub)
             health.markSynced(zpub, 1_764_000_100_000L, incompleteHistory = false)
             bus.value = com.samourai.sentinel.core.SyncState.Success(1_764_000_100_000L)
             settle()
-            assertEquals(View.GONE, note.visibility)
+            assertEquals(note.text.toString(), View.GONE, note.visibility)
         } finally {
             bus.value = com.samourai.sentinel.core.SyncState.Idle
             health.clearAll()

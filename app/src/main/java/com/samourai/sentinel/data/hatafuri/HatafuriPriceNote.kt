@@ -39,4 +39,11 @@ object HatafuriPriceNote {
         if (nowMs - dataTimeMs > HatafuriPriceParser.STALE_AFTER_MS) return Note.OUT_OF_DATE
         return Note.NONE
     }
+
+    /** Milliseconds until a reading becomes stale, matching decide(). */
+    fun delayUntilStale(dataTimeMs: Long, nowMs: Long): Long? {
+        if (dataTimeMs <= 0L) return null
+        val staleAt = dataTimeMs + HatafuriPriceParser.STALE_AFTER_MS + 1L
+        return if (staleAt > nowMs) staleAt - nowMs else null
+    }
 }

@@ -18,6 +18,7 @@ import com.samourai.sentinel.api.ApiService.ApiNotConfigured
 import com.samourai.sentinel.core.SentinelState
 import com.samourai.sentinel.data.Tx
 import com.samourai.sentinel.data.repository.ExchangeRateRepository
+import com.samourai.sentinel.data.hatafuri.bindPriceNote
 import com.samourai.sentinel.data.repository.LabelRepository
 import com.samourai.sentinel.data.db.dao.TxEntropyDao
 import com.samourai.sentinel.data.db.entity.LabelEntry
@@ -109,6 +110,7 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet(), com.samourai.sent
     private var hasLabelSnapshot = false
 
     private var _binding: ContentTransactionsDetailsBinding? = null
+    private var txDetailsPriceNoteBinding: com.samourai.sentinel.data.hatafuri.PriceNoteBinding? = null
     private val binding get() = _binding!!
 
     override fun onCreateView(
@@ -130,6 +132,10 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet(), com.samourai.sent
             openTransactionExplorer()
         }
         setTx(tx)
+        txDetailsPriceNoteBinding = binding.txDetailsPriceNote.bindPriceNote(
+            viewLifecycleOwner,
+            onRefresh = { if (_binding != null) paintAmount() },
+        )
         fetchFee()
 
         // Boltzmann entropy row (issue #7): reads the ingest-time cache

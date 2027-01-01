@@ -96,7 +96,7 @@ class ExchangeRateRepository {
      * Recomputed on every read, so a price that ages past two hours is
      * marked the next time a surface renders.
      */
-    fun currentPriceNote(): HatafuriPriceNote.Note {
+    fun currentPriceNote(nowMs: Long = System.currentTimeMillis()): HatafuriPriceNote.Note {
         val source = prefsUtil.exchangeSelection
         if (source != HatafuriPriceNote.HATAFURI_KEY) return HatafuriPriceNote.Note.NONE
         val currency = prefsUtil.selectedCurrency
@@ -120,7 +120,7 @@ class ExchangeRateRepository {
             lastFetchFailed = prefsUtil.hatafuriLastFetchFailed == true,
             hasPrice = hatafuriPrice > 0L && (prefsUtil.exchangeRate ?: 0L) > 1L,
             dataTimeMs = prefsUtil.hatafuriDataTime ?: 0L,
-            nowMs = System.currentTimeMillis(),
+            nowMs = nowMs,
         )
     }
 

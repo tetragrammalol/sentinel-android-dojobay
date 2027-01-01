@@ -40,9 +40,7 @@ import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.data.repository.ExchangeRateRepository
-import com.samourai.sentinel.data.hatafuri.showPriceNote
-import com.samourai.sentinel.util.BalanceDisplayFormatter
-import com.samourai.sentinel.util.BalanceDisplayMode
+import com.samourai.sentinel.data.hatafuri.bindPriceNote
 import com.samourai.sentinel.data.repository.FeeFreshness
 import com.samourai.sentinel.data.repository.FeeRepository
 import com.samourai.sentinel.data.repository.collapsedNormalPerVb
@@ -262,10 +260,9 @@ class SendFragment : Fragment() {
 
         // #921: quiet Hatafuri note under the amount fields. Text only,
         // never blocks entering an amount or composing.
-        exchangeRateRepository.getNoteTick().observe(this.viewLifecycleOwner) { renderPriceNote() }
+        fragmentSpendBinding.priceNote.bindPriceNote(this.viewLifecycleOwner)
         exchangeRateRepository.getRateLive().observe(this.viewLifecycleOwner) {
             rate = it
-            renderPriceNote()
             DecimalFormat.getNumberInstance().currency = Currency.getInstance(rate.currency)
         }
 
@@ -682,16 +679,6 @@ class SendFragment : Fragment() {
             .show(parentFragmentManager, TAG_SCAN)
     }
 
-
-    /** #921: hidden while fiat is hidden, masked or in Street Mode. */
-    private fun renderPriceNote() {
-        val fiatVisible = BalanceDisplayFormatter.showsFiat(
-            BalanceDisplayMode.fromString(prefsUtil.balanceDisplayMode),
-            StreetModeDisplay.masks(prefsUtil.streetMode == true, StreetModeDisplay.Surface.BALANCE),
-            prefsUtil.fiatDisabled == true
-        )
-        fragmentSpendBinding.priceNote.showPriceNote(exchangeRateRepository.currentPriceNote(), fiatVisible)
-    }
 
     private fun sharePsbtAsText() {
         val psbtString = viewModel.psbtLive.value

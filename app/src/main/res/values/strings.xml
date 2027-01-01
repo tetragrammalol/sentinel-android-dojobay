@@ -991,6 +991,10 @@
     <string name="hatafuri_address_invalid" translatable="false">Enter a valid v3 onion address for your Hatafuri.</string>
     <string name="hatafuri_usd_only_title" translatable="false">Hatafuri uses USD only</string>
     <string name="hatafuri_usd_only_message" translatable="false">Hatafuri provides USD prices only. To use another currency, choose a different exchange first. To use Hatafuri, set the currency to USD first. Nothing was changed.</string>
+    <string name="price_source_coingecko" translatable="false">coingecko.com</string>
+    <string name="price_source_cryptocompare" translatable="false">cryptocompare.com</string>
+    <string name="price_source_cexio" translatable="false">cex.io</string>
+    <string name="price_source_hatafuri" translatable="false">Hatafuri (your node)</string>
     <string name="price_may_be_out_of_date" translatable="false">Price may be out of date</string>
     <string name="price_hatafuri_usd_only" translatable="false">Hatafuri provides USD prices only</string>
 </resources>

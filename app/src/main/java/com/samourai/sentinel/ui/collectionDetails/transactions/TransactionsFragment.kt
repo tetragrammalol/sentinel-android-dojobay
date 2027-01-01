@@ -30,7 +30,7 @@ import com.google.android.material.tabs.TabLayoutMediator
 import com.samourai.sentinel.R
 import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.repository.ExchangeRateRepository
-import com.samourai.sentinel.data.hatafuri.showPriceNote
+import com.samourai.sentinel.data.hatafuri.bindPriceNote
 import com.samourai.sentinel.databinding.FragmentTransactionsBinding
 import com.samourai.sentinel.ui.SentinelActivity
 import com.samourai.sentinel.ui.home.homeFiatLine
@@ -73,6 +73,9 @@ class TransactionsFragment : Fragment() {
     private val binding get() = _binding!!
     private val prefsUtil: com.samourai.sentinel.ui.utils.PrefsUtil by inject(com.samourai.sentinel.ui.utils.PrefsUtil::class.java)
     private val exchangeRateRepository: ExchangeRateRepository by inject(ExchangeRateRepository::class.java)
+    private var collectionPriceNoteBinding: com.samourai.sentinel.data.hatafuri.PriceNoteBinding? = null
+    private var listPriceNoteBinding: com.samourai.sentinel.data.hatafuri.PriceNoteBinding? = null
+    private var collectionHeaderScrolled = false
     val indexPubSelected: MutableLiveData<Int> by lazy { MutableLiveData<Int>() }
     val df = DecimalFormat("#")
     private var tabChangeListener: OnTabChangedListener? = null
@@ -105,6 +108,27 @@ class TransactionsFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+
+        // #921: the collection header note sits under its fiat value.
+        // The transaction rows show BTC only; once the header scrolls
+        // away, one shared note pinned below the tabs covers the list.
+        collectionPriceNoteBinding = binding.collectionPriceNote.bindPriceNote(viewLifecycleOwner)
+        listPriceNoteBinding = binding.transactionListPriceNote.bindPriceNote(
+            viewLifecycleOwner,
+            extraVisible = { collectionHeaderScrolled },
+        )
+        (binding.tabLayout.parent as? com.google.android.material.appbar.AppBarLayout)
+            ?.addOnOffsetChangedListener { _, verticalOffset ->
+                val b = _binding
+                if (b != null) {
+                    val header = b.collectionPriceNote.parent as View
+                    val scrolled = header.height > 0 && -verticalOffset >= header.bottom
+                    if (scrolled != collectionHeaderScrolled) {
+                        collectionHeaderScrolled = scrolled
+                        listPriceNoteBinding?.refresh()
+                    }
+                }
+            }
 
         requireActivity().window.statusBarColor = ContextCompat.getColor(requireContext(), R.color.mpm_black)
         requireActivity().window.navigationBarColor = ContextCompat.getColor(requireContext(), R.color.grey_homeActivity)
@@ -219,10 +243,6 @@ class TransactionsFragment : Fragment() {
         fiatBalanceLiveData.observe(viewLifecycleOwner, Observer {
             if (isAdded) setBalance(indexPubSelected.value?.minus(1) ?: -1)
         })
-        // #921: re-render when a price fetch finishes, so the note follows.
-        exchangeRateRepository.getNoteTick().observe(viewLifecycleOwner) {
-            if (isAdded) setBalance(indexPubSelected.value?.minus(1) ?: -1)
-        }
         transactionsViewModel.getMessage().observe(
             this.viewLifecycleOwner
         ) {
@@ -332,8 +352,8 @@ class TransactionsFragment : Fragment() {
             binding.collectionBalanceFiat.text = line.text
             binding.collectionBalanceFiat.visibility = View.VISIBLE
         }
-        // #921: quiet Hatafuri note, only while the fiat line is visible.
-        binding.collectionPriceNote.showPriceNote(exchangeRateRepository.currentPriceNote(), showFiat && mode != BalanceDisplayMode.MASKED)
+        // #921: quiet Hatafuri note, only while fiat is visible.
+        collectionPriceNoteBinding?.refresh()
     }
 
     /**

@@ -24,6 +24,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.samourai.sentinel.R
 import com.samourai.sentinel.data.exchange.HatafuriPriceProvider
 import com.samourai.sentinel.data.hatafuri.HatafuriOnion
+import com.samourai.sentinel.data.hatafuri.priceSourceLabel
 import com.samourai.sentinel.ui.views.codeScanner.CameraFragmentBottomSheet
 import com.samourai.sentinel.core.access.AccessFactory
 import com.samourai.sentinel.core.access.PinAttemptThrottle
@@ -706,10 +707,13 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         }
 
         val entries: Array<CharSequence> = exchangeRateRepository.getExchanges().toArray(arrayOfNulls<CharSequence>(exchangeRateRepository.getExchanges().size))
+        val labels: Array<CharSequence> = entries.map {
+            priceSourceLabel(requireContext(), it.toString()) as CharSequence
+        }.toTypedArray()
 
         findPreference<ListPreference>("exchangeSelection")
                 ?.apply {
-                    setEntries(entries)
+                    setEntries(labels)
                     entryValues = entries
                     value = prefsUtil.exchangeSelection
                     setOnPreferenceChangeListener { preference, newValue ->

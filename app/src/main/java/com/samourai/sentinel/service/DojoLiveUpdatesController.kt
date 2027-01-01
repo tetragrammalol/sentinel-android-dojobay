@@ -101,6 +101,9 @@ internal class DojoLiveUpdatesController(
 
     private var everOpened = false
     private var connected = false
+    // The transport is open, but wallet subscriptions are waiting for Dojo's
+    // duplicate window. Live updates remain delayed until those are sent.
+    private var subscriptionsDeferred = false
     private var failures = 0
     private var foreground = false
     private var degraded = false
@@ -118,13 +121,19 @@ internal class DojoLiveUpdatesController(
     private var stableJob: Job? = null
     private var pollJob: Job? = null
 
-    /** The socket opened and re-subscribed. */
-    fun onSocketOpened() {
+    /** The socket opened. [deferred] means wallet subscriptions follow later. */
+    fun onSocketOpened(deferred: Boolean = false) {
         synchronized(lock) {
             val first = !everOpened
             everOpened = true
-            connected = true
-            if (degraded) {
+            subscriptionsDeferred = deferred
+            connected = !deferred
+            if (deferred) {
+                stableJob?.cancel()
+                stableJob = null
+                publishLocked()
+                updatePollingLocked()
+            } else if (degraded) {
                 // Stay degraded until the socket has stayed up.
                 stableJob?.cancel()
                 stableJob = scope.launch {
@@ -143,13 +152,17 @@ internal class DojoLiveUpdatesController(
     }
 
     /** The socket closed, failed, or was torn down after having been in use. */
-    fun onSocketDisconnected() {
+    fun onSocketDisconnected(openedSocket: Boolean = false) {
         synchronized(lock) {
-            if (!connected) {
+            if (!connected && !subscriptionsDeferred && !openedSocket) {
                 // Already down, or never opened: a repeated report is not a new failure.
                 return
             }
+            // The server can close a socket while it is still subscribing,
+            // before onSocketOpened reported it. That is still a drop.
+            everOpened = true
             connected = false
+            subscriptionsDeferred = false
             stableJob?.cancel()
             stableJob = null
             failures++
@@ -176,7 +189,7 @@ internal class DojoLiveUpdatesController(
      */
     fun onReconnectAttemptFailed() {
         synchronized(lock) {
-            if (!everOpened || connected) return
+            if (!everOpened || connected || subscriptionsDeferred) return
             failures++
             if (failures >= failuresBeforePolling) degraded = true
             publishLocked()

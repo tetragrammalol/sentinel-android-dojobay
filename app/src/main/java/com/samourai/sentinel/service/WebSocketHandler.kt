@@ -26,6 +26,7 @@ import com.samourai.sentinel.util.MonetaryUtil
 import com.samourai.wallet.util.XPUB
 import java.util.Locale
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.math.min
 import com.samourai.sentinel.util.PaymentNotifications
 import com.samourai.sentinel.util.paymentNotificationTarget
 import kotlinx.coroutines.*
@@ -87,6 +88,21 @@ class WebSocketHandler : WebSocketListener() {
      */
     @Volatile private var acceptedOrigin: okhttp3.HttpUrl? = null
     private var reconnectJob: Job? = null
+
+    @Volatile internal var subscriptionTiming = DojoSubscriptionTiming()
+    private val subscriptionTracker = DojoSubscriptionTracker { subscriptionTiming.nowMs() }
+    // Serializes subscription messages and open notifications. Teardown never
+    // takes this lock, because cancelling a socket can call back synchronously.
+    private val subscriptionLock = Any()
+    private var subscriptionJob: Job? = null
+    // The socket the server closed, until another connection or a stop replaces it.
+    private var serverClosedSocket: WebSocket? = null
+    private var immediateJwtReconnectUsed = false
+    private var subscribedSocket: WebSocket? = null
+    private val subscribedKeys = mutableSetOf<String>()
+    private var subscriptionsDeferred = false
+    // Guarded by socketMutex. Null until the current socket has subscribed.
+    private var subscribedSinceMs: Long? = null
 
     @Volatile private var mainJob = SupervisorJob()
     @Volatile private var webSocketScope = CoroutineScope(Dispatchers.IO) + mainJob
@@ -234,6 +250,7 @@ class WebSocketHandler : WebSocketListener() {
                 return null
             }
             // A fresh attempt supersedes any pending timer.
+            serverClosedSocket = null
             reconnectJob?.cancel()
             reconnectJob = null
             socketState = SocketState.CONNECTING
@@ -325,6 +342,17 @@ class WebSocketHandler : WebSocketListener() {
         }
     }
 
+    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+        Timber.i("onClosing code=$code")
+        // OkHttp reports onClosed only after the peer's close is answered.
+        // Always reply with 1000: reserved codes cannot be sent back.
+        try {
+            webSocket.close(1000, null)
+        } finally {
+            onTerminal(webSocket)
+        }
+    }
+
     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
         Timber.i("onClosed")
         onTerminal(webSocket)
@@ -347,6 +375,10 @@ class WebSocketHandler : WebSocketListener() {
         val isCurrent = synchronized(socketMutex) {
             if (webSocket !== socket) return
             wasConnected = socketState == SocketState.CONNECTED
+            detachSubscriptionsLocked()
+            serverClosedSocket = webSocket
+            // A later onClosed or onFailure for this socket must not count again.
+            socket = null
             socketState = SocketState.IDLE
             acceptedOrigin = null
             true
@@ -355,8 +387,20 @@ class WebSocketHandler : WebSocketListener() {
         socketStatus = Status.DISCONNECTED
         // #917: a drop of an open socket and a failed reconnect attempt
         // both count toward the polling fallback.
-        if (wasConnected) liveUpdates?.onSocketDisconnected() else liveUpdates?.onReconnectAttemptFailed()
+        if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true) else liveUpdates?.onReconnectAttemptFailed()
         scheduleReconnect()
+    }
+
+    /** Forgets this socket's pending subscriptions and clears backoff after a stable connection. */
+    private fun detachSubscriptionsLocked() {
+        subscriptionJob?.cancel()
+        subscriptionJob = null
+        val since = subscribedSinceMs
+        subscribedSinceMs = null
+        if (since != null && subscriptionTiming.nowMs() - since >= LIVE_UPDATES_STABLE_MS) {
+            reconnectPolicy.reset()
+            immediateJwtReconnectUsed = false
+        }
     }
 
     private fun scheduleReconnect() {
@@ -383,14 +427,34 @@ class WebSocketHandler : WebSocketListener() {
             wasConnected = socketState == SocketState.CONNECTED
             reconnectJob?.cancel()
             reconnectJob = null
+            detachSubscriptionsLocked()
+            serverClosedSocket = null
             socket?.cancel()
             socket = null
             socketState = SocketState.IDLE
             acceptedOrigin = null
         }
         socketStatus = Status.DISCONNECTED
-        if (wasConnected) liveUpdates?.onSocketDisconnected()
-        reconnectPolicy.reset()
+        if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true)
+        if (reason == "jwt-refresh") {
+            // Allow one prompt reconnect with fresh credentials. If Dojo keeps
+            // rejecting us, use the normal backoff until a connection is stable.
+            val immediate = synchronized(socketMutex) {
+                if (immediateJwtReconnectUsed) {
+                    false
+                } else {
+                    immediateJwtReconnectUsed = true
+                    true
+                }
+            }
+            if (!immediate) {
+                scheduleReconnect()
+                return
+            }
+        } else {
+            reconnectPolicy.reset()
+            synchronized(socketMutex) { immediateJwtReconnectUsed = false }
+        }
         connect(reason)
     }
 
@@ -404,13 +468,15 @@ class WebSocketHandler : WebSocketListener() {
             wasConnected = socketState == SocketState.CONNECTED
             reconnectJob?.cancel()
             reconnectJob = null
+            detachSubscriptionsLocked()
+            serverClosedSocket = null
             socket?.cancel()
             socket = null
             socketState = SocketState.IDLE
             acceptedOrigin = null
         }
         socketStatus = Status.DISCONNECTED
-        if (wasConnected) liveUpdates?.onSocketDisconnected()
+        if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true)
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
@@ -429,10 +495,13 @@ class WebSocketHandler : WebSocketListener() {
                     scheduleReconnect()
                     return@invokeOnCompletion
                 }
-                val stillLive = synchronized(socketMutex) { webSocket === socket }
+                val stillLive = synchronized(socketMutex) {
+                    webSocket === socket ||
+                        (webSocket === serverClosedSocket && socketState == SocketState.IDLE)
+                }
                 if (stillLive) {
-                    // Stale credentials, not a network problem: reset the
-                    // backoff and reconnect once fresh auth lands.
+                    // Stale credentials, not a network problem: reconnect once
+                    // fresh auth lands. Wallet subscriptions still observe the delay.
                     resetAndReconnect(reason = "jwt-refresh")
                 }
             }
@@ -460,37 +529,43 @@ class WebSocketHandler : WebSocketListener() {
             webSocket.cancel()
             return
         }
-        val stillCurrent = synchronized(socketMutex) {
-            if (webSocket !== socket) {
-                false
-            } else {
-                acceptedOrigin = finalUrl
-                socketState = SocketState.CONNECTED
-                true
+        synchronized(subscriptionLock) {
+            val stillCurrent = synchronized(socketMutex) {
+                if (webSocket !== socket) {
+                    false
+                } else {
+                    acceptedOrigin = finalUrl
+                    socketState = SocketState.CONNECTED
+                    subscribedSinceMs = null
+                    true
+                }
+            }
+            if (!stillCurrent) {
+                webSocket.cancel()
+                return
+            }
+            subscribedSocket = webSocket
+            subscribedKeys.clear()
+            subscriptionsDeferred = false
+            socketStatus = Status.CONNECTED
+            val blocks = subscribeBlocks(webSocket)
+            if (blocks == SubscribeResult.MISMATCH) return
+            val tx = subscribeNewTx(webSocket)
+            if (tx == SubscribeResult.SENT || tx == SubscribeResult.DEFERRED) {
+                DojoPushNotices.clear()
+            }
+            if (tx == SubscribeResult.MISMATCH) return
+            synchronized(socketMutex) {
+                if (webSocket !== socket || socketState != SocketState.CONNECTED) return
+                if (!subscriptionsDeferred) subscribedSinceMs = subscriptionTiming.nowMs()
+                // #917: catch up on anything pushed while down. This uses REST,
+                // so it runs even when wallet subscriptions have to wait.
+                liveUpdates?.onSocketOpened(subscriptionsDeferred)
             }
         }
-        if (!stillCurrent) {
-            webSocket.cancel()
-            return
-        }
-        reconnectPolicy.reset()
-        socketStatus = Status.CONNECTED
-        val blocks = subscribeBlocks(webSocket)
-        if (blocks == SubscribeResult.MISMATCH) return
-        val tx = subscribeNewTx(webSocket)
-        if (tx == SubscribeResult.SENT) {
-            DojoPushNotices.clear()
-        }
-        if (tx == SubscribeResult.MISMATCH) return
-        val stillConnected = synchronized(socketMutex) {
-            webSocket === socket && socketState == SocketState.CONNECTED
-        }
-        if (!stillConnected) return
-        // #917: re-subscribed, so catch up on anything pushed while down.
-        liveUpdates?.onSocketOpened()
     }
 
-    private enum class SubscribeResult { SENT, MISMATCH, FAILED }
+    private enum class SubscribeResult { SENT, DEFERRED, MISMATCH, FAILED }
 
     /**
      * Read the token before the origin check. A re-pair clears the token
@@ -503,6 +578,7 @@ class WebSocketHandler : WebSocketListener() {
         op: String,
         address: String?,
         logName: String,
+        beforeSend: () -> Unit = {},
     ): SubscribeResult {
         val token = prefsUtil.authorization
         val origin = acceptedOrigin
@@ -520,6 +596,7 @@ class WebSocketHandler : WebSocketListener() {
             originMatches = true,
         )
         return try {
+            beforeSend()
             val item = webSocket.send(payload.toString())
             Timber.d("$logName status:$item op:$op")
             SubscribeResult.SENT
@@ -529,14 +606,92 @@ class WebSocketHandler : WebSocketListener() {
         }
     }
 
-    private fun subscribeNewTx(webSocket: WebSocket): SubscribeResult {
-        for (pubKeyCollection in collectionRepo.collectionsSnapshot()) {
-            for (pub in pubKeyCollection.pubs) {
-                val result = sendDojoPush(webSocket, "addr_sub", pub.pubKey, "SubscribeTx")
-                if (result != SubscribeResult.SENT) return result
+    private fun isOpenSocket(webSocket: WebSocket): Boolean = synchronized(socketMutex) {
+        webSocket === socket && socketState == SocketState.CONNECTED
+    }
+
+    /**
+     * Every connection path opens through the same subscription code, so
+     * backoff, Tor, authentication and network recovery all respect Dojo's
+     * duplicate window. Keys already sent on this socket are not sent again.
+     */
+    private fun subscribeNewTx(webSocket: WebSocket): SubscribeResult = synchronized(subscriptionLock) {
+        if (!isOpenSocket(webSocket) || subscribedSocket !== webSocket) return SubscribeResult.FAILED
+        val keys = LinkedHashSet<String>()
+        for (collection in collectionRepo.collectionsSnapshot()) {
+            for (pub in collection.pubs) {
+                @Suppress("USELESS_CAST")
+                val key = pub.pubKey as String?
+                if (!key.isNullOrEmpty()) keys.add(key)
             }
         }
+        val server = webSocket.request().url.toString()
+        var waitMs = 0L
+        for (key in keys) {
+            if (key in subscribedKeys) continue
+            if (!isOpenSocket(webSocket)) return SubscribeResult.FAILED
+            val remaining = subscriptionTracker.remainingMs(server, key)
+            if (remaining > 0L) {
+                waitMs = min(if (waitMs == 0L) remaining else waitMs, remaining)
+                continue
+            }
+            val result = sendDojoPush(webSocket, "addr_sub", key, "SubscribeTx") {
+                subscriptionTracker.record(server, key)
+                subscribedKeys.add(key)
+            }
+            if (result != SubscribeResult.SENT) return result
+        }
+        if (waitMs > 0L) {
+            subscriptionsDeferred = true
+            scheduleSubscriptionsLocked(webSocket, waitMs)
+            return SubscribeResult.DEFERRED
+        }
         return SubscribeResult.SENT
+    }
+
+    private fun scheduleSubscriptionsLocked(webSocket: WebSocket, waitMs: Long) {
+        val job = ensureScope().launch(start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]
+            subscriptionTiming.waitMs(waitMs)
+            ensureActive()
+            synchronized(subscriptionLock) {
+                synchronized(socketMutex) {
+                    if (subscriptionJob !== self || webSocket !== socket ||
+                        socketState != SocketState.CONNECTED
+                    ) {
+                        return@launch
+                    }
+                    // Cleared so subscribeNewTx can schedule another wait if needed.
+                    subscriptionJob = null
+                }
+                val result = subscribeNewTx(webSocket)
+                if (result != SubscribeResult.DEFERRED && result != SubscribeResult.MISMATCH) {
+                    finishDeferredSubscriptions(webSocket, result)
+                }
+            }
+        }
+        val start = synchronized(socketMutex) {
+            if (webSocket !== socket || socketState != SocketState.CONNECTED ||
+                subscriptionJob?.isActive == true
+            ) {
+                false
+            } else {
+                subscriptionJob = job
+                true
+            }
+        }
+        if (start) job.start() else job.cancel()
+    }
+
+    private fun finishDeferredSubscriptions(webSocket: WebSocket, result: SubscribeResult) {
+        subscriptionsDeferred = false
+        if (result == SubscribeResult.SENT) DojoPushNotices.clear()
+        synchronized(socketMutex) {
+            if (webSocket !== socket || socketState != SocketState.CONNECTED) return
+            subscribedSinceMs = subscriptionTiming.nowMs()
+            // Catch up again for events between the earlier refresh and now.
+            liveUpdates?.onSocketOpened()
+        }
     }
 
     private fun subscribeBlocks(webSocket: WebSocket): SubscribeResult {
@@ -577,11 +732,18 @@ class WebSocketHandler : WebSocketListener() {
     }
 
     fun refreshSubscription() {
-        val currentSocket = synchronized(socketMutex) { socket }
-        if (currentSocket != null) {
-            subscribeNewTx(currentSocket)
-        } else {
-            if (socketState == SocketState.IDLE) {
+        synchronized(subscriptionLock) {
+            val currentSocket = synchronized(socketMutex) { socket }
+            if (currentSocket != null) {
+                val result = subscribeNewTx(currentSocket)
+                if (result == SubscribeResult.SENT && subscriptionsDeferred) {
+                    synchronized(socketMutex) {
+                        subscriptionJob?.cancel()
+                        subscriptionJob = null
+                    }
+                    finishDeferredSubscriptions(currentSocket, result)
+                }
+            } else if (synchronized(socketMutex) { socketState == SocketState.IDLE }) {
                 connect()
             }
         }
@@ -699,13 +861,15 @@ class WebSocketHandler : WebSocketListener() {
             wasConnected = socketState == SocketState.CONNECTED
             reconnectJob?.cancel()
             reconnectJob = null
+            detachSubscriptionsLocked()
+            serverClosedSocket = null
             socket?.cancel()
             socket = null
             socketState = SocketState.IDLE
             acceptedOrigin = null
         }
         socketStatus = Status.DISCONNECTED
-        if (wasConnected) liveUpdates?.onSocketDisconnected()
+        if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true)
         if (mainJob.isActive) {
             mainJob.cancel("Dispose")
         }

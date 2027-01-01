@@ -36,6 +36,22 @@ class CollectionRowDragHandleLayoutTest {
         assertTrue(handle.contains("app:layout_constraintEnd_toEndOf=\"parent\""))
     }
 
+    @Test
+    fun `drag handle is three evenly spaced shorter lines at 35 percent opacity with its accessibility label`() {
+        val row = source("app/src/main/res/layout/collection_item_row_layout.xml")
+        val handle = block(row, "rvItemCollectionDragHandle")
+        val vector = source("app/src/main/res/drawable/ic_baseline_drag_handle_24.xml")
+
+        assertTrue(handle.contains("app:srcCompat=\"@drawable/ic_baseline_drag_handle_24\""))
+        assertTrue(handle.contains("android:tint=\"#E4E4E4\""))
+        assertTrue(handle.contains("android:alpha=\"0.35\""))
+        assertTrue(handle.contains("android:contentDescription=\"@string/collection_drag_handle\""))
+
+        val lines = Regex("M19,(\\d+)H5v2h14[Vv][^z]*z").findAll(vector).map { it.groupValues[1].toInt() }.toList()
+        assertTrue(vector.contains("<vector"))
+        org.junit.Assert.assertEquals(listOf(7, 11, 15), lines)
+    }
+
     private fun block(xml: String, id: String): String {
         val marker = "android:id=\"@+id/$id\""
         val start = xml.lastIndexOf('<', xml.indexOf(marker))

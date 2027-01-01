@@ -27,6 +27,7 @@ fun TextView.showPriceNote(note: HatafuriPriceNote.Note, fiatVisible: Boolean) {
         HatafuriPriceNote.Note.NONE -> null
         HatafuriPriceNote.Note.OUT_OF_DATE -> R.string.price_may_be_out_of_date
         HatafuriPriceNote.Note.USD_ONLY -> R.string.price_hatafuri_usd_only
+        HatafuriPriceNote.Note.MAINNET_ONLY -> R.string.price_hatafuri_mainnet_only
     }
     if (res == null || !fiatVisible) {
         text = ""
@@ -145,7 +146,7 @@ internal class PriceNoteBinding(
         private val RELEVANT = setOf(
             "exchangeSelection", "selectedCurrency", "fiatDisabled",
             "hatafuriOnion", "hatafuriPrice", "hatafuriDataTime",
-            "hatafuriLastFetchFailed", "streetMode", "balanceDisplayMode",
+            "hatafuriLastFetchFailed", "streetMode", "balanceDisplayMode", "testnet",
         )
     }
 }

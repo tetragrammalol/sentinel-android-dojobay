@@ -28,8 +28,8 @@ class HatafuriOnionTest {
     }
 
     @Test
-    fun `keeps a non default port`() {
-        assertEquals("http://$v3.onion:8080", valid("http://$v3.onion:8080"))
+    fun `uses port 80 only`() {
+        assertEquals(HatafuriOnion.Reason.MALFORMED, invalid("http://$v3.onion:8080"))
         assertEquals("http://$v3.onion", valid("http://$v3.onion:80"))
     }
 

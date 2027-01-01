@@ -996,5 +996,10 @@
     <string name="price_source_cexio" translatable="false">cex.io</string>
     <string name="price_source_hatafuri" translatable="false">Hatafuri (your node)</string>
     <string name="price_may_be_out_of_date" translatable="false">Price may be out of date</string>
+    <string name="hatafuri_about_title" translatable="false">About Hatafuri</string>
+    <string name="hatafuri_about" translatable="false">24-hour smoothed indicative price. Needs a mainnet, unpruned node.</string>
+    <string name="hatafuri_about_testnet" translatable="false">Hatafuri is available on mainnet only and needs an unpruned node. It provides a 24-hour smoothed indicative price.</string>
+    <string name="price_hatafuri_mainnet_only" translatable="false">Hatafuri is available on mainnet only</string>
+    <string name="price_source_hatafuri_testnet" translatable="false">Hatafuri (mainnet only)</string>
     <string name="price_hatafuri_usd_only" translatable="false">Hatafuri provides USD prices only</string>
 </resources>

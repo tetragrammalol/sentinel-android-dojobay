@@ -245,6 +245,9 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         if (preferenceManager != null) setExplorerSettings()
         if (preferenceManager != null) refreshPinSealSummary()
         if (preferenceManager != null) refreshLegacySentinelNotice()
+        if (preferenceManager != null && findPreference<Preference>("hatafuriAbout") != null) {
+            updateHatafuriAddressPreference()
+        }
     }
 
     /**
@@ -608,6 +611,42 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
             val saved = prefsUtil.hatafuriOnion.orEmpty()
             summary = if (saved.isBlank()) getString(R.string.hatafuri_address_not_set) else saved
         }
+        val testnet = prefsUtil.testnet == true
+        // Show the description before and after choosing Hatafuri, and
+        // explain on testnet why the source is not offered.
+        findPreference<Preference>("hatafuriAbout")?.apply {
+            isVisible = true
+            summary = getString(if (testnet) R.string.hatafuri_about_testnet else R.string.hatafuri_about)
+        }
+        findPreference<ListPreference>("exchangeSelection")?.let { refreshExchangeEntries(it) }
+    }
+
+    private fun refreshExchangeEntries(preference: ListPreference) {
+        val testnet = prefsUtil.testnet == true
+        val entries: Array<CharSequence> = exchangeRateRepository.getExchanges()
+            .filter {
+                // Hatafuri is mainnet only. Keep it listed on testnet only
+                // when it is already selected, so the current choice is clear.
+                !testnet || it != HatafuriPriceProvider.KEY ||
+                    prefsUtil.exchangeSelection == HatafuriPriceProvider.KEY
+            }
+            .toTypedArray<CharSequence>()
+        val labels: Array<CharSequence> = entries.map {
+            if (testnet && it.toString() == HatafuriPriceProvider.KEY)
+                getString(R.string.price_source_hatafuri_testnet) as CharSequence
+            else priceSourceLabel(requireContext(), it.toString()) as CharSequence
+        }.toTypedArray()
+        preference.entries = labels
+        preference.entryValues = entries
+    }
+
+    private fun showHatafuriMainnetOnly() {
+        if (!isAdded) return
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.price_hatafuri_mainnet_only)
+            .setMessage(R.string.hatafuri_about_testnet)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
     }
 
     private fun showHatafuriUsdOnly() {
@@ -663,6 +702,8 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                     // A different Hatafuri: forget the previous one's price.
                     prefsUtil.hatafuriPrice = 0L
                     prefsUtil.hatafuriDataTime = 0L
+                    prefsUtil.hatafuriBlockHash = ""
+                    com.samourai.sentinel.data.hatafuri.HatafuriResponseCache.clear()
                 }
                 prefsUtil.hatafuriOnion = checked.baseUrl
                 updateHatafuriAddressPreference()
@@ -706,17 +747,15 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
 
         }
 
-        val entries: Array<CharSequence> = exchangeRateRepository.getExchanges().toArray(arrayOfNulls<CharSequence>(exchangeRateRepository.getExchanges().size))
-        val labels: Array<CharSequence> = entries.map {
-            priceSourceLabel(requireContext(), it.toString()) as CharSequence
-        }.toTypedArray()
-
         findPreference<ListPreference>("exchangeSelection")
                 ?.apply {
-                    setEntries(labels)
-                    entryValues = entries
+                    refreshExchangeEntries(this)
                     value = prefsUtil.exchangeSelection
                     setOnPreferenceChangeListener { preference, newValue ->
+                        if (newValue == HatafuriPriceProvider.KEY && prefsUtil.testnet == true) {
+                            showHatafuriMainnetOnly()
+                            return@setOnPreferenceChangeListener false
+                        }
                         // #921: Hatafuri publishes USD only. Refuse the
                         // change and keep the current source.
                         if (newValue == HatafuriPriceProvider.KEY && prefsUtil.selectedCurrency != "USD") {

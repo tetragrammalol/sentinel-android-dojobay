@@ -11,8 +11,8 @@ import java.net.URI
  * never from a substring match, and the v3 label is checked with its
  * checksum (the same check the Dojo Bay directory address uses).
  *
- * Accepted input: a bare onion host, or an http URL with an optional
- * port and an optional trailing slash or /price.json path. https is
+ * Accepted input: a bare onion host, or an http URL on port 80 with an
+ * optional explicit :80 and an optional trailing slash or /price.json path. https is
  * refused because onion services carry plain http inside Tor's own
  * encryption, user info, queries and fragments are refused, and any
  * other path is refused.
@@ -20,7 +20,7 @@ import java.net.URI
 object HatafuriOnion {
 
     sealed class Result {
-        /** [baseUrl] is the normalized origin, for example http://<v3>.onion or http://<v3>.onion:8080. */
+        /** [baseUrl] is the normalized origin, for example http://<v3>.onion. */
         data class Valid(val baseUrl: String) : Result()
         data class Invalid(val reason: Reason) : Result()
     }
@@ -53,13 +53,12 @@ object HatafuriOnion {
         if (label.contains('.')) return Result.Invalid(Reason.NOT_V3)
         if (!DojoBaySource.isV3OnionLabel(label)) return Result.Invalid(Reason.NOT_V3)
         val port = uri.port
-        if (port != -1 && port !in 1..65535) return Result.Invalid(Reason.MALFORMED)
+        if (port != -1 && port != 80) return Result.Invalid(Reason.MALFORMED)
         val path = uri.rawPath.orEmpty()
         if (path.isNotEmpty() && path != "/" && path != "/price.json") {
             return Result.Invalid(Reason.BAD_PATH)
         }
-        val portPart = if (port != -1 && port != 80) ":$port" else ""
-        return Result.Valid("http://$host$portPart")
+        return Result.Valid("http://$host")
     }
 
     /** The settled price endpoint for a normalized base URL. */

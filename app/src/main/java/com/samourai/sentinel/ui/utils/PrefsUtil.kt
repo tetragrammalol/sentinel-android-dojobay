@@ -70,6 +70,7 @@ val PREFS_OMITTED_FROM_BACKUP = setOf(
     "hatafuriPrice",
     "hatafuriDataTime",
     "hatafuriLastFetchFailed",
+    "hatafuriBlockHash",
 )
 const val XPUB = "xpub"
 const val SCRAMBLE_PIN = "scramblePin"
@@ -134,6 +135,8 @@ class PrefsUtil(context: Context) : Preferences(context, "${context.packageName}
     var hatafuriPrice by longPref(defaultValue = 0L)
     var hatafuriDataTime by longPref(defaultValue = 0L)
     var hatafuriLastFetchFailed by booleanPref(defaultValue = false)
+    // #921: identifies the block of the last good Hatafuri reading.
+    var hatafuriBlockHash by stringPref(defaultValue = "")
     var exchangeRate by longPref(defaultValue = 1L)
     var selectedCurrency by stringPref(defaultValue = "USD")
     var refreshToken: String?
@@ -252,6 +255,7 @@ class PrefsUtil(context: Context) : Preferences(context, "${context.packageName}
     override fun clearAll() {
         super.clearAll()
         DojoTokenStore.forContext(appContext).clear()
+        com.samourai.sentinel.data.hatafuri.HatafuriResponseCache.clear()
     }
 
     /**

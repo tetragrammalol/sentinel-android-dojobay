@@ -121,6 +121,7 @@ class ExchangeRateRepository {
             hasPrice = hatafuriPrice > 0L && (prefsUtil.exchangeRate ?: 0L) > 1L,
             dataTimeMs = prefsUtil.hatafuriDataTime ?: 0L,
             nowMs = nowMs,
+            testnet = prefsUtil.testnet == true,
         )
     }
 

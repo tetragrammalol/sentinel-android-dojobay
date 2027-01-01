@@ -84,6 +84,14 @@
             app:isPreferenceVisible="false" />
 
 
+        <Preference
+            app:key="hatafuriAbout"
+            app:persistent="false"
+            app:selectable="false"
+            app:title="`string/hatafuri_about_title"
+            app:summary="`string/hatafuri_about"
+            app:isPreferenceVisible="false" />
+
         <ListPreference
             app:key="selectedCurrency"
             app:title="Currency"

@@ -17,6 +17,8 @@ object HatafuriPriceNote {
         OUT_OF_DATE,
         /** Hatafuri is selected but the currency is not USD. */
         USD_ONLY,
+        /** Hatafuri was selected and the app is now on testnet. */
+        MAINNET_ONLY,
     }
 
     fun decide(
@@ -28,15 +30,18 @@ object HatafuriPriceNote {
         hasPrice: Boolean,
         dataTimeMs: Long,
         nowMs: Long,
+        testnet: Boolean = false,
     ): Note {
         if (sourceKey != HATAFURI_KEY) return Note.NONE
         if (fiatHidden) return Note.NONE
+        if (testnet) return Note.MAINNET_ONLY
         if (currency != "USD") return Note.USD_ONLY
         if (!configured) return Note.OUT_OF_DATE
         if (!hasPrice) return Note.OUT_OF_DATE
         if (lastFetchFailed) return Note.OUT_OF_DATE
         if (dataTimeMs <= 0L) return Note.OUT_OF_DATE
         if (nowMs - dataTimeMs > HatafuriPriceParser.STALE_AFTER_MS) return Note.OUT_OF_DATE
+        if (dataTimeMs - nowMs > HatafuriPriceParser.FUTURE_TOLERANCE_MS) return Note.OUT_OF_DATE
         return Note.NONE
     }
 

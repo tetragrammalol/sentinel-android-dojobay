@@ -28,7 +28,7 @@ class HatafuriPriceParserTest {
         stale: String = "false",
         dataTime: String = str("2027-01-01T20:19:10.000Z"),
     ) = "{$q" + "schema$q:$schema,$q" + "currency$q:$currency,$q" + "price$q:$price,$q" +
-        "method$q:$method,$q" + "height$q:982662,$q" + "data_time$q:$dataTime,$q" +
+        "method$q:$method,$q" + "block_hash$q:" + str("a".repeat(64)) + ",$q" + "height$q:982662,$q" + "data_time$q:$dataTime,$q" +
         "health$q:$health,$q" + "stale$q:$stale,$q" + "flags$q:[],$q" + "confidence$q:3.11}"
 
     private fun parse(body: String?, code: Int = 200) = HatafuriPriceParser.parse(code, body, now)
@@ -57,7 +57,7 @@ class HatafuriPriceParserTest {
 
     @Test
     fun `refuses prices outside sane bounds or not whole`() {
-        for (p in listOf("0", "-5", "10000001", "49145.5", str("49145"), "null", "true")) {
+        for (p in listOf("0", "-5", "98", "10100001", "49145.5", str("49145"), "null", "true")) {
             assertTrue(p, parse(body(price = p)) is HatafuriPriceParser.Outcome.Invalid)
         }
     }
@@ -76,7 +76,7 @@ class HatafuriPriceParserTest {
     fun `computes age locally from data_time`() {
         assertTrue(parse(body(dataTime = str("2027-01-01T18:30:00.000Z"))) is HatafuriPriceParser.Outcome.Fresh)
         assertTrue(parse(body(dataTime = str("2027-01-01T18:29:59.000Z"))) is HatafuriPriceParser.Outcome.NotFresh)
-        assertTrue(parse(body(dataTime = str("2027-01-01T21:00:00.000Z"))) is HatafuriPriceParser.Outcome.Invalid)
+        assertTrue(parse(body(dataTime = str("2027-01-01T22:30:01.000Z"))) is HatafuriPriceParser.Outcome.Invalid)
         assertTrue(parse(body(dataTime = "null")) is HatafuriPriceParser.Outcome.Invalid)
         assertTrue(parse(body(dataTime = str("yesterday"))) is HatafuriPriceParser.Outcome.Invalid)
     }

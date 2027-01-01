@@ -70,7 +70,7 @@ class HatafuriPriceSourceTest {
         assertEquals(49145L, again.hatafuriPrice)
 
         val backup = prefs.export()
-        for (key in listOf("hatafuriOnion", "hatafuriPrice", "hatafuriDataTime", "hatafuriLastFetchFailed")) {
+        for (key in listOf("hatafuriOnion", "hatafuriPrice", "hatafuriDataTime", "hatafuriLastFetchFailed", "hatafuriBlockHash")) {
             assertTrue(key, key in PREFS_OMITTED_FROM_BACKUP)
             assertFalse(key, backup.has(key))
         }
@@ -120,8 +120,15 @@ class HatafuriPriceSourceTest {
         for (other in listOf("coingecko", "cryptocompare", "cex.io", "CoinGecko", "CryptoCompare", "CexIo")) {
             assertFalse(other, provider.contains(other))
         }
-        // Only the third-party request path, which carries no Dojo credentials.
-        assertTrue(provider.contains("apiService.request(request)"))
+        // Only the dedicated path, which carries no Dojo credentials.
+        assertTrue(provider.contains("apiService.hatafuriRequest(request)"))
+        val api = source("app/src/main/java/com/samourai/sentinel/api/ApiService.kt")
+            .substringAfter("internal suspend fun hatafuriRequest")
+            .substringBefore("public fun getAPIUrl")
+        assertFalse(api.contains("getAPIUrl"))
+        assertFalse(api.contains("prefsUtil"))
+        assertTrue(api.contains("excludeAuthenticator = true"))
+        assertTrue(api.contains("authToken = null"))
         assertFalse(provider.contains("getAPIUrl"))
         val repo = source("app/src/main/java/com/samourai/sentinel/data/repository/ExchangeRateRepository.kt")
         val fetch = repo.substringAfter("fun fetch() {").substringBefore("private fun emitChanges")

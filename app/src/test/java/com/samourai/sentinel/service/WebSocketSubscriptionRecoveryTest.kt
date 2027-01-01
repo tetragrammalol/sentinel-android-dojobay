@@ -26,6 +26,9 @@ import okhttp3.WebSocket
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -67,6 +70,8 @@ class WebSocketSubscriptionRecoveryTest {
     private lateinit var socket: WebSocket
     private val endpoint = "https://dojo.example/v2"
 
+    @Volatile private var onCause: (() -> Unit)? = null
+
     @Before
     fun setUp() {
         if (GlobalContext.getOrNull() != null) stopKoin()
@@ -78,7 +83,10 @@ class WebSocketSubscriptionRecoveryTest {
             coalesceMs = 1L,
             nowMs = { controllerClock.get() },
             syncRoundInFlight = { false },
-            causeNow = { LiveUpdatesCause.DOJO },
+            causeNow = {
+                onCause?.invoke()
+                LiveUpdatesCause.DOJO
+            },
         )
         val repo = CollectionRepository()
         @Suppress("UNCHECKED_CAST")
@@ -148,12 +156,12 @@ class WebSocketSubscriptionRecoveryTest {
         }
     }
 
-    private inner class FakeSocket {
+    private inner class FakeSocket(val url: String = endpoint) {
         val frames = CopyOnWriteArrayList<JSONObject>()
         val closes = CopyOnWriteArrayList<Int>()
         var onSend: (String) -> Unit = {}
         val ws: WebSocket = run {
-            val request = Request.Builder().url(endpoint).build()
+            val request = Request.Builder().url(url).build()
             Proxy.newProxyInstance(
                 WebSocket::class.java.classLoader,
                 arrayOf(WebSocket::class.java),
@@ -433,9 +441,104 @@ class WebSocketSubscriptionRecoveryTest {
         pubs = ArrayList(keys.map { PubKeyModel(pubKey = it, label = "Test", type = null) }),
     )
 
+    @Test
+    fun switchingDojosSendsImmediatelyAndReturningKeepsTheRemainingWait() {
+        val dojoB = "https://other-dojo.example/v2"
+        val onA = open(FakeSocket())
+        assertEquals(listOf("test-pub"), onA.keys())
+
+        handler.onClosing(onA.ws, 1000, "")
+        timing.now += 10_000L
+        prefs.apiEndPoint = dojoB
+        val onB = open(FakeSocket(dojoB))
+        assertEquals(listOf("test-pub"), onB.keys())
+        assertTrue(timing.waits.isEmpty())
+
+        // A's own window ends before B's, so returning to A must use A's time.
+        handler.onClosing(onB.ws, 1000, "")
+        timing.now += 5_000L
+        prefs.apiEndPoint = endpoint
+        val backOnA = open(FakeSocket())
+        assertEquals(listOf("blocks_sub"), backOnA.ops())
+        val wait = timing.nextWait()
+        assertEquals(47_000L, wait.ms)
+        assertTrue(backOnA.keys().isEmpty())
+
+        timing.finish(wait)
+        await { backOnA.keys().isNotEmpty() }
+        assertEquals(listOf("test-pub"), backOnA.keys())
+    }
+
+    @Test
+    fun disconnectNotificationFinishesBeforeANewSocketReportsOpen() {
+        val first = open(FakeSocket())
+        timing.now += DOJO_RESUBSCRIBE_AFTER_MS
+        val second = FakeSocket()
+        val mutex = get("socketMutex")!!
+        val disconnectEntered = CountDownLatch(1)
+        val releaseDisconnect = CountDownLatch(1)
+        val openDone = CountDownLatch(1)
+        val heldLock = AtomicBoolean(false)
+        val failures = CopyOnWriteArrayList<Throwable>()
+        val intercept = AtomicBoolean(true)
+
+        val closer = Thread {
+            try {
+                handler.onClosing(first.ws, 1008, "policy")
+            } catch (e: Throwable) {
+                failures.add(e)
+            }
+        }
+        val opener = Thread {
+            try {
+                open(second)
+            } catch (e: Throwable) {
+                failures.add(e)
+            } finally {
+                openDone.countDown()
+            }
+        }
+        onCause = {
+            if (Thread.currentThread() === closer && intercept.compareAndSet(true, false)) {
+                heldLock.set(Thread.holdsLock(mutex))
+                disconnectEntered.countDown()
+                check(releaseDisconnect.await(5, TimeUnit.SECONDS))
+            }
+        }
+        try {
+            closer.start()
+            assertTrue(disconnectEntered.await(5, TimeUnit.SECONDS))
+            opener.start()
+
+            val finishedWhileDisconnectWasPending = openDone.await(300, TimeUnit.MILLISECONDS)
+            assertFalse(finishedWhileDisconnectWasPending)
+            assertTrue(heldLock.get())
+            releaseDisconnect.countDown()
+
+            closer.join(5_000)
+            opener.join(5_000)
+            assertFalse(closer.isAlive)
+            assertFalse(opener.isAlive)
+            assertTrue(failures.toString(), failures.isEmpty())
+            assertEquals(listOf("test-pub"), second.keys())
+            assertEquals(WebSocketHandler.Status.CONNECTED, get("socketStatus"))
+            assertEquals(LiveUpdatesPhase.LIVE, controller.state.value.phase)
+
+            // A late callback from the old socket does not affect the new one.
+            handler.onClosed(first.ws, 1008, "late")
+            assertEquals(LiveUpdatesPhase.LIVE, controller.state.value.phase)
+            assertEquals(1, drops(controller))
+        } finally {
+            onCause = null
+            releaseDisconnect.countDown()
+            closer.join(5_000)
+            if (opener.state != Thread.State.NEW) opener.join(5_000)
+        }
+    }
+
     private fun open(fake: FakeSocket): FakeSocket {
-        set("socket", fake.ws)
-        val request = Request.Builder().url(endpoint).build()
+        synchronized(get("socketMutex")!!) { set("socket", fake.ws) }
+        val request = Request.Builder().url(fake.url).build()
         handler.onOpen(
             fake.ws,
             Response.Builder()

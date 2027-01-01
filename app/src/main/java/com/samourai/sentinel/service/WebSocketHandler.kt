@@ -77,6 +77,7 @@ class WebSocketHandler : WebSocketListener() {
      * Serializes every socket lifecycle transition: connect attempts, terminal
      * callbacks, teardown. OkHttp delivers callbacks on its own threads, so all
      * reads/writes of [socket], [socketState] and [reconnectJob] hold this mutex.
+     * Lock order: subscriptionLock, [socketMutex], then the live-updates controller lock.
      */
     private val socketMutex = Any()
     private var socket: WebSocket? = null
@@ -381,13 +382,14 @@ class WebSocketHandler : WebSocketListener() {
             socket = null
             socketState = SocketState.IDLE
             acceptedOrigin = null
+            socketStatus = Status.DISCONNECTED
+            // #917: a drop of an open socket and a failed reconnect attempt
+            // both count toward the polling fallback. Notify before a new
+            // socket can open, using the same lock as open notifications.
+            if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true) else liveUpdates?.onReconnectAttemptFailed()
             true
         }
         if (!isCurrent) return
-        socketStatus = Status.DISCONNECTED
-        // #917: a drop of an open socket and a failed reconnect attempt
-        // both count toward the polling fallback.
-        if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true) else liveUpdates?.onReconnectAttemptFailed()
         scheduleReconnect()
     }
 
@@ -433,9 +435,9 @@ class WebSocketHandler : WebSocketListener() {
             socket = null
             socketState = SocketState.IDLE
             acceptedOrigin = null
+            socketStatus = Status.DISCONNECTED
+            if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true)
         }
-        socketStatus = Status.DISCONNECTED
-        if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true)
         if (reason == "jwt-refresh") {
             // Allow one prompt reconnect with fresh credentials. If Dojo keeps
             // rejecting us, use the normal backoff until a connection is stable.
@@ -474,9 +476,9 @@ class WebSocketHandler : WebSocketListener() {
             socket = null
             socketState = SocketState.IDLE
             acceptedOrigin = null
+            socketStatus = Status.DISCONNECTED
+            if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true)
         }
-        socketStatus = Status.DISCONNECTED
-        if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true)
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
@@ -867,9 +869,9 @@ class WebSocketHandler : WebSocketListener() {
             socket = null
             socketState = SocketState.IDLE
             acceptedOrigin = null
+            socketStatus = Status.DISCONNECTED
+            if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true)
         }
-        socketStatus = Status.DISCONNECTED
-        if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true)
         if (mainJob.isActive) {
             mainJob.cancel("Dispose")
         }

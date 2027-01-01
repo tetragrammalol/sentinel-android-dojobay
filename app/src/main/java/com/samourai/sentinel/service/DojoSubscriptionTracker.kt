@@ -13,7 +13,12 @@ internal open class DojoSubscriptionTiming {
     open suspend fun waitMs(ms: Long) = delay(ms)
 }
 
-/** Remembers each exact subscription string, across sockets, for each Dojo. */
+/**
+ * Remembers each exact subscription string, across sockets, for each Dojo.
+ * This record is kept in memory only, so restarting the process within 60 seconds
+ * can resend a key once. At most that costs one 1008 close, followed by reconnect
+ * backoff, while the REST catch-up refreshes the wallet.
+ */
 internal class DojoSubscriptionTracker(private val nowMs: () -> Long) {
     private val lastSent = HashMap<Pair<String, String>, Long>()
 

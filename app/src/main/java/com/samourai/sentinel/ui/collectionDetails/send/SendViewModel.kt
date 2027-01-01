@@ -1328,6 +1328,7 @@ class SendViewModel : ViewModel() {
                     address = payment.address,
                     label = row?.label?.trim()?.takeIf { it.isNotEmpty() },
                     isMax = payment.spendAll,
+                    amountSats = payment.amountSats,
                 )
             }
         } else {

@@ -676,6 +676,21 @@ class MultiOutputComposeTest {
     }
 
     @Test
+    fun theSameDestinationTwiceWithTheSameAmountProducesSeparateOutputs() {
+        val payments = listOf(pay(P2WPKH, 50_000L), pay(P2WPKH, 50_000L))
+        val composer = composer()
+        val two = composeBatch(composer, payments, listOf(wallet.funded(1_000_000L, 0)))
+        assertEquals(3, two.tx.outputs.size) // two identical payments + change
+        assertEquals(
+            listOf(50_000L, 50_000L),
+            two.tx.outputs.filter { it.scriptBytes.contentEquals(scriptOf(P2WPKH)) }.map { it.value.value },
+        )
+        assertEquals(100_000L, composer.getComposedAmountSats())
+        assertEquals(payments, composer.getComposedPayments())
+        assertEquals(1_000_000L, two.tx.outputs.sumOf { it.value.value } + two.fee)
+    }
+
+    @Test
     fun changeEqualToAnyDestinationAdvancesChangeAddress() {
         val pool = listOf(wallet.funded(1_000_000L, 0))
         val a = composeBatch(composer(), listOf(pay(P2WPKH, 50_000L), pay(wallet.changeAddress, 60_000L)), pool)

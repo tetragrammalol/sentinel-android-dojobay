@@ -30,6 +30,7 @@ import com.google.android.material.tabs.TabLayoutMediator
 import com.samourai.sentinel.R
 import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.repository.ExchangeRateRepository
+import com.samourai.sentinel.data.hatafuri.showPriceNote
 import com.samourai.sentinel.databinding.FragmentTransactionsBinding
 import com.samourai.sentinel.ui.SentinelActivity
 import com.samourai.sentinel.ui.home.homeFiatLine
@@ -218,6 +219,10 @@ class TransactionsFragment : Fragment() {
         fiatBalanceLiveData.observe(viewLifecycleOwner, Observer {
             if (isAdded) setBalance(indexPubSelected.value?.minus(1) ?: -1)
         })
+        // #921: re-render when a price fetch finishes, so the note follows.
+        exchangeRateRepository.getNoteTick().observe(viewLifecycleOwner) {
+            if (isAdded) setBalance(indexPubSelected.value?.minus(1) ?: -1)
+        }
         transactionsViewModel.getMessage().observe(
             this.viewLifecycleOwner
         ) {
@@ -327,6 +332,8 @@ class TransactionsFragment : Fragment() {
             binding.collectionBalanceFiat.text = line.text
             binding.collectionBalanceFiat.visibility = View.VISIBLE
         }
+        // #921: quiet Hatafuri note, only while the fiat line is visible.
+        binding.collectionPriceNote.showPriceNote(exchangeRateRepository.currentPriceNote(), showFiat && mode != BalanceDisplayMode.MASKED)
     }
 
     /**

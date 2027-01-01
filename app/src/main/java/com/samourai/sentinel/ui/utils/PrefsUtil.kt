@@ -63,6 +63,13 @@ val PREFS_OMITTED_FROM_BACKUP = setOf(
     "dojoReportedVersion",
     "hideAsTasks",
     "priceSourceFallbackPending",
+    // #921: the user's own Hatafuri onion address is personal server
+    // information, like the custom Dojo Bay address, so it stays on the
+    // device. Its cached price and status stay with it.
+    "hatafuriOnion",
+    "hatafuriPrice",
+    "hatafuriDataTime",
+    "hatafuriLastFetchFailed",
 )
 const val XPUB = "xpub"
 const val SCRAMBLE_PIN = "scramblePin"
@@ -119,6 +126,14 @@ class PrefsUtil(context: Context) : Preferences(context, "${context.packageName}
     var exchangeSelection by stringPref(defaultValue = "coingecko.com")
     // #920: pending one-time note; stays on this device.
     var priceSourceFallbackPending by booleanPref(defaultValue = false)
+    // #921: normalized base URL of the user's own Hatafuri, stored apart
+    // from Dojo pairing data. Not in backups; cleared by clearAll().
+    var hatafuriOnion by stringPref(defaultValue = "")
+    // #921: last good Hatafuri price (whole USD), the time of the block
+    // it describes, and whether the latest fetch failed or was not fresh.
+    var hatafuriPrice by longPref(defaultValue = 0L)
+    var hatafuriDataTime by longPref(defaultValue = 0L)
+    var hatafuriLastFetchFailed by booleanPref(defaultValue = false)
     var exchangeRate by longPref(defaultValue = 1L)
     var selectedCurrency by stringPref(defaultValue = "USD")
     var refreshToken: String?

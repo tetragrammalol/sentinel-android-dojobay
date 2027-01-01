@@ -22,6 +22,9 @@ import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.samourai.sentinel.R
+import com.samourai.sentinel.data.exchange.HatafuriPriceProvider
+import com.samourai.sentinel.data.hatafuri.HatafuriOnion
+import com.samourai.sentinel.ui.views.codeScanner.CameraFragmentBottomSheet
 import com.samourai.sentinel.core.access.AccessFactory
 import com.samourai.sentinel.core.access.PinAttemptThrottle
 import com.samourai.sentinel.core.access.PinMaterialStore
@@ -186,6 +189,11 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         parentFragmentManager.setFragmentResultListener(ExplorerOptionsBottomSheet.REQUEST_KEY, this) { _, bundle ->
             parentFragmentManager.clearFragmentResult(ExplorerOptionsBottomSheet.REQUEST_KEY)
             onExplorerOptionChosen(bundle)
+        }
+        parentFragmentManager.setFragmentResultListener(REQUEST_SCAN_HATAFURI, this) { _, bundle ->
+            (parentFragmentManager.findFragmentByTag(TAG_HATAFURI_SCAN) as? CameraFragmentBottomSheet)?.dismiss()
+            val decoded = bundle.getString(CameraFragmentBottomSheet.RESULT_TEXT) ?: return@setFragmentResultListener
+            saveHatafuriAddress(decoded)
         }
     }
 
@@ -583,6 +591,95 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         )
     }
 
+    // #921: Hatafuri address row, paste or scan.
+
+    private fun setUpHatafuriAddressPreference() {
+        findPreference<Preference>("hatafuriAddress")?.setOnPreferenceClickListener {
+            chooseHatafuriAddressInput()
+            true
+        }
+        updateHatafuriAddressPreference()
+    }
+
+    private fun updateHatafuriAddressPreference() {
+        findPreference<Preference>("hatafuriAddress")?.apply {
+            isVisible = prefsUtil.exchangeSelection == HatafuriPriceProvider.KEY
+            val saved = prefsUtil.hatafuriOnion.orEmpty()
+            summary = if (saved.isBlank()) getString(R.string.hatafuri_address_not_set) else saved
+        }
+    }
+
+    private fun showHatafuriUsdOnly() {
+        if (!isAdded) return
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.hatafuri_usd_only_title)
+            .setMessage(R.string.hatafuri_usd_only_message)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    private fun promptForHatafuriAddress() {
+        if (!isAdded) return
+        (activity as SentinelActivity).alertWithInput(
+            label = getString(R.string.hatafuri_address_title),
+            buttonLabel = getString(R.string.hatafuri_address_save),
+            value = prefsUtil.hatafuriOnion.orEmpty(),
+            labelEditText = getString(R.string.hatafuri_address_hint),
+            maxLen = 256,
+            onConfirm = { input -> saveHatafuriAddress(input) }
+        )
+    }
+
+    /** Paste or scan, the two ways to add the Hatafuri onion address. */
+    private fun chooseHatafuriAddressInput() {
+        if (!isAdded) return
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.hatafuri_address_title)
+            .setItems(
+                arrayOf(
+                    getString(R.string.hatafuri_address_paste),
+                    getString(R.string.hatafuri_address_scan),
+                )
+            ) { _, which ->
+                if (which == 0) promptForHatafuriAddress() else scanHatafuriAddress()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun saveHatafuriAddress(input: String) {
+        if (!isAdded) return
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) {
+            prefsUtil.hatafuriOnion = ""
+            updateHatafuriAddressPreference()
+            exchangeRateRepository.fetch()
+            return
+        }
+        when (val checked = HatafuriOnion.validate(trimmed)) {
+            is HatafuriOnion.Result.Valid -> {
+                if (checked.baseUrl != prefsUtil.hatafuriOnion) {
+                    // A different Hatafuri: forget the previous one's price.
+                    prefsUtil.hatafuriPrice = 0L
+                    prefsUtil.hatafuriDataTime = 0L
+                }
+                prefsUtil.hatafuriOnion = checked.baseUrl
+                updateHatafuriAddressPreference()
+                exchangeRateRepository.fetch()
+            }
+            is HatafuriOnion.Result.Invalid -> {
+                Toast.makeText(requireContext(), getString(R.string.hatafuri_address_invalid), Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun scanHatafuriAddress() {
+        if (!isAdded) return
+        if (parentFragmentManager.findFragmentByTag(TAG_HATAFURI_SCAN) != null) return
+        CameraFragmentBottomSheet.newInstance(REQUEST_SCAN_HATAFURI)
+            .show(parentFragmentManager, TAG_HATAFURI_SCAN)
+    }
+
     private fun setExchangeSettings() {
 
         fun setCurrencies() {
@@ -594,6 +691,12 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                         entryValues = entries
                         value = prefsUtil.selectedCurrency
                         setOnPreferenceChangeListener { _, newValue ->
+                            // #921: while Hatafuri is the source, the
+                            // currency stays USD. Refuse and keep USD.
+                            if (prefsUtil.exchangeSelection == HatafuriPriceProvider.KEY && newValue != "USD") {
+                                showHatafuriUsdOnly()
+                                return@setOnPreferenceChangeListener false
+                            }
                             prefsUtil.selectedCurrency = newValue as String
                             exchangeRateRepository.fetch()
                             true
@@ -610,16 +713,27 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                     entryValues = entries
                     value = prefsUtil.exchangeSelection
                     setOnPreferenceChangeListener { preference, newValue ->
+                        // #921: Hatafuri publishes USD only. Refuse the
+                        // change and keep the current source.
+                        if (newValue == HatafuriPriceProvider.KEY && prefsUtil.selectedCurrency != "USD") {
+                            showHatafuriUsdOnly()
+                            return@setOnPreferenceChangeListener false
+                        }
                         // #920: save and apply the new source before
                         // fetching, so the fetch asks the source just chosen.
                         prefsUtil.exchangeSelection = newValue as String
                         exchangeRateRepository.reloadChanges()
                         exchangeRateRepository.fetch()
                         setCurrencies()
+                        updateHatafuriAddressPreference()
+                        if (newValue == HatafuriPriceProvider.KEY && prefsUtil.hatafuriOnion.isNullOrBlank()) {
+                            chooseHatafuriAddressInput()
+                        }
                         true
                     }
                 }
         setCurrencies()
+        setUpHatafuriAddressPreference()
 
     }
 
@@ -1398,6 +1512,8 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         const val REQUEST_KEY_PIN_GATE = "lock_screen_pin_gate_result"
         const val TAG_EXPLORER_OPTIONS = "explorer_options"
         const val HIDE_COUNTDOWN_MS = 5_000L
+        const val REQUEST_SCAN_HATAFURI = "hatafuri_address_scan_result"
+        const val TAG_HATAFURI_SCAN = "hatafuri_address_scan"
     }
 }
 

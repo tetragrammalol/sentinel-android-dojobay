@@ -348,6 +348,13 @@
                         android:id="@+id/roundNote"
                         style="@style/SendAdvisory"
                         android:textColor="@color/white" />
+
+                    <!-- #921: quiet note when the Hatafuri price may be out
+                         of date. Never blocks entering or composing. -->
+                    <TextView
+                        android:id="@+id/priceNote"
+                        style="@style/SendAdvisory"
+                        android:textColor="@color/white" />
                 </LinearLayout>
             </LinearLayout>
 

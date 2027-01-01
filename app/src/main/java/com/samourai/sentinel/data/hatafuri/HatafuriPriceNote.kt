@@ -1,0 +1,42 @@
+package com.samourai.sentinel.data.hatafuri
+
+/**
+ * #921: the one decision for the quiet price note, shared by Home,
+ * collection details and Send so every surface says the same thing.
+ *
+ * The note never blocks anything and never changes the price shown.
+ */
+object HatafuriPriceNote {
+
+    const val HATAFURI_KEY = "hatafuri"
+
+    enum class Note {
+        /** Nothing to say. */
+        NONE,
+        /** Hatafuri is unreachable, invalid, stale, or its last good price is old. */
+        OUT_OF_DATE,
+        /** Hatafuri is selected but the currency is not USD. */
+        USD_ONLY,
+    }
+
+    fun decide(
+        sourceKey: String?,
+        currency: String?,
+        fiatHidden: Boolean,
+        configured: Boolean,
+        lastFetchFailed: Boolean,
+        hasPrice: Boolean,
+        dataTimeMs: Long,
+        nowMs: Long,
+    ): Note {
+        if (sourceKey != HATAFURI_KEY) return Note.NONE
+        if (fiatHidden) return Note.NONE
+        if (currency != "USD") return Note.USD_ONLY
+        if (!configured) return Note.OUT_OF_DATE
+        if (!hasPrice) return Note.OUT_OF_DATE
+        if (lastFetchFailed) return Note.OUT_OF_DATE
+        if (dataTimeMs <= 0L) return Note.OUT_OF_DATE
+        if (nowMs - dataTimeMs > HatafuriPriceParser.STALE_AFTER_MS) return Note.OUT_OF_DATE
+        return Note.NONE
+    }
+}

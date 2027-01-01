@@ -31,6 +31,8 @@ import com.samourai.sentinel.R
 import com.samourai.sentinel.core.ConnectionIndicator
 import com.samourai.sentinel.core.SentinelState
 import com.samourai.sentinel.core.SyncState
+import com.samourai.sentinel.data.repository.ExchangeRateRepository
+import com.samourai.sentinel.data.hatafuri.showPriceNote
 import com.samourai.sentinel.ui.views.ConnectionIndicatorController
 import com.samourai.sentinel.databinding.ActivityHomeBinding
 import com.samourai.sentinel.service.DojoPushNotices
@@ -85,6 +87,7 @@ class HomeActivity : SentinelActivity() {
     private val collectionsAdapter = CollectionsAdapter()
     private val webSocketHandler: WebSocketHandler by inject(WebSocketHandler::class.java)
     private val prefsUtil: PrefsUtil by inject(PrefsUtil::class.java)
+    private val exchangeRateRepository: ExchangeRateRepository by inject(ExchangeRateRepository::class.java)
     private var torAutoSyncFired = false
     private lateinit var binding: ActivityHomeBinding
     private val model: HomeViewModel by viewModels()
@@ -250,6 +253,7 @@ class HomeActivity : SentinelActivity() {
         }
 
         model.getFiatBalance().observe(this) { applyBalanceDisplayMode() }
+        exchangeRateRepository.getNoteTick().observe(this) { applyBalanceDisplayMode() }
 
         binding.fab.setBackgroundResource(R.drawable.background_gradient);
         // The welcome text shares the area behind the floating New button.
@@ -541,6 +545,7 @@ class HomeActivity : SentinelActivity() {
         )
         if (balance == -1L) {
             paintFiat(showFiat)
+            renderPriceNote(showFiat)
             renderFrozenCaption()
             return
         }
@@ -556,7 +561,16 @@ class HomeActivity : SentinelActivity() {
             updateBalance(balance)
         }
         paintFiat(showFiat)
+        renderPriceNote(showFiat)
         renderFrozenCaption()
+    }
+
+    /**
+     * #921: the quiet Hatafuri note under the fiat line. Shown only while
+     * the fiat line itself is visible, so it never reveals a hidden balance.
+     */
+    private fun renderPriceNote(fiatVisible: Boolean) {
+        binding.homePriceNote.showPriceNote(exchangeRateRepository.currentPriceNote(), fiatVisible)
     }
 
     /** Blank and gone. A hidden or unpriced fiat line must not read "00.00". */

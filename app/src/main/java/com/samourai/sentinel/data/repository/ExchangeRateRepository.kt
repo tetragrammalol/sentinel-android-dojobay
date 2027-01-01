@@ -6,6 +6,9 @@ import com.samourai.sentinel.data.exchange.CexIoExchangeProvider
 import com.samourai.sentinel.data.exchange.CoinGeckoExchangeProvider
 import com.samourai.sentinel.data.exchange.CryptoCompareExchangeProvider
 import com.samourai.sentinel.data.exchange.ExchangeProviderImpl
+import com.samourai.sentinel.data.exchange.HatafuriPriceProvider
+import com.samourai.sentinel.data.hatafuri.HatafuriOnion
+import com.samourai.sentinel.data.hatafuri.HatafuriPriceNote
 import com.samourai.sentinel.tor.SentinelTorManager
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.util.apiScope
@@ -30,10 +33,15 @@ class ExchangeRateRepository {
     private val rateLiveData: MutableLiveData<Rate> = MutableLiveData()
     private val message: MutableLiveData<String> = MutableLiveData()
 
+    // #921: bumped whenever a fetch finishes, so note observers re-read
+    // the note even when the price itself did not change.
+    private val noteTick: MutableLiveData<Long> = MutableLiveData(0L)
+
     private val exchanges: ArrayList<ExchangeProviderImpl> = arrayListOf(
         CoinGeckoExchangeProvider(),
         CryptoCompareExchangeProvider(),
-        CexIoExchangeProvider()
+        CexIoExchangeProvider(),
+        HatafuriPriceProvider()
     )
 
     private var selectedExchange: ExchangeProviderImpl = exchanges.first()
@@ -80,6 +88,42 @@ class ExchangeRateRepository {
         return rateLiveData
     }
 
+    fun getNoteTick(): LiveData<Long> = noteTick
+
+    /**
+     * #921: the quiet note under fiat values, decided in one place
+     * ([HatafuriPriceNote]) for Home, collection details and Send.
+     * Recomputed on every read, so a price that ages past two hours is
+     * marked the next time a surface renders.
+     */
+    fun currentPriceNote(): HatafuriPriceNote.Note {
+        val source = prefsUtil.exchangeSelection
+        if (source != HatafuriPriceNote.HATAFURI_KEY) return HatafuriPriceNote.Note.NONE
+        val currency = prefsUtil.selectedCurrency
+        val configured = HatafuriOnion.validate(prefsUtil.hatafuriOnion) is HatafuriOnion.Result.Valid
+        val hatafuriPrice = prefsUtil.hatafuriPrice ?: 0L
+        // A Hatafuri price is only ever shown in USD.
+        if (currency == "USD" && prefsUtil.fiatDisabled != true) {
+            val shown = prefsUtil.exchangeRate ?: 0L
+            if (hatafuriPrice > 0L && shown != hatafuriPrice) {
+                // Settings clears the stored rate when it opens; put the
+                // last good Hatafuri price back rather than blanking it.
+                prefsUtil.exchangeRate = hatafuriPrice
+                emitChanges()
+            }
+        }
+        return HatafuriPriceNote.decide(
+            sourceKey = source,
+            currency = currency,
+            fiatHidden = prefsUtil.fiatDisabled == true,
+            configured = configured,
+            lastFetchFailed = prefsUtil.hatafuriLastFetchFailed == true,
+            hasPrice = hatafuriPrice > 0L && (prefsUtil.exchangeRate ?: 0L) > 1L,
+            dataTimeMs = prefsUtil.hatafuriDataTime ?: 0L,
+            nowMs = System.currentTimeMillis(),
+        )
+    }
+
     fun fetch() {
         // #920: the provider used is always the saved one, even if the
         // preference changed without going through the Settings listener.
@@ -117,11 +161,19 @@ class ExchangeRateRepository {
             } else {
                 emitChanges()
             }
+            noteTick.postValue(System.nanoTime())
         }
     }
 
     private fun emitChanges() {
         if (prefsUtil.exchangeRate!! <= 1) {
+            return
+        }
+        // #921: Hatafuri publishes USD only. If the saved currency is not
+        // USD, show no fiat rather than a USD figure under another label.
+        if (prefsUtil.exchangeSelection == HatafuriPriceNote.HATAFURI_KEY &&
+            prefsUtil.selectedCurrency != "USD"
+        ) {
             return
         }
         rateLiveData.postValue(Rate(prefsUtil.selectedCurrency!!, prefsUtil.exchangeRate!!))

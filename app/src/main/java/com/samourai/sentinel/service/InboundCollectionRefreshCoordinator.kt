@@ -154,7 +154,7 @@ internal class InboundCollectionRefreshCoordinator(
     /**
      * #917: requests a view refresh, not a payment, for [collectionIds]
      * and suspends until every one of those collections has no round
-     * queued or running. Hints that join the same rounds are covered by
+     * queued, running or waiting for a retry. Hints that join the same rounds are covered by
      * the same wait. Returns false when the key was cleared mid-fetch
      * and a collection ended without a result.
      */
@@ -164,8 +164,9 @@ internal class InboundCollectionRefreshCoordinator(
         requestViewRefresh(ids)
         val settled = states.first { snapshot ->
             ids.all { id ->
-                val phase = snapshot[id]?.phase
-                phase == Phase.SYNCED || phase == Phase.FAILED
+                val state = snapshot[id]
+                state?.phase == Phase.SYNCED ||
+                    (state?.phase == Phase.FAILED && !state.retryScheduled)
             }
         }
         return ids.none { settled[it]?.phase == Phase.FAILED }

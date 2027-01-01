@@ -17,6 +17,13 @@ internal const val LIVE_UPDATES_FAILURES_BEFORE_POLLING = 3
 /** #917: reconnects closer together than this share one catch-up refresh. */
 internal const val LIVE_UPDATES_CATCH_UP_COALESCE_MS = 2_000L
 
+/** #917: minimum time between the starts of two catch-up refreshes. */
+internal const val LIVE_UPDATES_CATCH_UP_MIN_SPACING_MS = 60_000L
+
+/** #917: this many drops within the window degrade the socket, even if it reconnects. */
+internal const val LIVE_UPDATES_DROPS_BEFORE_POLLING = 3
+internal const val LIVE_UPDATES_DROP_WINDOW_MS = 5 * 60_000L
+
 /** #917: how long a reconnected socket must stay up before polling stops. */
 internal const val LIVE_UPDATES_STABLE_MS = 60_000L
 
@@ -53,8 +60,12 @@ internal data class LiveUpdatesState(
  * The websocket speeds updates up but is never what the wallet depends on:
  * - after every reconnect that re-subscribed, one catch-up refresh of the
  *   watched collections runs through the normal refresh path. Reconnects
- *   within [LIVE_UPDATES_CATCH_UP_COALESCE_MS] share one catch-up. The first
- *   connect is skipped while the initial sync round is running;
+ *   before that refresh starts share it. A reconnect after it has started
+ *   queues exactly one trailing catch-up. Catch-ups start at least
+ *   [LIVE_UPDATES_CATCH_UP_MIN_SPACING_MS] apart. The first connect is
+ *   skipped while the initial sync round is running;
+ * - [LIVE_UPDATES_DROPS_BEFORE_POLLING] drops within
+ *   [LIVE_UPDATES_DROP_WINDOW_MS] also start polling;
  * - after [LIVE_UPDATES_FAILURES_BEFORE_POLLING] failed reconnects in a row,
  *   the watched collections refresh every 60 to 120 seconds, with jitter,
  *   while the app is in the foreground. Polling stops once the socket has
@@ -80,6 +91,7 @@ internal class DojoLiveUpdatesController(
     private val pollMinMs: Long = LIVE_UPDATES_POLL_MIN_MS,
     private val pollMaxMs: Long = LIVE_UPDATES_POLL_MAX_MS,
     private val random: Random = Random.Default,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private val lock = Any()
     private val refreshMutex = Mutex()
@@ -92,6 +104,15 @@ internal class DojoLiveUpdatesController(
     private var failures = 0
     private var foreground = false
     private var degraded = false
+
+    private val recentDrops = ArrayDeque<Long>()
+    private var lastCatchUpAtMs: Long? = null
+    // Set under [lock] and cleared under it when the job decides to end,
+    // so a reconnect cannot land between that decision and the job ending.
+    private var catchUpActive = false
+    private var catchUpStarted = false
+    private var catchUpPending = false
+    private var catchUpGeneration = 0L
 
     private var catchUpJob: Job? = null
     private var stableJob: Job? = null
@@ -132,7 +153,17 @@ internal class DojoLiveUpdatesController(
             stableJob?.cancel()
             stableJob = null
             failures++
-            if (failures >= failuresBeforePolling) degraded = true
+            val now = nowMs()
+            while (recentDrops.isNotEmpty() && now - recentDrops.first() >= LIVE_UPDATES_DROP_WINDOW_MS) {
+                recentDrops.removeFirst()
+            }
+            recentDrops.addLast(now)
+            if (recentDrops.size > LIVE_UPDATES_DROPS_BEFORE_POLLING) recentDrops.removeFirst()
+            if (failures >= failuresBeforePolling ||
+                recentDrops.size >= LIVE_UPDATES_DROPS_BEFORE_POLLING
+            ) {
+                degraded = true
+            }
             publishLocked()
             updatePollingLocked()
         }
@@ -167,6 +198,10 @@ internal class DojoLiveUpdatesController(
 
     fun stop() {
         synchronized(lock) {
+            catchUpGeneration++
+            catchUpActive = false
+            catchUpStarted = false
+            catchUpPending = false
             catchUpJob?.cancel()
             stableJob?.cancel()
             pollJob?.cancel()
@@ -181,6 +216,7 @@ internal class DojoLiveUpdatesController(
             if (!connected || !degraded) return
             degraded = false
             failures = 0
+            recentDrops.clear()
             stableJob = null
             publishLocked()
             updatePollingLocked()
@@ -188,10 +224,65 @@ internal class DojoLiveUpdatesController(
     }
 
     private fun scheduleCatchUpLocked() {
-        if (catchUpJob?.isActive == true) return
+        if (catchUpActive) {
+            // A refresh that has not started yet will read the Dojo after
+            // this reconnect. One already running may have read it before.
+            if (catchUpStarted) catchUpPending = true
+            return
+        }
+        catchUpActive = true
+        catchUpStarted = false
+        catchUpPending = false
+        val generation = ++catchUpGeneration
         catchUpJob = scope.launch {
-            delay(coalesceMs)
-            refreshOneCycle()
+            var ended = false
+            try {
+                while (true) {
+                    delay(coalesceMs)
+                    while (true) {
+                        val remaining = synchronized(lock) {
+                            val last = lastCatchUpAtMs
+                            if (last == null) {
+                                0L
+                            } else {
+                                LIVE_UPDATES_CATCH_UP_MIN_SPACING_MS - (nowMs() - last)
+                            }
+                        }
+                        if (remaining <= 0L) break
+                        delay(remaining)
+                    }
+                    refreshOneCycle {
+                        synchronized(lock) {
+                            catchUpStarted = true
+                            lastCatchUpAtMs = nowMs()
+                        }
+                    }
+                    val again = synchronized(lock) {
+                        if (generation == catchUpGeneration && catchUpPending) {
+                            catchUpPending = false
+                            catchUpStarted = false
+                            true
+                        } else {
+                            ended = true
+                            if (generation == catchUpGeneration) {
+                                catchUpActive = false
+                                catchUpJob = null
+                            }
+                            false
+                        }
+                    }
+                    if (!again) break
+                }
+            } finally {
+                synchronized(lock) {
+                    if (!ended && generation == catchUpGeneration) {
+                        catchUpActive = false
+                        catchUpStarted = false
+                        catchUpPending = false
+                        catchUpJob = null
+                    }
+                }
+            }
         }
     }
 
@@ -215,11 +306,12 @@ internal class DojoLiveUpdatesController(
         pollMinMs + (random.nextDouble() * (pollMaxMs - pollMinMs)).toLong()
 
     /** One refresh cycle: never concurrent with another, never over a sync round. */
-    private suspend fun refreshOneCycle() {
+    private suspend fun refreshOneCycle(onStart: (() -> Unit)? = null) {
         refreshMutex.withLock {
             while (syncRoundInFlight()) {
                 delay(LIVE_UPDATES_BUSY_RECHECK_MS)
             }
+            onStart?.invoke()
             refreshWatched()
         }
     }

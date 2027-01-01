@@ -477,9 +477,15 @@ class WebSocketHandler : WebSocketListener() {
         socketStatus = Status.CONNECTED
         val blocks = subscribeBlocks(webSocket)
         if (blocks == SubscribeResult.MISMATCH) return
-        if (subscribeNewTx(webSocket) == SubscribeResult.SENT) {
+        val tx = subscribeNewTx(webSocket)
+        if (tx == SubscribeResult.SENT) {
             DojoPushNotices.clear()
         }
+        if (tx == SubscribeResult.MISMATCH) return
+        val stillConnected = synchronized(socketMutex) {
+            webSocket === socket && socketState == SocketState.CONNECTED
+        }
+        if (!stillConnected) return
         // #917: re-subscribed, so catch up on anything pushed while down.
         liveUpdates?.onSocketOpened()
     }
@@ -688,7 +694,9 @@ class WebSocketHandler : WebSocketListener() {
     }
 
     fun dispose() {
+        var wasConnected = false
         synchronized(socketMutex) {
+            wasConnected = socketState == SocketState.CONNECTED
             reconnectJob?.cancel()
             reconnectJob = null
             socket?.cancel()
@@ -697,6 +705,7 @@ class WebSocketHandler : WebSocketListener() {
             acceptedOrigin = null
         }
         socketStatus = Status.DISCONNECTED
+        if (wasConnected) liveUpdates?.onSocketDisconnected()
         if (mainJob.isActive) {
             mainJob.cancel("Dispose")
         }

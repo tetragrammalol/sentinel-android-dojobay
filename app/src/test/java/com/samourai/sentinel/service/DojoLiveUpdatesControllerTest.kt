@@ -30,6 +30,7 @@ class DojoLiveUpdatesControllerTest {
         syncRoundInFlight = { syncBusy },
         causeNow = { cause },
         random = Random(1),
+        nowMs = { testScheduler.currentTime },
     )
 
     @Test
@@ -42,7 +43,12 @@ class DojoLiveUpdatesControllerTest {
 
         c.onSocketDisconnected()
         c.onSocketOpened()
-        advanceTimeBy(LIVE_UPDATES_CATCH_UP_COALESCE_MS + 1)
+        assertEquals(1, refreshes)
+        moveTo(LIVE_UPDATES_CATCH_UP_COALESCE_MS + 59_999L)
+        assertEquals(1, refreshes)
+        moveTo(LIVE_UPDATES_CATCH_UP_COALESCE_MS + 60_000L)
+        assertEquals(2, refreshes)
+        advanceTimeBy(2 * LIVE_UPDATES_POLL_MAX_MS)
         runCurrent()
         assertEquals(2, refreshes)
     }
@@ -51,7 +57,7 @@ class DojoLiveUpdatesControllerTest {
     fun `a burst of reconnects is coalesced into one catch-up`() = runTest {
         val c = controller()
         c.onSocketOpened()
-        advanceTimeBy(LIVE_UPDATES_CATCH_UP_COALESCE_MS + 1)
+        advanceTimeBy(LIVE_UPDATES_CATCH_UP_COALESCE_MS + LIVE_UPDATES_CATCH_UP_MIN_SPACING_MS)
         runCurrent()
         assertEquals(1, refreshes)
 
@@ -110,14 +116,14 @@ class DojoLiveUpdatesControllerTest {
         assertTrue(refreshes > afterPolls)
 
         // Reconnect: polling stops while connected, state stays degraded until stable.
+        val beforeReconnect = refreshes
         c.onSocketOpened()
         assertEquals(LiveUpdatesPhase.DEGRADED_POLLING, c.state.value.phase)
-        advanceTimeBy(LIVE_UPDATES_CATCH_UP_COALESCE_MS + 1)
-        runCurrent()
-        val afterCatchUp = refreshes
-        advanceTimeBy(LIVE_UPDATES_STABLE_MS)
+        advanceTimeBy(LIVE_UPDATES_STABLE_MS + 1)
         runCurrent()
         assertEquals(LiveUpdatesPhase.LIVE, c.state.value.phase)
+        val afterCatchUp = refreshes
+        assertEquals(beforeReconnect + 1, afterCatchUp)
         advanceTimeBy(3 * LIVE_UPDATES_POLL_MAX_MS)
         runCurrent()
         assertEquals(afterCatchUp, refreshes)
@@ -243,5 +249,198 @@ class DojoLiveUpdatesControllerTest {
         val c = controller()
         repeat(5) { c.onReconnectAttemptFailed() }
         assertEquals(LiveUpdatesPhase.LIVE, c.state.value.phase)
+    }
+
+    private fun kotlinx.coroutines.test.TestScope.moveTo(timeMs: Long) {
+        advanceTimeBy(timeMs - testScheduler.currentTime)
+        runCurrent()
+    }
+
+    @Test
+    fun `reconnects during a running catch-up queue exactly one more`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val c = controller(refresh = {
+            if (refreshes == 1) gate.await()
+        })
+        c.onSocketOpened()
+        moveTo(LIVE_UPDATES_CATCH_UP_COALESCE_MS)
+        assertEquals(1, refreshes)
+
+        repeat(2) {
+            c.onSocketDisconnected()
+            c.onSocketOpened()
+        }
+        moveTo(10_000L)
+        assertEquals(1, refreshes)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(1, refreshes)
+
+        moveTo(LIVE_UPDATES_CATCH_UP_COALESCE_MS + LIVE_UPDATES_CATCH_UP_MIN_SPACING_MS - 1)
+        assertEquals(1, refreshes)
+        moveTo(LIVE_UPDATES_CATCH_UP_COALESCE_MS + LIVE_UPDATES_CATCH_UP_MIN_SPACING_MS)
+        assertEquals(2, refreshes)
+        moveTo(300_000L)
+        assertEquals(2, refreshes)
+    }
+
+    @Test
+    fun `a reconnect during a long catch-up refreshes again when it finishes`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val c = controller(refresh = {
+            if (refreshes == 1) gate.await()
+        })
+        c.onSocketOpened()
+        moveTo(LIVE_UPDATES_CATCH_UP_COALESCE_MS)
+        c.onSocketDisconnected()
+        c.onSocketOpened()
+        moveTo(90_000L)
+        assertEquals(1, refreshes)
+        gate.complete(Unit)
+        runCurrent()
+        moveTo(90_000L + LIVE_UPDATES_CATCH_UP_COALESCE_MS)
+        assertEquals(2, refreshes)
+        moveTo(300_000L)
+        assertEquals(2, refreshes)
+    }
+
+    @Test
+    fun `ten minutes of flapping keeps catch-ups and polls bounded`() = runTest {
+        val times = mutableListOf<Long>()
+        val c = controller(refresh = { times.add(testScheduler.currentTime) })
+        c.onForegroundChanged(true)
+        c.onSocketOpened()
+        moveTo(LIVE_UPDATES_CATCH_UP_COALESCE_MS)
+
+        // The same flap as the report: 3 s down and 3 s up.
+        repeat(100) { i ->
+            c.onSocketDisconnected()
+            if (i >= 2) {
+                assertEquals(LiveUpdatesPhase.DEGRADED_POLLING, c.state.value.phase)
+            }
+            moveTo(testScheduler.currentTime + 3_000L)
+            c.onSocketOpened()
+            moveTo(testScheduler.currentTime + 3_000L)
+            if (i >= 2) {
+                assertEquals(LiveUpdatesPhase.DEGRADED_POLLING, c.state.value.phase)
+            }
+        }
+        assertTrue("refreshes during flap: ${times.size}", times.size <= 11)
+        assertTrue("catch-ups still run: ${times.size}", times.size >= 10)
+
+        // The final reconnect still gets one trailing catch-up.
+        val during = times.size
+        moveTo(testScheduler.currentTime + LIVE_UPDATES_STABLE_MS + 1)
+        assertTrue(times.size - during <= 1)
+        assertEquals(LiveUpdatesPhase.LIVE, c.state.value.phase)
+        for (i in 1 until times.size) {
+            assertTrue(
+                "refresh gap ${times[i] - times[i - 1]}",
+                times[i] - times[i - 1] >= 60_000L,
+            )
+        }
+        val settled = times.size
+        moveTo(testScheduler.currentTime + 300_000L)
+        assertEquals(settled, times.size)
+    }
+
+    @Test
+    fun `only drops inside the sliding window count toward degraded`() = runTest {
+        val c = controller()
+        c.onForegroundChanged(true)
+        c.onSocketOpened()
+
+        // Two drops, then a third exactly one window after the first.
+        c.onSocketDisconnected()
+        c.onSocketOpened()
+        moveTo(60_000L)
+        c.onSocketDisconnected()
+        c.onSocketOpened()
+        assertEquals(LiveUpdatesPhase.LIVE, c.state.value.phase)
+        moveTo(LIVE_UPDATES_DROP_WINDOW_MS)
+        c.onSocketDisconnected()
+        assertEquals(LiveUpdatesPhase.RECONNECTING, c.state.value.phase)
+        c.onSocketOpened()
+
+        // Three drops now fall inside the window, all with successful reconnects.
+        moveTo(LIVE_UPDATES_DROP_WINDOW_MS + 1_000L)
+        c.onSocketDisconnected()
+        assertEquals(LiveUpdatesPhase.DEGRADED_POLLING, c.state.value.phase)
+        advanceTimeBy(LIVE_UPDATES_POLL_MAX_MS)
+        runCurrent()
+        assertTrue(refreshes >= 2)
+
+        c.onSocketOpened()
+        advanceTimeBy(LIVE_UPDATES_STABLE_MS + 1)
+        runCurrent()
+        assertEquals(LiveUpdatesPhase.LIVE, c.state.value.phase)
+        c.onSocketDisconnected()
+        assertEquals(LiveUpdatesPhase.RECONNECTING, c.state.value.phase)
+    }
+
+    @Test
+    fun `polling is jittered and stays between 60 and 120 seconds`() = runTest {
+        for (seed in 1..10) {
+            val times = mutableListOf<Long>()
+            val first = DojoLiveUpdatesController(
+                scope = backgroundScope,
+                refreshWatched = { times.add(testScheduler.currentTime) },
+                syncRoundInFlight = { syncBusy },
+                causeNow = { cause },
+                random = Random(seed),
+                nowMs = { testScheduler.currentTime },
+            )
+            first.onForegroundChanged(true)
+            first.onSocketOpened()
+            moveTo(testScheduler.currentTime + LIVE_UPDATES_CATCH_UP_COALESCE_MS)
+            assertEquals(1, times.size)
+            times.clear()
+            first.onSocketDisconnected()
+            first.onReconnectAttemptFailed()
+            first.onReconnectAttemptFailed()
+            val started = testScheduler.currentTime
+            moveTo(started + 1_200_000L)
+            first.stop()
+
+            assertTrue("several polls: ${times.size}", times.size >= 10)
+            val gaps = times.mapIndexed { i, time -> time - (if (i == 0) started else times[i - 1]) }
+            for (gap in gaps) {
+                assertTrue("poll gap $gap", gap >= 60_000L && gap <= 120_000L)
+            }
+            assertTrue("jitter varies the gaps: $gaps", gaps.distinct().size > 1)
+        }
+    }
+
+    @Test
+    fun `a repeated disconnect report is not counted again`() = runTest {
+        val c = controller()
+        c.onSocketOpened()
+        c.onSocketDisconnected()
+        repeat(3) { c.onSocketDisconnected() }
+        assertEquals(LiveUpdatesPhase.RECONNECTING, c.state.value.phase)
+        c.onReconnectAttemptFailed()
+        assertEquals(LiveUpdatesPhase.RECONNECTING, c.state.value.phase)
+        c.onSocketOpened()
+
+        // Two drops so far. Repeated reports must not make it three.
+        c.onSocketDisconnected()
+        c.onSocketDisconnected()
+        assertEquals(LiveUpdatesPhase.RECONNECTING, c.state.value.phase)
+        c.onSocketOpened()
+
+        c.onSocketDisconnected()
+        assertEquals(LiveUpdatesPhase.DEGRADED_POLLING, c.state.value.phase)
+    }
+
+    @Test
+    fun `stopping cancels a pending catch-up`() = runTest {
+        val c = controller()
+        c.onSocketOpened()
+        moveTo(LIVE_UPDATES_CATCH_UP_COALESCE_MS)
+        c.onSocketDisconnected()
+        c.onSocketOpened()
+        c.stop()
+        moveTo(300_000L)
+        assertEquals(1, refreshes)
     }
 }

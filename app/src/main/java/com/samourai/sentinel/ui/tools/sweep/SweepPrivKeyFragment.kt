@@ -1164,8 +1164,7 @@ class PreviewBottomSheet : GenericBottomSheet() {
         }
     }
 
-    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-        super.onViewCreated(view, savedInstanceState)
+    private fun observeSweepSyncNotes() {
         var lastInFlight = com.samourai.sentinel.core.isSyncInFlight(
             com.samourai.sentinel.core.SyncStateBus.syncState.value ?: com.samourai.sentinel.core.SyncState.Idle,
         )
@@ -1470,6 +1469,7 @@ class PreviewBottomSheet : GenericBottomSheet() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         if (_binding == null || !hasPreviewState()) return
+        observeSweepSyncNotes()
         feeRepository.getFees().observe(viewLifecycleOwner) {
             onFeeEstimatesChanged()
         }

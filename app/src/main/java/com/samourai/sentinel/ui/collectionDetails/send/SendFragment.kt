@@ -1141,12 +1141,8 @@ class SendFragment : Fragment() {
      * compose, if there is one.
      */
     /** The non-blocking freshness note shown inside the shared swap card, if any. */
-    private fun swapCardSyncText(status: DestinationSwapStatus?): String? {
-        val swapped = status as? DestinationSwapStatus.AutoSwapped ?: return null
-        val note = freshnessNoteFor(swapped.freshness, swapped.freshCollectionLabel, swapped.lastGoodSync)
-            ?: return null
-        return freshnessNoteText(requireContext(), note)
-    }
+    private fun swapCardSyncText(status: DestinationSwapStatus?): String? =
+        destinationSwapCardSyncText(requireContext(), status)
 
     private fun renderDestinationFreshnessNote() {
         val binding = _fragmentSpendBinding ?: return
@@ -2523,6 +2519,19 @@ class SendFragment : Fragment() {
             if (_fragmentSpendBinding == null || state == null) return@observe
             renderBatchSendState(state)
         }
+        com.samourai.sentinel.core.SyncStateBus.syncState.observe(viewLifecycleOwner) {
+            // Refresh only the advisory notes, keeping focus and every action as it is.
+            val container = _fragmentSpendBinding?.fragmentComposeTx?.batchPaymentsList ?: return@observe
+            val state = viewModel.batchState.value ?: return@observe
+            for (i in 0 until container.childCount) {
+                val item = container.getChildAt(i)
+                val row = state.rows.firstOrNull { it.id == item.tag } ?: continue
+                val note = item.findViewById<android.widget.TextView>(R.id.batchRowSwapSyncNote) ?: continue
+                val text = liveDestinationSwapCardSyncText(item.context, batchRowSwapStatus(row))
+                note.text = text.orEmpty()
+                note.visibility = if (text.isNullOrBlank()) View.GONE else View.VISIBLE
+            }
+        }
         viewModel.batchValidation.observe(viewLifecycleOwner) { summary ->
             if (_fragmentSpendBinding == null) return@observe
             renderBatchValidation(summary)
@@ -3137,7 +3146,12 @@ class SendFragment : Fragment() {
                         rowNote.visibility = View.GONE
                         actionsRow.visibility = View.GONE
                         val cardViews = batchRowSwapCardViews(itemView)
-                        renderDestinationSwapCardViews(cardViews, batchRowSwapStatus(row))
+                        val rowStatus = batchRowSwapStatus(row)
+                        renderDestinationSwapCardViews(
+                            cardViews,
+                            rowStatus,
+                            syncNoteText = liveDestinationSwapCardSyncText(itemView.context, rowStatus),
+                        )
                         cardViews.actionBtn.setOnClickListener {
                             if (row.swapInfo != null) viewModel.undoBatchRowSwap(row.id)
                             else if (row.keptUsedAddress != null) viewModel.useFreshAfterKeepForBatchRow(row.id)

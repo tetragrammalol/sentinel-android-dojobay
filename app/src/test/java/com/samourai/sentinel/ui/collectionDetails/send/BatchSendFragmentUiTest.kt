@@ -1017,4 +1017,71 @@ class BatchSendFragmentUiTest {
             collections.remove(collection)
         }
     }
+    @Test
+    fun batchRowSwapCardShowsSyncNoteWithoutBlockingActions() {
+        val bus = com.samourai.sentinel.core.SyncStateBus.syncState
+        val health = com.samourai.sentinel.data.repository.PubSyncHealth
+        try {
+            bus.value = com.samourai.sentinel.core.SyncState.Idle
+            health.markSynced(zpub, 1_764_000_000_000L, incompleteHistory = false)
+            val fragment = openBatch(count = 2)
+            val vm = fragment.viewModel
+            val state = live<BatchSendState>(vm, "_batchState")
+            val current = state.value!!
+            state.value = current.copy(rows = current.rows.mapIndexed { i, row ->
+                if (i != 0) row else row.copy(
+                    address = "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2",
+                    ownCollectionId = "desktop",
+                    ownCollectionName = "Desktop",
+                    ownPubKey = zpub,
+                    ownReceiveIndex = 1,
+                    swapInfo = BatchRowSwapInfo(
+                        originalAddress = "original",
+                        originalIndex = 0,
+                        originalCollectionId = "desktop",
+                        originalCollectionName = "Desktop",
+                        reason = BatchSwapReason.USED,
+                    ),
+                )
+            })
+            settle()
+            val rowView = rows(fragment).getChildAt(0)
+            val note = rowView.findViewById<android.widget.TextView>(R.id.batchRowSwapSyncNote)
+            val compose = fragment.requireView().findViewById<View>(R.id.composeBtn)
+            assertEquals(View.VISIBLE, rowView.findViewById<View>(R.id.batchRowSwapCard).visibility)
+            assertEquals(View.GONE, note.visibility)
+            val composeEnabled = compose.isEnabled
+            val action = rowView.findViewById<View>(R.id.batchRowSwapActionBtn)
+
+            bus.value = com.samourai.sentinel.core.SyncState.Syncing(0, 1)
+            settle()
+            assertEquals(View.VISIBLE, note.visibility)
+            assertTrue(note.text.toString(), note.text.toString().contains("syncing"))
+            assertEquals(composeEnabled, compose.isEnabled)
+            assertTrue(action.isEnabled)
+            assertEquals(View.VISIBLE, action.visibility)
+
+            // Binding the row again shows the same note.
+            state.value = state.value!!.let { it.copy(rows = it.rows.toList()) }
+            state.value = state.value!!.copy()
+            settle()
+            assertEquals(View.VISIBLE, rows(fragment).getChildAt(0).findViewById<View>(R.id.batchRowSwapSyncNote).visibility)
+
+            health.markFailed(zpub, com.samourai.sentinel.data.repository.SyncFailureKind.TRANSPORT)
+            bus.value = com.samourai.sentinel.core.SyncState.Failed("offline", true)
+            settle()
+            assertEquals(View.VISIBLE, note.visibility)
+            assertTrue(note.text.toString(), note.text.toString().contains("failed"))
+            assertTrue(action.isEnabled)
+
+            health.markSynced(zpub, 1_764_000_100_000L, incompleteHistory = false)
+            bus.value = com.samourai.sentinel.core.SyncState.Success(1_764_000_100_000L)
+            settle()
+            assertEquals(View.GONE, note.visibility)
+        } finally {
+            bus.value = com.samourai.sentinel.core.SyncState.Idle
+            health.clearAll()
+        }
+    }
+
 }

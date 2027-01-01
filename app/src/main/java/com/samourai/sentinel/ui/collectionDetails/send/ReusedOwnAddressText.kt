@@ -325,6 +325,24 @@ internal fun batchRowSwapCardViews(itemView: View) = DestinationSwapCardViews(
 )
 
 /** Paints [status] onto any copy of the shared amber card. */
+/** The same nonblocking freshness note for every destination swap card. */
+internal fun destinationSwapCardSyncText(ctx: Context, status: DestinationSwapStatus?): String? {
+    val swapped = status as? DestinationSwapStatus.AutoSwapped ?: return null
+    val note = freshnessNoteFor(swapped.freshness, swapped.freshCollectionLabel, swapped.lastGoodSync)
+        ?: return null
+    return freshnessNoteText(ctx, note)
+}
+
+/** The current freshness note of an existing swap; only describes the address, never changes it. */
+internal fun liveDestinationSwapCardSyncText(ctx: Context, status: DestinationSwapStatus?): String? {
+    val swapped = status as? DestinationSwapStatus.AutoSwapped ?: return null
+    val keys = listOf(swapped.freshPubKey)
+    return destinationSwapCardSyncText(
+        ctx,
+        swapped.copy(freshness = currentFreshnessState(keys), lastGoodSync = lastGoodSyncOf(keys)),
+    )
+}
+
 internal fun renderDestinationSwapCardViews(
     views: DestinationSwapCardViews,
     status: DestinationSwapStatus,

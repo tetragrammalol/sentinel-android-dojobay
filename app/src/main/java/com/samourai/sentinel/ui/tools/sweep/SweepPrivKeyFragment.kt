@@ -1164,9 +1164,41 @@ class PreviewBottomSheet : GenericBottomSheet() {
         }
     }
 
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        var lastInFlight = com.samourai.sentinel.core.isSyncInFlight(
+            com.samourai.sentinel.core.SyncStateBus.syncState.value ?: com.samourai.sentinel.core.SyncState.Idle,
+        )
+        var initial = true
+        com.samourai.sentinel.core.SyncStateBus.syncState.observe(viewLifecycleOwner) { state ->
+            val inFlight = com.samourai.sentinel.core.isSyncInFlight(state)
+            val changed = inFlight != lastInFlight
+            lastInFlight = inFlight
+            if (!initial && (changed || !inFlight)) {
+                val swapped = sweepSwapStatus as? DestinationSwapStatus.AutoSwapped
+                val b = _binding
+                if (swapped != null && b != null) {
+                    val keys = listOf(swapped.freshPubKey)
+                    sweepSwapStatus = swapped.copy(
+                        freshness = com.samourai.sentinel.ui.collectionDetails.send.currentFreshnessState(keys),
+                        lastGoodSync = com.samourai.sentinel.ui.collectionDetails.send.lastGoodSyncOf(keys),
+                    )
+                    val text = com.samourai.sentinel.ui.collectionDetails.send.destinationSwapCardSyncText(b.root.context, sweepSwapStatus)
+                    b.sweepSwapSyncNote.text = text.orEmpty()
+                    b.sweepSwapSyncNote.visibility = if (text.isNullOrBlank()) View.GONE else View.VISIBLE
+                }
+            }
+            initial = false
+        }
+    }
+
     private fun renderSweepSwapCard() {
         val b = _binding ?: return
-        val model = com.samourai.sentinel.ui.collectionDetails.send.buildDestinationSwapCardModel(com.samourai.sentinel.ui.collectionDetails.send.destinationSwapCardText(b.root.context), sweepSwapStatus)
+        val model = com.samourai.sentinel.ui.collectionDetails.send.buildDestinationSwapCardModel(
+            com.samourai.sentinel.ui.collectionDetails.send.destinationSwapCardText(b.root.context),
+            sweepSwapStatus,
+            syncNoteText = com.samourai.sentinel.ui.collectionDetails.send.destinationSwapCardSyncText(b.root.context, sweepSwapStatus),
+        )
         if (model == null) {
             b.sweepSwapCard.visibility = View.GONE
             return
@@ -1190,7 +1222,8 @@ class PreviewBottomSheet : GenericBottomSheet() {
         }
         b.sweepSwapNote.text = model.extraNote.orEmpty()
         b.sweepSwapNote.visibility = if (model.extraNote.isNullOrBlank()) View.GONE else View.VISIBLE
-        b.sweepSwapSyncNote.visibility = View.GONE
+        b.sweepSwapSyncNote.text = model.syncNote.orEmpty()
+        b.sweepSwapSyncNote.visibility = if (model.syncNote.isNullOrBlank()) View.GONE else View.VISIBLE
         b.sweepSwapKeepBtn.visibility = View.GONE
         if (model.actionLabel != null) {
             b.sweepSwapActionBtn.text = model.actionLabel

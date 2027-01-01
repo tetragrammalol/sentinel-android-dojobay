@@ -300,6 +300,86 @@ class SweepFeeRefreshAppliesTiersTest {
         f.setInt(v, f.getInt(v) and 4.inv())
     }
 
+    @Test
+    fun `sweep swap card shows the syncing or offline note without changing its actions`() {
+        val bus = com.samourai.sentinel.core.SyncStateBus.syncState
+        val health = com.samourai.sentinel.data.repository.PubSyncHealth
+        val key = "sweep-sync-note-key"
+        try {
+            bus.value = com.samourai.sentinel.core.SyncState.Idle
+            health.markSynced(key, 1_764_000_000_000L, incompleteHistory = false)
+            val preview = showPreview()
+            val root = preview.requireView()
+            // Let the initial destination check finish before showing this card.
+            val job = fieldOf(preview, "sweepCheckJob").get(preview) as? kotlinx.coroutines.Job
+            job?.cancel()
+            val swapped = com.samourai.sentinel.ui.collectionDetails.send.DestinationSwapStatus.AutoSwapped(
+                originalAddress = RECEIVE_ADDRESS,
+                originalCollectionId = "desktop",
+                originalCollectionLabel = "Desktop",
+                originalChain = 0,
+                originalIndex = 0,
+                originalWhirlpool = null,
+                freshAddress = RECEIVE_ADDRESS,
+                freshCollectionId = "desktop",
+                freshCollectionLabel = "Desktop",
+                freshPubKey = key,
+                freshIndex = 1,
+                reason = com.samourai.sentinel.ui.collectionDetails.send.DestinationSwapReason.RECEIVED_FUNDS,
+            )
+            val render = PreviewBottomSheet::class.java.getDeclaredMethod("renderSweepSwapCard").apply { isAccessible = true }
+            val show = { status: com.samourai.sentinel.ui.collectionDetails.send.DestinationSwapStatus ->
+                fieldOf(preview, "sweepSwapStatus").set(preview, status)
+                render.invoke(preview)
+            }
+            val note = root.findViewById<TextView>(R.id.sweepSwapSyncNote)
+            val sweep = root.findViewById<View>(R.id.sweepBtn)
+            val action = root.findViewById<View>(R.id.sweepSwapActionBtn)
+
+            show(swapped)
+            assertEquals(View.GONE, note.visibility)
+            val sweepEnabled = sweep.isEnabled
+            val address = root.findViewById<TextView>(R.id.receiveAddress).text.toString()
+
+            for (state in listOf(
+                com.samourai.sentinel.ui.collectionDetails.send.FreshnessState.SYNCING,
+                com.samourai.sentinel.ui.collectionDetails.send.FreshnessState.FAILED,
+                com.samourai.sentinel.ui.collectionDetails.send.FreshnessState.NOT_SYNCED,
+            )) {
+                val status = swapped.copy(freshness = state, lastGoodSync = 1_764_000_000_000L)
+                show(status)
+                assertEquals(state.name, View.VISIBLE, note.visibility)
+                val expected = com.samourai.sentinel.ui.collectionDetails.send.freshnessNoteText(
+                    root.context,
+                    com.samourai.sentinel.ui.collectionDetails.send.freshnessNoteFor(state, "Desktop", 1_764_000_000_000L)!!,
+                )
+                assertEquals(expected, note.text.toString())
+                assertEquals(sweepEnabled, sweep.isEnabled)
+                assertTrue(action.isEnabled)
+                assertEquals(View.VISIBLE, action.visibility)
+                assertEquals(address, root.findViewById<TextView>(R.id.receiveAddress).text.toString())
+            }
+
+            show(swapped)
+            bus.value = com.samourai.sentinel.core.SyncState.Syncing(0, 1)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(View.VISIBLE, note.visibility)
+            assertTrue(note.text.toString(), note.text.toString().contains("syncing"))
+            assertEquals(sweepEnabled, sweep.isEnabled)
+
+            bus.value = com.samourai.sentinel.core.SyncState.Success(System.currentTimeMillis())
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(View.GONE, note.visibility)
+
+            show(swapped.copy(freshness = com.samourai.sentinel.ui.collectionDetails.send.FreshnessState.SYNCING))
+            action.performClick()
+            assertTrue(fieldOf(preview, "sweepSwapStatus").get(preview) is com.samourai.sentinel.ui.collectionDetails.send.DestinationSwapStatus.KeptOriginal)
+            assertEquals(View.GONE, note.visibility)
+        } finally {
+            bus.value = com.samourai.sentinel.core.SyncState.Idle
+            health.clearAll()
+        }
+    }
     //
     // Harness
     //

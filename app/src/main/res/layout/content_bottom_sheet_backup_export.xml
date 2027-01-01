@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- #789: backup export password, confirmation, and the two export exits. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:paddingStart="16dp"
+    android:paddingEnd="16dp"
+    android:paddingBottom="12dp">
+
+    <TextView
+        android:id="@+id/backupExportMessage"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="@string/backup_export_message"
+        android:textColor="@color/text_secondary"
+        android:textSize="13sp" />
+
+    <com.google.android.material.textfield.TextInputLayout
+        android:id="@+id/backupExportPasswordLayout"
+        style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:hint="@string/backup_export_password"
+        android:importantForAutofill="no"
+        app:boxStrokeColor="@color/grey_accent"
+        app:endIconMode="password_toggle"
+        app:hintTextColor="@color/grey_accent">
+
+        <com.google.android.material.textfield.TextInputEditText
+            android:id="@+id/backupExportPasswordInput"
+            android:saveEnabled="false"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:imeOptions="actionNext|flagNoPersonalizedLearning"
+            android:importantForAutofill="no"
+            android:inputType="textPassword|textNoSuggestions"
+            android:maxLength="128"
+            android:singleLine="true" />
+
+    </com.google.android.material.textfield.TextInputLayout>
+
+    <com.google.android.material.textfield.TextInputLayout
+        android:id="@+id/backupExportConfirmLayout"
+        style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:hint="@string/backup_export_confirm_password"
+        android:importantForAutofill="no"
+        app:boxStrokeColor="@color/grey_accent"
+        app:endIconMode="password_toggle"
+        app:hintTextColor="@color/grey_accent">
+
+        <com.google.android.material.textfield.TextInputEditText
+            android:id="@+id/backupExportConfirmInput"
+            android:saveEnabled="false"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:imeOptions="actionDone|flagNoPersonalizedLearning"
+            android:importantForAutofill="no"
+            android:inputType="textPassword|textNoSuggestions"
+            android:maxLength="128"
+            android:singleLine="true" />
+
+    </com.google.android.material.textfield.TextInputLayout>
+
+    <!-- #607: non-blocking short passphrase hint. Never an error. -->
+    <TextView
+        android:id="@+id/backupExportShortWarning"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="@string/backup_export_short_password_warning"
+        android:textColor="@color/warning_yellow"
+        android:textSize="13sp"
+        android:visibility="gone" />
+
+    <!-- #565: refuse taps while another app draws over the sheet. -->
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/backupExportSaveToFileBtn"
+        style="@style/Widget.MaterialComponents.Button"
+        android:layout_width="match_parent"
+        android:layout_height="54dp"
+        android:layout_marginTop="16dp"
+        android:filterTouchesWhenObscured="true"
+        android:text="@string/backup_export_save_to_file"
+        android:textColor="@color/white"
+        app:backgroundTint="@color/grey_accent" />
+
+    <TextView
+        android:id="@+id/backupExportSaveNote"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:gravity="center"
+        android:text="@string/backup_export_save_to_file_note"
+        android:textColor="@color/text_secondary"
+        android:textSize="12sp" />
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/backupExportCopyBtn"
+        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+        android:layout_width="match_parent"
+        android:layout_height="54dp"
+        android:layout_marginTop="8dp"
+        android:filterTouchesWhenObscured="true"
+        android:text="@string/backup_export_copy_to_clipboard"
+        android:textColor="@color/white" />
+
+</LinearLayout>

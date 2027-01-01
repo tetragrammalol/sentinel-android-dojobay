@@ -18,6 +18,7 @@ import com.samourai.sentinel.ui.collectionDetails.transactions.LabelEdit
 import com.samourai.sentinel.databinding.ActivityUtxoDetailsBinding
 import com.samourai.sentinel.ui.SentinelActivity
 import com.samourai.sentinel.ui.utils.PrefsUtil
+import com.samourai.sentinel.ui.utils.SensitiveClipboard
 import com.samourai.sentinel.ui.utils.ZebraStripedAddress
 import com.samourai.sentinel.util.StreetModeDisplay
 import com.samourai.sentinel.ui.webview.ExplorerBinding
@@ -147,8 +148,8 @@ class UtxoDetailsActivity : SentinelActivity(), com.samourai.sentinel.ui.LabelRe
                     val clipboard =
                         this@UtxoDetailsActivity.getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
                     var clip: ClipData? = null
-                    clip = ClipData.newPlainText("address", address)
-                    clipboard.setPrimaryClip(clip)
+                    clip = SensitiveClipboard.sensitivePlainText("address", address)
+                    SensitiveClipboard.copy(this@UtxoDetailsActivity, clipboard, clip)
                     Toast.makeText(
                         this@UtxoDetailsActivity,
                         R.string.copied_to_clipboard,
@@ -167,8 +168,8 @@ class UtxoDetailsActivity : SentinelActivity(), com.samourai.sentinel.ui.LabelRe
                     val clipboard =
                         this@UtxoDetailsActivity.getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
                     val clip: ClipData
-                    clip = ClipData.newPlainText("tx id", idx)
-                    clipboard.setPrimaryClip(clip)
+                    clip = SensitiveClipboard.sensitivePlainText("tx id", idx)
+                    SensitiveClipboard.copy(this@UtxoDetailsActivity, clipboard, clip)
                     Toast.makeText(
                         this@UtxoDetailsActivity,
                         R.string.copied_to_clipboard,

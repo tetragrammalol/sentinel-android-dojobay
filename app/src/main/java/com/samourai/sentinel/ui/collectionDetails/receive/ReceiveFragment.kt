@@ -113,14 +113,12 @@ class ReceiveFragment : Fragment() {
     private var paintedSelection: ReceiveOfferSelection? = null
     private var paintedAddress: String? = null
     private var paintedBitmap: Bitmap? = null
-    private var pendingNoteText: String? = null
-    private var noteRevealPosted = false
+    // #872: when the quiet note appears. Live payment checks get their
+    // own longer grace; opening and routine syncs keep 300 ms.
+    private val noteTiming = ReceiveNoteTiming()
     private val noteReveal = Runnable {
-        noteRevealPosted = false
-        val text = pendingNoteText ?: return@Runnable
         if (view == null) return@Runnable
-        receiveFreshnessNote.text = text
-        receiveFreshnessNote.visibility = View.VISIBLE
+        applyNotePaint(noteTiming.onRevealDue(noteClock()))
     }
 
     override fun onCreateView(
@@ -153,6 +151,9 @@ class ReceiveFragment : Fragment() {
         // #868: no advisory text on the first frame; the address paints
         // as soon as the selection is requested.
         clearAddressArea()
+        // #872: the note keeps its space while hidden, so it never moves
+        // the controls below it. It stays out of accessibility until shown.
+        hideFreshnessNote()
         setUpToolBar()
 
         addressTypesSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -209,6 +210,7 @@ class ReceiveFragment : Fragment() {
 
     override fun onStart() {
         super.onStart()
+        reconcileNote()
         // #868: returning to the screen keeps the address on show while
         // it is checked again.
         receiveViewModel.setVisible(true)
@@ -216,12 +218,20 @@ class ReceiveFragment : Fragment() {
 
     override fun onStop() {
         receiveViewModel.setVisible(false)
-        cancelNoteReveal()
+        suspendNote()
         super.onStop()
+    }
+
+    override fun onPause() {
+        // #872: a lock or a switch to another tab pauses this page.
+        // No pending reveal may fire while it is not on screen.
+        suspendNote()
+        super.onPause()
     }
 
     override fun onDestroyView() {
         cancelNoteReveal()
+        noteTiming.onSelection(null)
         displayedOffer = null
         paintedState = null
         paintedSelection = null
@@ -236,6 +246,9 @@ class ReceiveFragment : Fragment() {
             populateSpinner()
         // #741: re-read Street Mode after recreation and after Settings.
         applyStreetModeToRequestAmounts()
+        // #872: back on screen, the note follows the latest state and
+        // the deadline it already had.
+        reconcileNote()
         // #875: selecting the Receive tab resumes this page without
         // starting it again, so the resume checks staleness itself.
         receiveViewModel.onReceiveResumed()
@@ -278,6 +291,9 @@ class ReceiveFragment : Fragment() {
             paintedSelection = next
             paintedAddress = null
             cancelNoteReveal()
+            // #872: a different selection never inherits the previous
+            // one's pending note or its deadline.
+            applyNotePaint(noteTiming.onSelection(next))
             clearAddressArea()
         }
         if (pub == null) {
@@ -294,6 +310,7 @@ class ReceiveFragment : Fragment() {
     /** #868: paints the always-visible address and the quiet note. */
     private fun applyScreenState(update: ReceiveOfferUpdate?) {
         val expected = expectedSelection()
+        applyNotePaint(noteTiming.onSelection(expected))
         val state = receiveScreenState(update, expected, paintedState, paintedSelection)
         paintedState = state
         paintedSelection = expected
@@ -333,7 +350,7 @@ class ReceiveFragment : Fragment() {
         receiveQR.setImageDrawable(null)
         receiveAddressText.text = ""
         receiveAddressText.isEnabled = false
-        receiveFreshnessNote.visibility = View.GONE
+        hideFreshnessNote()
         paintedAddress = null
         paintedBitmap = null
         activity?.invalidateOptionsMenu()
@@ -371,18 +388,11 @@ class ReceiveFragment : Fragment() {
     }
 
     private fun applyNote(note: ReceiveNote) {
-        when (note) {
-            ReceiveNote.None -> {
-                cancelNoteReveal()
-                receiveFreshnessNote.visibility = View.GONE
-            }
-            ReceiveNote.Unavailable -> {
-                cancelNoteReveal()
-                receiveFreshnessNote.text = RECEIVE_UNAVAILABLE
-                receiveFreshnessNote.visibility = View.VISIBLE
-            }
-            is ReceiveNote.Waiting -> {
-                val text = if (note.paymentChecking) {
+        val text = when (note) {
+            ReceiveNote.None -> ""
+            ReceiveNote.Unavailable -> RECEIVE_UNAVAILABLE
+            is ReceiveNote.Waiting ->
+                if (note.paymentChecking) {
                     RECEIVE_PAYMENT_CHECKING
                 } else {
                     freshnessNoteText(
@@ -390,25 +400,52 @@ class ReceiveFragment : Fragment() {
                         FreshnessNote(note.state, collection.collectionLabel, note.lastGoodSync),
                     )
                 }
-                if (receiveFreshnessNote.visibility == View.VISIBLE) {
-                    receiveFreshnessNote.text = text
-                    return
-                }
-                pendingNoteText = text
-                if (!noteRevealPosted) {
-                    noteRevealPosted = true
-                    receiveFreshnessNote.postDelayed(noteReveal, RECEIVE_NOTE_GRACE_MS)
-                }
-            }
         }
+        applyNotePaint(noteTiming.onNote(note, text, noteClock()))
+    }
+
+    private fun noteClock(): Long = android.os.SystemClock.uptimeMillis()
+
+    /** #872: paints the note and schedules at most one reveal. */
+    private fun applyNotePaint(paint: ReceiveNotePaint) {
+        if (!::receiveFreshnessNote.isInitialized || view == null) return
+        cancelNoteReveal()
+        if (paint.visible) {
+            receiveFreshnessNote.text = paint.text.orEmpty()
+            receiveFreshnessNote.visibility = View.VISIBLE
+            receiveFreshnessNote.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        } else {
+            hideFreshnessNote()
+        }
+        paint.revealInMs?.let { receiveFreshnessNote.postDelayed(noteReveal, it) }
+    }
+
+    /**
+     * #872: hidden but still laid out, so showing or hiding the note
+     * does not move the controls below it. Longer text and large fonts
+     * still grow it.
+     */
+    private fun hideFreshnessNote() {
+        if (!::receiveFreshnessNote.isInitialized) return
+        receiveFreshnessNote.visibility = View.INVISIBLE
+        receiveFreshnessNote.importantForAccessibility =
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    }
+
+    private fun suspendNote() {
+        noteTiming.onInactive()
+        cancelNoteReveal()
+    }
+
+    private fun reconcileNote() {
+        if (view == null) return
+        applyNotePaint(noteTiming.onActive(noteClock()))
     }
 
     private fun cancelNoteReveal() {
         if (::receiveFreshnessNote.isInitialized) {
             receiveFreshnessNote.removeCallbacks(noteReveal)
         }
-        noteRevealPosted = false
-        pendingNoteText = null
     }
 
     /**
@@ -796,6 +833,18 @@ class ReceiveFragment : Fragment() {
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         if (item.itemId == R.id.collection_details_share_qr) {
             displayedOffer?.let { share() }
+            return true
+        }
+        if (item.itemId == R.id.collection_details_receive_addresses) {
+            // #649: the display-only receive address browser.
+            if (::collection.isInitialized) {
+                startActivity(
+                    Intent(requireContext(), ReceiveAddressBrowserActivity::class.java).apply {
+                        putExtra(ReceiveAddressBrowserActivity.EXTRA_COLLECTION, collection.id)
+                        selectedPub()?.let { putExtra(ReceiveAddressBrowserActivity.EXTRA_PUB, it.pubKey) }
+                    },
+                )
+            }
             return true
         }
         return super.onOptionsItemSelected(item)

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Warnings when a label the user entered could not be saved. Fixed text only. -->
+    <string name="label_save_failed">Couldn\'t save your label. Try again.</string>
+    <string name="label_save_failed_edit_again">Edit again</string>
+    <string name="label_save_failed_after_broadcast">Transaction sent, but its label couldn\'t be saved.</string>
+</resources>

@@ -468,6 +468,16 @@
     <string name="add_another_public_key">Add another public key</string>
     <string name="public_keys">Public Keys</string>
     <string name="choose_export_opt">Choose export option</string>
+    <string name="backup_export_title">Export backup</string>
+    <string name="backup_export_message">The backup includes collections, settings, and any Dojo pairing. Choose a password to encrypt it.</string>
+    <string name="backup_export_password">Password</string>
+    <string name="backup_export_confirm_password">Confirm password</string>
+    <string name="backup_export_password_blank">Password cannot be empty</string>
+    <string name="backup_export_password_mismatch">Passwords do not match</string>
+    <string name="backup_export_short_password_warning">Short password: fewer than 15 characters is easier to guess. You can still continue.</string>
+    <string name="backup_export_save_to_file">Save to file</string>
+    <string name="backup_export_save_to_file_note">Recommended. Avoids leaving the backup in clipboard history.</string>
+    <string name="backup_export_copy_to_clipboard">Copy to clipboard</string>
     <string name="options">Options</string>
     <string name="import_supports">Import a Sentinel backup</string>
     <string name="show_qr_code">SHOW QR CODE</string>
@@ -618,6 +628,16 @@
       newer strings (see dojo_pairing_confirm_* above).
     -->
     <string name="dojo_pairing_failed" translatable="false">Pairing failed. Nothing was paired and no wallet data was sent</string>
+    <!-- #223: the setup sheet's failure page and the Home card shown while no Dojo is paired. -->
+    <string name="dojo_setup_failed_title" translatable="false">Couldn\'t connect to this Dojo</string>
+    <string name="dojo_setup_failed_body" translatable="false">Nothing was paired and no wallet data was sent.</string>
+    <string name="dojo_setup_failed_reason_tor" translatable="false">Tor isn\'t connected.</string>
+    <string name="dojo_setup_failed_reason_no_answer" translatable="false">The Dojo didn\'t answer.</string>
+    <string name="dojo_setup_failed_reason_refused" translatable="false">The Dojo refused the pairing.</string>
+    <string name="dojo_setup_try_again" translatable="false">Try again</string>
+    <string name="dojo_setup_choose_another" translatable="false">Choose another Dojo</string>
+    <string name="dojo_setup_not_now" translatable="false">Not now</string>
+    <string name="home_connect_a_dojo" translatable="false">Connect a Dojo</string>
 
     <!--
       #256: pre-pair dialog row labels and post-pair receipt copy. The
@@ -630,6 +650,8 @@
     <string name="dojo_pairing_row_jurisdiction" translatable="false">Jurisdiction</string>
     <string name="dojo_pairing_row_url" translatable="false">Dojo URL</string>
     <string name="dojo_pairing_row_explorer" translatable="false">Explorer</string>
+    <string name="dojo_pairing_explorer_note_tor" translatable="false">Transaction lookups will use this explorer over Tor.</string>
+    <string name="dojo_pairing_explorer_note" translatable="false">Transaction lookups will use this explorer.</string>
     <string name="dojo_pairing_success_title" translatable="false">Dojo paired</string>
     <string name="dojo_pairing_success_message" translatable="false">Sentinel is now paired with</string>
 
@@ -891,6 +913,11 @@
     <string name="send_reuse_no_fresh">No fresh address was found in %1$s within the next 100 addresses.</string>
     <string name="send_reuse_sync_never">never</string>
     <!-- #729: one message when Sentinel cannot confirm an own address is unused: on the picked address, the swap card and the review. %1$s is the collection, %2$s the last time it synced. -->
+    <!-- #917: live updates from the Dojo websocket are delayed. -->
+    <string name="live_updates_reconnecting_tor">Live updates are delayed while Tor reconnects. Your balance updates when the connection is back.</string>
+    <string name="live_updates_reconnecting_dojo">Live updates are delayed while Sentinel reconnects to your Dojo. Your balance updates when the connection is back.</string>
+    <string name="live_updates_polling_tor">Live updates are delayed because Tor is not connected. Sentinel keeps checking for updates in the meantime.</string>
+    <string name="live_updates_polling_dojo">Live updates are delayed because the connection to your Dojo keeps dropping. Sentinel keeps checking for updates in the meantime.</string>
     <string name="send_freshness_syncing">Sentinel couldn\'t confirm this address is unused yet: %1$s is syncing now. Last synced: %2$s.</string>
     <string name="send_freshness_failed">Sentinel couldn\'t confirm this address is unused: the last sync of %1$s failed. Last synced: %2$s.</string>
     <string name="send_freshness_incomplete">Sentinel couldn\'t confirm this address is unused: the last sync of %1$s did not read all of its history. Last synced: %2$s.</string>
@@ -946,4 +973,32 @@
     <string name="send_draft_coins_all_unavailable">Some coins you chose are no longer available. This payment may already have been sent.</string>
     <string name="send_draft_payment_swapped">%1$s was used while you were away, so Sentinel switched it to a fresh address.</string>
     <string name="send_draft_destination_swapped">Destination was used while you were away, so Sentinel switched it to a fresh address.</string>
+    <!-- #649: receive address browser -->
+    <string name="receive_browser_title">Receive addresses</string>
+    <string name="receive_browser_menu">Receive addresses</string>
+    <string name="receive_browser_counter">Stored receive index: %1$d</string>
+    <string name="receive_browser_used">Used</string>
+    <string name="receive_browser_fresh">Fresh</string>
+    <string name="receive_browser_not_confirmed">Not confirmed</string>
+    <string name="receive_browser_unavailable">Unavailable</string>
+    <string name="receive_browser_used_history">Seen in synced history</string>
+    <string name="receive_browser_used_label">Marked as handed out by an address label</string>
+    <string name="receive_browser_used_recent">Paid by a recent broadcast</string>
+    <string name="receive_browser_below_counter">Below the stored receive index</string>
+    <string name="receive_browser_label">Label: %1$s</string>
+    <string name="receive_browser_load_more">Load more addresses</string>
+    <string name="receive_browser_load_earlier">Load earlier addresses</string>
+    <string name="receive_browser_used_reserved">Held by another screen</string>
+    <string name="receive_browser_no_pub">This collection has no key that can receive on this network.</string>
+    <string name="receive_browser_advisory">Sentinel couldn\'t confirm which addresses are unused yet: %1$s. Addresses below stay visible, and you can still copy or share them.</string>
+    <string name="receive_browser_reason_syncing">%1$s is syncing now</string>
+    <string name="receive_browser_reason_failed">the last sync of %1$s failed</string>
+    <string name="receive_browser_reason_incomplete">the last sync of %1$s did not read all of its history</string>
+    <string name="receive_browser_reason_not_synced">%1$s has not synced since the app started</string>
+    <string name="receive_browser_reason_changed">%1$s synced again and an address may have been used since</string>
+    <string name="receive_browser_read_failed">Sentinel couldn\'t read the synced history for this collection</string>
+    <string name="receive_browser_copied">Address copied to clipboard</string>
+    <string name="receive_browser_options">Address options</string>
+    <string name="receive_browser_copy">Copy address</string>
+    <string name="receive_browser_share">Share address</string>
 </resources>

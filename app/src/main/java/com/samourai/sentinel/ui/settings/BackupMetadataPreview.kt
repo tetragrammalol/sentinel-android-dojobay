@@ -61,7 +61,7 @@ private fun buildMetadataLines(json: JSONObject, dateFormat: DateFormat): List<S
         lines.add(
             "Type: " + when {
                 external == true -> "Samourai or Ashigaru backup"
-                format == 3 -> "Sentinel backup"
+                format == 3 || format == 4 -> "Sentinel backup"
                 json.has("format") -> "Sentinel backup"
                 else -> "Older Sentinel backup"
             }
@@ -91,7 +91,7 @@ private fun buildMetadataLines(json: JSONObject, dateFormat: DateFormat): List<S
 
     if (hasEnvelopePayload) {
         val format = intValue(json, "format")
-        if (format == 3) {
+        if (format == 3 || format == 4) {
             lines.add("Encryption: AES-GCM")
         } else if (!json.has("format") && external != true &&
             previewVersionOrNull(versionValue(json)) != null

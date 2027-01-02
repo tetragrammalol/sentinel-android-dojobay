@@ -60,6 +60,7 @@ import com.samourai.sentinel.ui.SentinelActivity
 import com.samourai.sentinel.ui.adapters.CollectionsAdapter
 import com.samourai.sentinel.ui.adapters.PubkeysAdapter
 import com.samourai.sentinel.ui.utils.AndroidUtil
+import com.samourai.sentinel.ui.utils.enableResettableRevealToggle
 import com.samourai.sentinel.ui.utils.PermissionResult
 import com.samourai.sentinel.ui.utils.permissionResultOf
 import com.samourai.sentinel.ui.utils.PrefsUtil
@@ -453,6 +454,7 @@ class SweepKeyEntryFragment : Fragment() {
         scanBtn = view.findViewById(R.id.scanPrivKey)
         startSweepBtn = view.findViewById(R.id.sweepStartBtn)
         textPrivKey = view.findViewById(R.id.textPrivateKey)
+        hidePrivKey = textPrivKey.enableResettableRevealToggle(textPrivKey.editText!!)
 
         parentFragmentManager.setFragmentResultListener(REQUEST_SCAN_PRIVKEY, viewLifecycleOwner) { _, bundle ->
             val decoded = bundle.getString(ScanPrivKeyFragment.RESULT_TEXT) ?: return@setFragmentResultListener
@@ -572,6 +574,20 @@ class SweepKeyEntryFragment : Fragment() {
                 Toast.makeText(context, getString(R.string.camera_permission_denied), Toast.LENGTH_LONG).show()
             PermissionResult.CANCELLED -> Unit
         }
+    }
+
+    private var hidePrivKey: (() -> Unit)? = null
+
+    // Hide a revealed key when the user leaves this screen, when the app goes
+    // to the background, and when the idle lock opens the PIN screen.
+    override fun onPause() {
+        hidePrivKey?.invoke()
+        super.onPause()
+    }
+
+    override fun onDestroyView() {
+        hidePrivKey = null
+        super.onDestroyView()
     }
 
     private fun showPrivKeyScanner() {

@@ -75,6 +75,18 @@ fun TextInputLayout.enablePasteAction(
  * The layout must declare app:endIconMode="custom".
  */
 fun TextInputLayout.enableRevealToggle(edit: EditText) {
+    setUpRevealToggle(edit)
+}
+
+/**
+ * The same reveal toggle, plus a way to hide [edit] again. Calling the
+ * returned function hides the text, keeps the text and cursor, and resets
+ * the end icon, so the next tap reveals the text again.
+ */
+fun TextInputLayout.enableResettableRevealToggle(edit: EditText): () -> Unit =
+    setUpRevealToggle(edit)
+
+private fun TextInputLayout.setUpRevealToggle(edit: EditText): () -> Unit {
     var shown = false
     fun apply() {
         val start = edit.selectionStart
@@ -104,6 +116,12 @@ fun TextInputLayout.enableRevealToggle(edit: EditText) {
     setEndIconOnClickListener {
         shown = !shown
         apply()
+    }
+    return {
+        if (shown) {
+            shown = false
+            apply()
+        }
     }
 }
 

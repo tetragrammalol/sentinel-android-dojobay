@@ -251,6 +251,7 @@ ALLOW: dict[str, str] = {
     'org.bouncycastle.crypto.CryptoServicesRegistrar': 'Third-party library logging. No wallet data. A class that is not in this list fails the build.',
     'org.bouncycastle.crypto.constraints.LegacyBitsOfSecurityConstraint': 'Third-party library logging. No wallet data. A class that is not in this list fails the build.',
     'org.bouncycastle.crypto.constraints.LoggingConstraint': 'Third-party library logging. No wallet data. A class that is not in this list fails the build.',
+    'org.bouncycastle.crypto.constraints.QuantumVulnerableConstraint': 'Bouncy Castle 1.87 logs only the cryptographic service name and purpose. No wallet data.',
     'org.bouncycastle.crypto.constraints.ServicesConstraint': 'Third-party library logging. No wallet data. A class that is not in this list fails the build.',
     'org.bouncycastle.crypto.engines.NaccacheSternEngine': 'Third-party library logging. No wallet data. A class that is not in this list fails the build.',
     'org.bouncycastle.crypto.generators.NaccacheSternKeyPairGenerator': 'Third-party library logging. No wallet data. A class that is not in this list fails the build.',

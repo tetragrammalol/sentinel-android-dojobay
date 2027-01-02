@@ -8,4 +8,9 @@
         android:title="Share"
         android:visible="true"
         app:showAsAction="never" />
+    <item
+        android:id="@+id/collection_details_receive_addresses"
+        android:title="@string/receive_browser_menu"
+        android:visible="true"
+        app:showAsAction="never" />
 </menu>

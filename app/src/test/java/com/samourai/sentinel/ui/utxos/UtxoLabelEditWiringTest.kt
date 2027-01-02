@@ -340,6 +340,32 @@ class UtxoLabelEditWiringTest {
         assertFalse(activity.isFinishing)
     }
 
+    @Test
+    fun copyingAddressAndTransactionIdMarksBothCopiesSensitive() {
+        val activity = open()
+        val hash = activity.findViewById<TextView>(R.id.utxo_details_hash)
+        val address = activity.findViewById<TextView>(R.id.utxo_details_address)
+        val deadline = System.currentTimeMillis() + 10_000
+        while (address.text.isNullOrEmpty() && System.currentTimeMillis() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(20)
+        }
+        val cm = activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+            as android.content.ClipboardManager
+        for ((view, expected) in listOf(address to "bc1qexample", hash to idx)) {
+            view.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val clip = cm.primaryClip!!
+            assertEquals(expected, clip.getItemAt(0).text.toString())
+            assertTrue(clip.description.extras!!.getBoolean(
+                com.samourai.sentinel.ui.utils.SensitiveClipboard.EXTRA_IS_SENSITIVE, false
+            ))
+        }
+    }
+
     private fun open(): UtxoDetailsActivity {
         val intent = Intent().putExtra("idx", idx)
         val host = Robolectric.buildActivity(UtxoDetailsActivity::class.java, intent)

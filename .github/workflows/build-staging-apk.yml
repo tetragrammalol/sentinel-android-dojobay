@@ -37,6 +37,10 @@ jobs:
       - name: Check out repository
         # v5.1.0
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          # Staging versions come from the nearest reachable release tag.
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Guard - no Samourai endpoints or support addresses
         shell: bash
@@ -182,6 +186,10 @@ jobs:
             "$dir/stagingReleaseRuntimeClasspath.txt" \
             "$dir/productionReleaseRuntimeClasspath.txt"
           python3 scripts/check-app-libs.py
+
+      - name: Test staging versioning
+        shell: bash
+        run: python3 scripts/test-staging-version.py
 
       - name: Build staging debug APK
         run: ./gradlew --stacktrace :app:assembleStagingDebug
@@ -402,6 +410,20 @@ jobs:
             if ! grep -F "versionCode='${version_code}'" <<< "$badging" >/dev/null; then
               echo "::error::APK versionCode is not ${version_code}."
               echo "$badging" | grep '^package:' || true
+              exit 1
+            fi
+          fi
+
+          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            expected=$(python3 scripts/test-staging-version.py --print-expected)
+            read -r expected_code expected_name <<< "$expected"
+            echo "$badging" | grep '^package:'
+            if ! grep -Fq "versionCode='${expected_code}'" <<< "$badging"; then
+              echo "::error::APK versionCode is not ${expected_code}."
+              exit 1
+            fi
+            if ! grep -Fq "versionName='${expected_name}'" <<< "$badging"; then
+              echo "::error::APK versionName does not match ${expected_name}."
               exit 1
             fi
           fi

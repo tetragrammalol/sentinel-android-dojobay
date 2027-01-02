@@ -70,6 +70,7 @@ class CollectionDetailsToolbarMenuTest {
     private val direct = Executor { it.run() }
 
     private val share = "Share"
+    private val receiveAddresses = "Receive addresses"
     private val transactionsItems = listOf("View Unspent Outputs", "Rescan Xpub", "Look ahead for missed coins")
 
     @Before
@@ -260,7 +261,7 @@ class CollectionDetailsToolbarMenuTest {
         val shareItem = receiveToolbar(a).menu.findItem(R.id.collection_details_share_qr)
         assertTrue("an address is shown on Receive", address.isNotBlank())
         assertTrue("Share is enabled while an address is shown", shareItem.isEnabled)
-        assertEquals(listOf(share), overflowItems(receiveToolbar(a)))
+        assertEquals(listOf(share, receiveAddresses), overflowItems(receiveToolbar(a)))
     }
 
     private fun launch(): CollectionDetailsActivity {
@@ -311,7 +312,7 @@ class CollectionDetailsToolbarMenuTest {
 
     private fun assertReceiveShowsShare(a: CollectionDetailsActivity, step: String) {
         assertEquals("page at $step", 0, pager(a).currentItem)
-        assertEquals("Receive overflow at $step", listOf(share), overflowItems(receiveToolbar(a)))
+        assertEquals("Receive overflow at $step", listOf(share, receiveAddresses), overflowItems(receiveToolbar(a)))
     }
 
     private fun assertTransactionsMenu(a: CollectionDetailsActivity, step: String) {

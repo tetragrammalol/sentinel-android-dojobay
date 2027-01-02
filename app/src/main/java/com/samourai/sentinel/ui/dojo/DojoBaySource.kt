@@ -1,5 +1,6 @@
 package com.samourai.sentinel.ui.dojo
 
+import com.samourai.sentinel.data.txfacts.TxFactsResolver
 import com.samourai.sentinel.ui.webview.ExplorerBinding
 import org.bouncycastle.crypto.digests.SHA3Digest
 import java.net.URI
@@ -157,7 +158,19 @@ object DojoBaySource {
 
     /** Short form for the screen and for log lines: `dojoba…u2yd.onion`. Never the full onion. */
     fun label(baseUrl: String): String {
-        ExplorerBinding.shortenOnion(baseUrl)?.let { return it }
+        // #733: from the parsed host, and from the onion name only, so a
+        // typed subdomain such as dojobay.<onion>.onion cannot make a
+        // custom directory look like the official one.
+        val host = TxFactsResolver.normalizedHost(baseUrl)?.trimEnd('.')?.lowercase()
+        if (host != null && host.endsWith(".onion")) {
+            val onionName = host.removeSuffix(".onion").substringAfterLast('.')
+            if (V3_ONION_LABEL.matches(onionName)) {
+                return onionName.take(ExplorerBinding.ONION_LABEL_HEAD) + "…" +
+                    onionName.takeLast(ExplorerBinding.ONION_LABEL_TAIL) + ".onion"
+            }
+            // Never fall back to a shortened subdomain for a malformed onion.
+            return "Invalid directory"
+        }
         return try {
             URI(baseUrl).host ?: ExplorerBinding.truncateExplorerLabel(baseUrl)
         } catch (e: Exception) {

@@ -146,6 +146,7 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
             showWalletSurface()
         }
         onAdmittedResume()
+        LabelSaveWarnings.onResumed(this)
     }
 
     /** Resume work for subclasses. Never called while the session is expired. */
@@ -158,6 +159,7 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
      * it here is not a dismissal, so the notes can show again after unlock.
      */
     override fun onPause() {
+        LabelSaveWarnings.onPaused(this)
         if (resumedActivity?.get() === this) {
             resumedActivity = null
         }
@@ -204,6 +206,7 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
         // also closes them, but that runs after the lock window is up.
         WhatsNew.dismiss(supportFragmentManager)
         relocking = true
+        LabelSaveWarnings.onLocked(this)
         // Hide decrypted content before the lock window is up, and before
         // a recreation of this activity can draw it.
         hideWalletSurface()

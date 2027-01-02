@@ -77,11 +77,11 @@ class ImportLabelsUrDecodeTest {
     @Test
     fun `a bytes UR whose CBOR is not a byte string is refused as null`() {
         // CBOR integer 1: decodes, but is not the ByteString the bytes
-        // registry type promises, so the library's own cast fails.
+        // registry type promises, so Hummingbird reports InvalidCBORException.
         val result = frame(RegistryType.BYTES, byteArrayOf(0x01))
         assertTrue(
             "library threw ${libraryFailure(result)}",
-            libraryFailure(result) is ClassCastException
+            libraryFailure(result) is UR.InvalidCBORException
         )
         assertNull(labelsFromUR(result))
     }

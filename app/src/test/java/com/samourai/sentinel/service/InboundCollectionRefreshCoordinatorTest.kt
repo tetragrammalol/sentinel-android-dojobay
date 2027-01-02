@@ -6,6 +6,7 @@ import com.samourai.sentinel.data.repository.CollectionTxSyncResult
 import com.samourai.sentinel.data.repository.SyncFailureKind
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -255,6 +256,99 @@ class InboundCollectionRefreshCoordinatorTest {
         val second = coordinator.states.value.getValue("collection")
         assertEquals(InboundCollectionRefreshCoordinator.Phase.SYNCED, second.phase)
         assertTrue(second.sequence > first.sequence)
+    }
+
+
+    @Test
+    fun `refreshAndAwait waits for a running refresh and its follow-up`() = runTest {
+        val gates = listOf(CompletableDeferred<Unit>(), CompletableDeferred<Unit>())
+        var calls = 0
+        var blocking = false
+        val coordinator = coordinator(
+            refresh = {
+                if (blocking) {
+                    val call = calls++
+                    if (call < gates.size) gates[call].await()
+                }
+                CollectionTxSyncResult.Fetched(1)
+            },
+        )
+        // An earlier completed round must not satisfy a later wait.
+        coordinator.request(listOf("collection"))
+        runCurrent()
+
+        blocking = true
+        coordinator.request(listOf("collection"))
+        runCurrent()
+        assertEquals(1, calls)
+        val waiting = async { coordinator.refreshAndAwait(listOf("collection")) }
+        runCurrent()
+        assertFalse(waiting.isCompleted)
+
+        gates[0].complete(Unit)
+        runCurrent()
+        assertEquals(2, calls)
+        assertFalse(waiting.isCompleted)
+
+        gates[1].complete(Unit)
+        runCurrent()
+        assertTrue(waiting.isCompleted)
+        assertTrue(waiting.await())
+    }
+
+    @Test
+    fun `refreshAndAwait waits through scheduled retries until success`() = runTest {
+        var calls = 0
+        val coordinator = coordinator(
+            retryDelaysMs = listOf(10_000L, 30_000L),
+            refresh = {
+                calls++
+                if (calls < 3) {
+                    CollectionTxSyncResult.Indeterminate(SyncFailureKind.TRANSPORT)
+                } else {
+                    CollectionTxSyncResult.Fetched(1)
+                }
+            },
+        )
+        val waiting = async { coordinator.refreshAndAwait(listOf("collection")) }
+        runCurrent()
+        assertEquals(1, calls)
+        assertTrue(coordinator.states.value.getValue("collection").retryScheduled)
+        assertFalse(waiting.isCompleted)
+
+        testScheduler.advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals(2, calls)
+        assertTrue(coordinator.states.value.getValue("collection").retryScheduled)
+        assertFalse(waiting.isCompleted)
+
+        testScheduler.advanceTimeBy(30_000L)
+        runCurrent()
+        assertEquals(3, calls)
+        assertTrue(waiting.isCompleted)
+        assertTrue(waiting.await())
+    }
+
+    @Test
+    fun `refreshAndAwait returns false once retries are exhausted`() = runTest {
+        var calls = 0
+        val coordinator = coordinator(
+            retryDelaysMs = listOf(10_000L, 30_000L),
+            refresh = {
+                calls++
+                CollectionTxSyncResult.Indeterminate(SyncFailureKind.TRANSPORT)
+            },
+        )
+        val waiting = async { coordinator.refreshAndAwait(listOf("collection")) }
+        runCurrent()
+        testScheduler.advanceTimeBy(39_999L)
+        runCurrent()
+        assertFalse(waiting.isCompleted)
+        testScheduler.advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(3, calls)
+        assertTrue(waiting.isCompleted)
+        assertFalse(waiting.await())
     }
 
     private fun kotlinx.coroutines.test.TestScope.coordinator(

@@ -35,6 +35,7 @@ import com.samourai.sentinel.data.hatafuri.bindPriceNote
 import com.samourai.sentinel.ui.views.ConnectionIndicatorController
 import com.samourai.sentinel.databinding.ActivityHomeBinding
 import com.samourai.sentinel.service.DojoPushNotices
+import com.samourai.sentinel.service.DojoLiveUpdatesController
 import com.samourai.sentinel.service.WebSocketHandler
 import com.samourai.sentinel.service.WebSocketService
 import com.samourai.sentinel.tor.EnumTorState
@@ -85,6 +86,8 @@ class HomeActivity : SentinelActivity() {
     private lateinit var linearLayoutManager: LinearLayoutManager
     private val collectionsAdapter = CollectionsAdapter()
     private val webSocketHandler: WebSocketHandler by inject(WebSocketHandler::class.java)
+    private val liveUpdates: DojoLiveUpdatesController by inject(DojoLiveUpdatesController::class.java)
+    private var liveUpdatesNoteJob: kotlinx.coroutines.Job? = null
     private val prefsUtil: PrefsUtil by inject(PrefsUtil::class.java)
     private var priceNoteBinding: com.samourai.sentinel.data.hatafuri.PriceNoteBinding? = null
     private var torAutoSyncFired = false
@@ -286,6 +289,22 @@ class HomeActivity : SentinelActivity() {
         // fixed lead, never an endpoint or a token, and the handler
         // reports a mismatch only once per episode.
         DojoPushNotices.addListener(pushNoticeListener)
+
+        // #917: quiet note while live updates from the Dojo websocket are
+        // delayed. Display only; it never blocks an action.
+        liveUpdatesNoteJob = lifecycleScope.launch {
+            bindLiveUpdatesNote(
+                states = liveUpdates.state,
+                textFor = { state ->
+                    if (SentinelState.isDojoEnabled()) {
+                        liveUpdatesNoteText(this@HomeActivity, state)
+                    } else {
+                        null
+                    }
+                },
+                render = { text -> paintLiveUpdatesNote(binding.liveUpdatesNote, text) },
+            )
+        }
 
         // NOTE: the toolbar indicator is wired up in setNetWorkMenu(), once the
         // menu's action view actually exists.
@@ -1263,6 +1282,8 @@ class HomeActivity : SentinelActivity() {
     }
 
     override fun onDestroy() {
+        liveUpdatesNoteJob?.cancel()
+        liveUpdatesNoteJob = null
         DojoPushNotices.removeListener(pushNoticeListener)
         pushNoticeBar?.dismiss()
         pushNoticeBar = null

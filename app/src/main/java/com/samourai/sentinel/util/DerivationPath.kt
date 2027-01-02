@@ -39,7 +39,14 @@ internal fun receivePathText(purpose: Int, coin: Int, account: Long, index: Int)
  * a sheet render, and the tap's honest verdict stays the notice's
  * job.
  */
-internal fun receivePathFor(pub: PubKeyModel, testnet: Boolean): String? {
+internal fun receivePathFor(pub: PubKeyModel, testnet: Boolean): String? =
+    receivePathAt(pub, testnet, pub.account_index)
+
+/**
+ * #649: the receive path of [pub] at [index], through the same
+ * renderer as [receivePathFor]. Read-only, like [receivePathFor].
+ */
+internal fun receivePathAt(pub: PubKeyModel, testnet: Boolean, index: Int): String? {
     if (pub.type == AddressTypes.ADDRESS) return null
     val xpub = XPUB(pub.pubKey)
     xpub.decode()
@@ -48,6 +55,6 @@ internal fun receivePathFor(pub: PubKeyModel, testnet: Boolean): String? {
         purpose = pub.getPurpose(),
         coin = if (testnet) 1 else 0,
         account = account,
-        index = pub.account_index,
+        index = index,
     )
 }

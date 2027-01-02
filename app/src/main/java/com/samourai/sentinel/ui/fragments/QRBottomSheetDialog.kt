@@ -1,7 +1,6 @@
 package com.samourai.sentinel.ui.fragments;
 
 import android.app.Dialog
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -30,6 +29,7 @@ import com.google.zxing.client.android.encode.QRCodeEncoder
 import com.samourai.sentinel.R
 import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
+import com.samourai.sentinel.ui.utils.SensitiveClipboard
 import com.samourai.sentinel.ui.views.GenericBottomSheet
 import com.samourai.sentinel.util.AppUtil
 import timber.log.Timber
@@ -160,14 +160,15 @@ class QRBottomSheetDialog() : GenericBottomSheet() {
 
         qrDialogCopyToClipBoard.setOnClickListener {
             val clipboard = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = ClipData.newPlainText(clipboardLabel ?: title, qrTextView.text)
-            clipboard.setPrimaryClip(clip)
+            val clip = SensitiveClipboard.sensitivePlainText(clipboardLabel ?: title, qrTextView.text)
+            SensitiveClipboard.copy(context, clipboard, clip)
             Toast.makeText(requireContext(), R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show()
             this.dismiss()
         }
         shareQrButton.setOnClickListener {
             val strFileName = AppUtil.getInstance(requireContext()).receiveQRFilename
             val file = File(strFileName)
+            file.parentFile?.mkdirs()
             if (!file.exists()) {
                 try {
                     file.createNewFile()
@@ -177,10 +178,10 @@ class QRBottomSheetDialog() : GenericBottomSheet() {
             }
 
             try {
-                val fos = FileOutputStream(file);
-                file.setReadable(true, false)
                 val bitmap = (qRImage.drawable as BitmapDrawable).bitmap
-                bitmap.compress(Bitmap.CompressFormat.PNG, 0, fos)
+                FileOutputStream(file).use { fos ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 0, fos)
+                }
                 val intent = Intent()
                 intent.action = Intent.ACTION_SEND
                 intent.type = "image/png"
@@ -190,6 +191,7 @@ class QRBottomSheetDialog() : GenericBottomSheet() {
                             requireContext(),
                             requireContext()
                                     .packageName + ".provider", file))
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 } else {
                     intent.putExtra(Intent.EXTRA_STREAM, Uri.fromFile(file))
                 }

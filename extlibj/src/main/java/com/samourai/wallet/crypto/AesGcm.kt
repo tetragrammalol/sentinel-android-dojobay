@@ -25,7 +25,7 @@ object AesGcm {
     @Volatile
     var afterKeyCopyWiped: ((ByteArray) -> Unit)? = null
 
-    fun encrypt(key: ByteArray, plaintext: ByteArray): ByteArray {
+    fun encrypt(key: ByteArray, plaintext: ByteArray, aad: ByteArray? = null): ByteArray {
         require(key.size == KEY_LEN) { "AES-256 key required" }
         val nonce = ByteArray(NONCE_LEN)
         random.nextBytes(nonce)
@@ -34,6 +34,9 @@ object AesGcm {
         try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, spec, GCMParameterSpec(TAG_BITS, nonce))
+            if (aad != null && aad.isNotEmpty()) {
+                cipher.updateAAD(aad)
+            }
             val body = cipher.doFinal(plaintext)
             return nonce + body
         } finally {
@@ -42,7 +45,7 @@ object AesGcm {
         }
     }
 
-    fun decrypt(key: ByteArray, blob: ByteArray): ByteArray {
+    fun decrypt(key: ByteArray, blob: ByteArray, aad: ByteArray? = null): ByteArray {
         require(key.size == KEY_LEN) { "AES-256 key required" }
         if (blob.size < NONCE_LEN + TAG_BITS / 8) {
             throw AuthTagException(IllegalArgumentException("ciphertext too short"))
@@ -54,6 +57,9 @@ object AesGcm {
         try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, spec, GCMParameterSpec(TAG_BITS, nonce))
+            if (aad != null && aad.isNotEmpty()) {
+                cipher.updateAAD(aad)
+            }
             return cipher.doFinal(body)
         } catch (e: AEADBadTagException) {
             throw AuthTagException(e)

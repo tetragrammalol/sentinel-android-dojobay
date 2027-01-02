@@ -56,6 +56,10 @@
             android:screenOrientation="portrait"
             ></activity>
         <activity
+            android:name=".ui.collectionDetails.receive.ReceiveAddressBrowserActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
+        <activity
             android:name=".ui.utxos.UtxosActivity"
             android:label=""
             android:exported="false"

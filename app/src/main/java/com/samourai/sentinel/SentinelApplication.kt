@@ -20,6 +20,11 @@ import com.samourai.sentinel.api.ApiService
 import com.samourai.sentinel.core.SentinelState
 import com.samourai.sentinel.core.access.AccessFactory
 import com.samourai.sentinel.core.access.IdleSecretWatch
+import com.samourai.sentinel.core.access.PayloadIoDecision
+import com.samourai.sentinel.core.access.payloadIoDecision
+import com.samourai.sentinel.core.SyncState
+import com.samourai.sentinel.core.SyncStateBus
+import com.samourai.sentinel.core.isSyncInFlight
 import com.samourai.sentinel.data.db.SentinelCollectionStore
 import com.samourai.sentinel.data.db.SentinelRoomDb
 import com.samourai.sentinel.data.repository.CollectionRepository
@@ -32,7 +37,9 @@ import com.samourai.sentinel.data.repository.TransactionsRepository
 import com.samourai.sentinel.disguise.DisguiseController
 import com.samourai.sentinel.disguise.HiddenActivityCallbacks
 import com.samourai.sentinel.disguise.HiddenStartup
+import com.samourai.sentinel.service.DojoLiveUpdatesController
 import com.samourai.sentinel.service.InboundCollectionRefreshCoordinator
+import com.samourai.sentinel.service.LiveUpdatesCause
 import com.samourai.sentinel.service.WebSocketHandler
 import com.samourai.sentinel.tor.SentinelTorManager
 import com.samourai.sentinel.tor.TorForegroundObserver
@@ -74,6 +81,9 @@ class SentinelApplication : Application() {
         // never go through them (WebUtil).
         OkHttpLogRedaction.install()
 
+        // Before startup creates any settings, databases, or wallet files.
+        com.samourai.sentinel.ui.whatsnew.WhatsNew.initialize(this)
+
         setUpChannels()
         initializeDI()
         repairLauncherEntries()
@@ -89,11 +99,11 @@ class SentinelApplication : Application() {
             // covers every call site at once is the planted Tree.
             Timber.plant(MaskingDebugTree())
         } else {
-            val cacheDir = File(this.applicationContext.cacheDir.toURI())
-            if (!cacheDir.exists()) {
-                cacheDir.mkdir()
+            val logsDir = File(this.applicationContext.cacheDir, "logs")
+            if (!logsDir.exists()) {
+                logsDir.mkdirs()
             }
-            Timber.plant(CrashReportingTree(cacheDir))
+            Timber.plant(CrashReportingTree(logsDir))
         }
         scheduleAutoOriginMigration()
     }
@@ -171,6 +181,35 @@ class SentinelApplication : Application() {
                     refresh = { id -> transactions.fetchFromServer(id) },
                 )
             }
+            single {
+                val collections = get<CollectionRepository>()
+                val inbound = get<InboundCollectionRefreshCoordinator>()
+                DojoLiveUpdatesController(
+                    scope = apiScope,
+                    refreshWatched = {
+                        // #787: after the idle lock cleared the key, do not
+                        // read payloads. Unlock runs the waiting refresh.
+                        val session = AccessFactory.getInstance(null).payloadSession
+                        if (payloadIoDecision(session.isPaused) == PayloadIoDecision.WAIT_FOR_UNLOCK) {
+                            session.noteRefreshPending()
+                        } else {
+                            inbound.refreshAndAwait(collections.collectionsSnapshot().map { it.id })
+                        }
+                    },
+                    syncRoundInFlight = {
+                        isSyncInFlight(SyncStateBus.syncState.value ?: SyncState.Idle)
+                    },
+                    causeNow = {
+                        // Tor when Tor is required and not live, otherwise
+                        // the socket reached Tor but not the Dojo.
+                        if (SentinelState.isTorRequired() && !SentinelTorManager.isTorLive()) {
+                            LiveUpdatesCause.TOR
+                        } else {
+                            LiveUpdatesCause.DOJO
+                        }
+                    },
+                )
+            }
             single { WebSocketHandler() }
             single { SentinelRoomDb.getDatabase(applicationContext) }
             factory { SentinelRoomDb.getDatabase(applicationContext).txDao() }
@@ -230,6 +269,25 @@ class SentinelApplication : Application() {
             ),
         )
         registerIdleLock(lifecycle)
+        // #917: polling while the socket keeps failing runs only in the foreground.
+        lifecycle.addObserver(
+            LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_START -> liveUpdatesForeground(true)
+                    Lifecycle.Event.ON_STOP -> liveUpdatesForeground(false)
+                    else -> Unit
+                }
+            },
+        )
+    }
+
+    private fun liveUpdatesForeground(foreground: Boolean) {
+        try {
+            KoinJavaComponent.get<DojoLiveUpdatesController>(DojoLiveUpdatesController::class.java)
+                .onForegroundChanged(foreground)
+        } catch (e: Exception) {
+            Timber.w("Live updates foreground hook unavailable")
+        }
     }
 
     private fun registerIdleLock(lifecycle: Lifecycle) {
@@ -308,6 +366,8 @@ class SentinelApplication : Application() {
             CoroutineScope(Dispatchers.IO).launch {
                 try {
                     val file = File("${dir}/error_dump.log")
+                    // Android can evict cache subdirectories while the app is running.
+                    dir.mkdirs()
                     if (!file.exists()) {
                         file.createNewFile()
                     }

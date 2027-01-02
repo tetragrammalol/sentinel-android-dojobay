@@ -151,8 +151,15 @@ short in-app notes to `app/src/main/assets/whats_new.json`, keyed by the
 tag without the leading `v`. Bug-fix-only releases omit that entry. The
 popup does not fetch the GitHub notes. See `release-notes/README.md`.
 
-Branch and local builds keep the checked-in version name plus a short git
-revision, and they are not published. The release variant is minified with
+Untagged staging builds name themselves after the nearest reachable release
+tag, for example 6.1.0-dojobay.3-12-g66237ec. Their version code is the
+highest code among reachable release tags. Consecutive release codes are
+adjacent, so these builds reuse that code: Android installs them over the same
+code, and the next release installs over them. Without git or a reachable
+release tag, untagged staging builds fall back to the checked-in name plus a
+short git revision and version code 57.
+Untagged production builds keep their checked-in version name plus a short git
+revision. Branch and local builds are not published. The release variant is minified with
 R8. It installs as **Sentinel Beta** (`com.samourai.sentinel.staging`) and
 coexists with a production Sentinel install.
 

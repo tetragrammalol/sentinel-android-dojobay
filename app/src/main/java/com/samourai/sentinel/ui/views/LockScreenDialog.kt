@@ -104,6 +104,7 @@ class LockScreenDialog() : DialogFragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         requireActivity().window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        com.samourai.sentinel.ui.LabelSaveWarnings.onPinPadShown(requireActivity())
         // #565: the pad is added into the Activity content, so the
         // host window is the one overlays can cover. Hide them while
         // the pad is showing (unlock, set, confirm, remove, export
@@ -200,6 +201,7 @@ class LockScreenDialog() : DialogFragment() {
         stopLockoutTick()
         restoreHostWindowProtections()
         super.onDestroyView()
+        com.samourai.sentinel.ui.LabelSaveWarnings.onPinPadClosed()
     }
 
     /**

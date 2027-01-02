@@ -236,6 +236,101 @@ class WebSocketDisposalAndRenewalTest {
         assertFalse((get("mainJob") as Job).isActive)
     }
 
+    private fun cancelReconnectForTest(): Job? {
+        val mutex = checkNotNull(get("socketMutex"))
+        return synchronized(mutex) {
+            val job = get("reconnectJob") as Job?
+            job?.cancel()
+            job
+        }
+    }
+
+    private fun controllerAuthRejected(): Boolean =
+        DojoLiveUpdatesController::class.java.getDeclaredField("authRejected")
+            .apply { isAccessible = true }
+            .getBoolean(controller)
+
+    @Test
+    fun duplicateRejectionsAfterFailedRenewalDoNotRenewTheSameSocket() {
+        refreshCode = 401
+        loginCode = 403
+        holdRefresh = true
+        val current = openSocket()
+        handler.onMessage(current, REJECTED)
+        assertTrue(refreshStarted.await(5, TimeUnit.SECONDS))
+        handler.onMessage(current, REJECTED)
+        releaseRefresh.countDown()
+        await { get("reconnectJob") != null }
+        val reconnect = checkNotNull(cancelReconnectForTest())
+
+        repeat(3) { handler.onMessage(current, REJECTED) }
+        assertSame(reconnect, get("reconnectJob"))
+        assertFalse(controllerAuthRejected())
+        assertSame(current, get("socket"))
+        handler.onClosed(current, 1008, "rejected")
+        val afterClose = checkNotNull(cancelReconnectForTest())
+        repeat(3) { handler.onMessage(current, REJECTED) }
+
+        Thread.sleep(300)
+        assertEquals(
+            listOf("/v2/inv", "/v2/auth/refresh", "/v2/auth/login"),
+            requests.toList(),
+        )
+        assertSame(afterClose, get("reconnectJob"))
+    }
+
+    @Test
+    fun rejectionFromClosedSocketDoesNotStartRenewal() {
+        val current = openSocket()
+        handler.onClosed(current, 1008, "closed")
+        val reconnect = checkNotNull(cancelReconnectForTest())
+
+        handler.onMessage(current, REJECTED)
+
+        Thread.sleep(300)
+        assertEquals(listOf("/v2/inv"), requests.toList())
+        assertSame(reconnect, get("reconnectJob"))
+        assertFalse(controllerAuthRejected())
+
+        // A new connection can still renew its own rejected sign-in.
+        val next = openSocket()
+        handler.onMessage(next, REJECTED)
+        await { requests.count { it == "/v2/auth/refresh" } == 1 }
+        await { requests.count { it == "/v2/inv" } == 3 }
+    }
+
+    @Test
+    fun staleRejectionIsIgnoredAndTheNewSocketCanRenew() {
+        holdRefresh = true
+        val first = openSocket()
+        handler.onMessage(first, REJECTED)
+        assertTrue(refreshStarted.await(5, TimeUnit.SECONDS))
+        // The first rejection still reconnects if Dojo closes during renewal.
+        handler.onClosed(first, 1008, "rejected")
+        cancelReconnectForTest()
+        holdRefresh = false
+        releaseRefresh.countDown()
+        await {
+            requests.count { it == "/v2/inv" } == 2 &&
+                get("socket") != null && get("socket") !== first &&
+                get("socketStatus") == WebSocketHandler.Status.CONNECTED
+        }
+        val second = get("socket") as WebSocket
+        DojoLiveUpdatesController::class.java.getDeclaredField("authRejected")
+            .apply { isAccessible = true }
+            .setBoolean(controller, false)
+
+        handler.onMessage(first, REJECTED)
+        Thread.sleep(300)
+        assertEquals(listOf("/v2/inv", "/v2/auth/refresh", "/v2/inv"), requests.toList())
+        assertSame(second, get("socket"))
+        assertNull(get("authRejectedSocket"))
+        assertFalse(controllerAuthRejected())
+
+        handler.onMessage(second, REJECTED)
+        await { requests.count { it == "/v2/auth/refresh" } == 2 }
+    }
+
     private fun setTor(on: Boolean) {
         SentinelTorManager::class.java.getDeclaredField("proxy").apply { isAccessible = true }
             .set(SentinelTorManager, if (on) java.net.Proxy.NO_PROXY else null)

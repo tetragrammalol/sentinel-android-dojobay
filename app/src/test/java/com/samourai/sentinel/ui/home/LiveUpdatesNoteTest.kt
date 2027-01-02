@@ -48,8 +48,8 @@ class LiveUpdatesNoteTest {
     fun `the Home note uses the approved wording and opens the Network page`() {
         val text = liveUpdatesNoteText(ctx, LiveUpdatesState(LiveUpdatesPhase.CHECKING))!!
         assertEquals(
-            "Live updates: Checking every 1 min\n" +
-                "Your balance is checked every 1 min while Sentinel is open. New payments may take longer to appear.\n" +
+            "Live updates: Checking every 1 to 2 min\n" +
+                "Your balance is checked every 1 to 2 min while Sentinel is open. New payments may take longer to appear.\n" +
                 "View Network",
             text,
         )
@@ -71,9 +71,11 @@ class LiveUpdatesNoteTest {
     fun `a failed check or a failed sign-in changes the detail, not the state`() {
         val failed = LiveUpdatesState(LiveUpdatesPhase.CHECKING, lastCheckFailed = true)
         assertTrue(liveUpdatesText(ctx, failed).detail.startsWith("The last balance check failed."))
+        assertTrue(liveUpdatesText(ctx, failed).detail.contains("every 1 to 2 min"))
         val auth = LiveUpdatesState(LiveUpdatesPhase.CHECKING, authFailed = true)
         assertTrue(liveUpdatesText(ctx, auth).detail.contains("could not sign in"))
-        assertEquals("Checking every 1 min", liveUpdatesText(ctx, auth).status)
+        assertTrue(liveUpdatesText(ctx, auth).detail.contains("every 1 to 2 min"))
+        assertEquals("Checking every 1 to 2 min", liveUpdatesText(ctx, auth).status)
     }
 
     @Test
@@ -107,7 +109,7 @@ class LiveUpdatesNoteTest {
             LiveUpdatesPhase.LIVE to ("Live" to LiveUpdatesRowTone.GREEN),
             LiveUpdatesPhase.RECONNECTING to ("Reconnecting" to LiveUpdatesRowTone.QUIET),
             LiveUpdatesPhase.WAITING_FOR_TOR to ("Waiting for Tor" to LiveUpdatesRowTone.AMBER),
-            LiveUpdatesPhase.CHECKING to ("Checking every 1 min" to LiveUpdatesRowTone.AMBER),
+            LiveUpdatesPhase.CHECKING to ("Checking every 1 to 2 min" to LiveUpdatesRowTone.AMBER),
             LiveUpdatesPhase.OFF to ("Off" to LiveUpdatesRowTone.QUIET),
         )
         assertEquals(LiveUpdatesPhase.values().size, expected.size)
@@ -121,7 +123,7 @@ class LiveUpdatesNoteTest {
     @Test
     fun `the note view shows the text and hides again on recovery`() {
         val view = TextView(ctx)
-        paintLiveUpdatesNote(view, "Live updates: Checking every 1 min")
+        paintLiveUpdatesNote(view, "Live updates: Checking every 1 to 2 min")
         assertEquals(View.VISIBLE, view.visibility)
         paintLiveUpdatesNote(view, null)
         assertEquals(View.GONE, view.visibility)

@@ -16,7 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
  * so both name the same state in the same words.
  */
 internal data class LiveUpdatesText(
-    /** The state label, for example "Checking every 1 min". */
+    /** The state label, for example "Checking every 1 to 2 min". */
     val status: String,
     /** What it means for the balance. */
     val detail: String,

@@ -108,6 +108,9 @@ class WebSocketHandler : WebSocketListener() {
     private var subscriptionsSent = false
     // Guarded by socketMutex. Dojo rejected the sign-in on the current socket.
     private var authRejectedSocket: WebSocket? = null
+    // Guarded by socketMutex. Keep the socket after closure so a late frame
+    // cannot start another renewal for the same connection.
+    private var jwtRenewalSocket: WebSocket? = null
 
     /** Stopped by dispose(). Only an explicit connect() starts this singleton again. */
     @Volatile private var disposed = false
@@ -584,15 +587,21 @@ class WebSocketHandler : WebSocketListener() {
         if (text.contains("Invalid JSON Web Token")) {
             val lifecycle = disposeCount
             if (disposed) return
-            synchronized(socketMutex) {
-                if (webSocket === socket) authRejectedSocket = webSocket
-            }
-            liveUpdates?.onAuthRejected()
             // QA round 2 (PR #45): Dojo replies with one error frame PER
-            // subscription, and every frame spawned its own auth+reset —
-            // 15 reconnects in one second. Coalesce to one re-auth cycle,
-            // and only reset if the offending socket is still the live one.
-            if (!jwtReauthPending.compareAndSet(false, true)) return
+            // subscription, and every frame spawned its own auth+reset,
+            // 15 reconnects in one second. Renew only once per connection,
+            // and ignore rejection frames from closed or superseded sockets.
+            val startRenewal = synchronized(socketMutex) {
+                if (isStale(lifecycle) || webSocket !== socket || jwtRenewalSocket === webSocket) {
+                    return
+                }
+                authRejectedSocket = webSocket
+                liveUpdates?.onAuthRejected()
+                val started = jwtReauthPending.compareAndSet(false, true)
+                if (started) jwtRenewalSocket = webSocket
+                started
+            }
+            if (!startRenewal) return
             apiService.renewRejectedDojoAuth().invokeOnCompletion { throwable ->
                 jwtReauthPending.set(false)
                 if (isStale(lifecycle)) return@invokeOnCompletion

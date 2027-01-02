@@ -39,8 +39,17 @@ internal object PriceSourceFallbackNotice {
         if (activity.isFinishing || activity.isDestroyed ||
             activity.priceSourceNoticeLocked()) return
         val content = activity.findViewById<android.view.View>(android.R.id.content) ?: return
-        if (take(prefs) && prefs.exchangeSelection == "coingecko.com") {
-            Snackbar.make(content, R.string.price_source_fallback_notice, Snackbar.LENGTH_LONG).show()
+        val unknown = take(prefs)
+        val missingAddress = prefs.hatafuriRestoreFallbackPending == true
+        if (missingAddress) prefs.hatafuriRestoreFallbackPending = false
+        if (prefs.exchangeSelection == "coingecko.com" && (unknown || missingAddress)) {
+            val text = if (missingAddress) R.string.hatafuri_restore_missing_address
+                else R.string.price_source_fallback_notice
+            val snackbar = Snackbar.make(content, text, Snackbar.LENGTH_LONG)
+            snackbar.view.findViewById<android.widget.TextView>(
+                com.google.android.material.R.id.snackbar_text
+            )?.maxLines = 5
+            snackbar.show()
         }
     }
 }

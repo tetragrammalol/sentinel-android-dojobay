@@ -61,7 +61,7 @@ class HatafuriPriceSourceTest {
     }
 
     @Test
-    fun `the address and cached price persist, stay out of backups, and are cleared on wipe`() {
+    fun `the address and cached price persist and are cleared on wipe while only the address is backed up`() {
         prefs.hatafuriOnion = "http://$v3.onion"
         prefs.hatafuriPrice = 49145L
         prefs.hatafuriDataTime = 123L
@@ -70,11 +70,13 @@ class HatafuriPriceSourceTest {
         assertEquals(49145L, again.hatafuriPrice)
 
         val backup = prefs.export()
-        for (key in listOf("hatafuriOnion", "hatafuriPrice", "hatafuriDataTime", "hatafuriLastFetchFailed", "hatafuriBlockHash", "hatafuriHeight")) {
+        assertEquals("http://$v3.onion", backup.getString("hatafuriOnion"))
+        assertFalse("hatafuriOnion" in PREFS_OMITTED_FROM_BACKUP)
+        for (key in listOf("hatafuriPrice", "hatafuriDataTime", "hatafuriLastFetchFailed", "hatafuriBlockHash", "hatafuriHeight",
+            "hatafuriPendingReadings", "hatafuriAdvisoryReference", "lastKnownUsdPrice", "hatafuriRestoreFallbackPending")) {
             assertTrue(key, key in PREFS_OMITTED_FROM_BACKUP)
             assertFalse(key, backup.has(key))
         }
-        assertFalse(backup.toString().contains(v3))
 
         prefs.clearAll()
         assertEquals("", PrefsUtil(app).hatafuriOnion)
@@ -82,10 +84,38 @@ class HatafuriPriceSourceTest {
     }
 
     @Test
-    fun `a backup that carries a Hatafuri address does not import it`() {
-        val payload = org.json.JSONObject().put("hatafuriOnion", "http://$v3.onion")
-        prefs.import(payload)
-        assertEquals("", prefs.hatafuriOnion)
+    fun `restoring a backup restores Hatafuri and its address`() {
+        prefs.exchangeSelection = "hatafuri"
+        prefs.hatafuriOnion = "http://$v3.onion"
+        val backup = prefs.export()
+        prefs.clearAll()
+        prefs.import(backup)
+        assertEquals("hatafuri", prefs.exchangeSelection)
+        assertEquals("http://$v3.onion", prefs.hatafuriOnion)
+        assertFalse(prefs.hatafuriRestoreFallbackPending == true)
+        assertEquals(listOf("USD"), ExchangeRateRepository().getCurrencies())
+    }
+
+    @Test
+    fun `restoring Hatafuri without a valid address visibly falls back to CoinGecko`() {
+        for (address in listOf<Any?>(null, "", "https://example.com", org.json.JSONObject.NULL)) {
+            prefs.clearAll()
+            prefs.hatafuriOnion = "http://$v3.onion"
+            val payload = org.json.JSONObject()
+                .put("exchangeSelection", "hatafuri")
+                .put("selectedCurrency", "USD")
+                .put("exchangeRate", 49145L)
+            if (address != null) payload.put("hatafuriOnion", address)
+            prefs.import(payload)
+            assertEquals("coingecko.com", prefs.exchangeSelection)
+            assertEquals("", prefs.hatafuriOnion)
+            assertTrue(prefs.hatafuriRestoreFallbackPending == true)
+            assertEquals(-1L, prefs.exchangeRate)
+            assertEquals(
+                listOf("USD", "EUR", "GBP", "JPY", "RUB", "CHF", "CNY"),
+                ExchangeRateRepository().getCurrencies()
+            )
+        }
     }
 
     @Test
@@ -133,7 +163,7 @@ class HatafuriPriceSourceTest {
         val repo = source("app/src/main/java/com/samourai/sentinel/data/repository/ExchangeRateRepository.kt")
         val fetch = repo.substringAfter("fun fetch() {").substringBefore("private fun emitChanges")
         assertEquals(1, Regex("\\.fetch\\(\\)").findAll(fetch).count())
-        assertTrue(fetch.contains("selectedExchange.fetch()"))
+        assertTrue(fetch.contains("provider.fetch()"))
     }
 
     private fun source(relative: String): String {

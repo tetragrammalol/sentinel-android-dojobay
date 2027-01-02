@@ -81,8 +81,11 @@ internal object HatafuriStatus {
         } else {
             context.getString(R.string.hatafuri_status_age_only, age)
         }
-        return if (note == HatafuriPriceNote.Note.NONE) reading
+        val status = if (note == HatafuriPriceNote.Note.NONE) reading
         else context.getString(R.string.hatafuri_status_out_of_date, context.getString(R.string.price_may_be_out_of_date), reading)
+        return if ((prefs.hatafuriAdvisoryReference ?: 0L) > 1L)
+            context.getString(R.string.hatafuri_status_out_of_date, context.getString(R.string.price_hatafuri_different), status)
+        else status
     }
 }
 

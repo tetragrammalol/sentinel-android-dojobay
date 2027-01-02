@@ -9,6 +9,7 @@ import com.samourai.sentinel.data.exchange.ExchangeProviderImpl
 import com.samourai.sentinel.data.exchange.HatafuriPriceProvider
 import com.samourai.sentinel.data.hatafuri.HatafuriOnion
 import com.samourai.sentinel.data.hatafuri.HatafuriPriceNote
+import com.samourai.sentinel.data.hatafuri.PriceState
 import com.samourai.sentinel.tor.SentinelTorManager
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.util.apiScope
@@ -47,13 +48,34 @@ class ExchangeRateRepository {
     )
 
     private var selectedExchange: ExchangeProviderImpl = exchanges.first()
+    private var publishedClearCount = PriceState.clearCount
+
+    private val priceContextListener = object : com.samourai.sentinel.ui.utils.Preferences.SharedPrefsListener {
+        override fun onSharedPrefChanged(property: kotlin.reflect.KProperty<*>) {
+            if (property.name == "selectedCurrency" || property.name == "hatafuriOnion" ||
+                property.name == "exchangeSelection") {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    synchronized(PriceState.lock) {
+                        if (publishedClearCount != PriceState.clearCount ||
+                            (prefsUtil.exchangeSelection == HatafuriPriceNote.HATAFURI_KEY &&
+                                prefsUtil.selectedCurrency != "USD")) {
+                            emitChanges()
+                            noteTick.postValue(System.nanoTime())
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     init {
         // #920: selectedExchange starts as CoinGecko, so apply the saved
         // source here. Otherwise every restart fetched from CoinGecko
         // until the user changed the Exchange setting again.
         reloadChanges()
+        PriceState.rememberCurrent(prefsUtil)
         emitChanges()
+        prefsUtil.addListener(priceContextListener)
     }
 
     fun getCurrencies(): ArrayList<String> {
@@ -114,7 +136,7 @@ class ExchangeRateRepository {
                 emitChanges()
             }
         }
-        return HatafuriPriceNote.decide(
+        val note = HatafuriPriceNote.decide(
             sourceKey = source,
             currency = currency,
             fiatHidden = prefsUtil.fiatDisabled == true,
@@ -125,12 +147,14 @@ class ExchangeRateRepository {
             nowMs = nowMs,
             testnet = prefsUtil.testnet == true,
         )
+        return HatafuriPriceNote.withAdvisory(note, (prefsUtil.hatafuriAdvisoryReference ?: 0L) > 1L)
     }
 
     fun fetch() {
         // #920: the provider used is always the saved one, even if the
         // preference changed without going through the Settings listener.
         reloadChanges()
+        if (publishedClearCount != PriceState.clearCount) emitChanges()
         if (prefsUtil.fiatDisabled!!) {
             return;
         }
@@ -160,8 +184,10 @@ class ExchangeRateRepository {
         // #530: a failure stays the real throwable. invokeOnCompletion
         // skips emitChanges whenever the cause is non-null, and the
         // scope handler contains it. A fake cancellation hid both.
+        val provider = selectedExchange
+        val tag = PriceState.tag(prefsUtil, provider.getKey())
         val started = apiScope.launch {
-            selectedExchange.fetch()
+            if (tag.isCurrent(prefsUtil)) provider.fetch()
         }
         job = started
         hatafuriJob = if (hatafuri) started else null
@@ -172,11 +198,15 @@ class ExchangeRateRepository {
                 cancelHatafuriForBackground()
             }
         }
-        job?.invokeOnCompletion {
-            if (it != null) {
-                message.postValue(it.message)
-            } else {
-                emitChanges()
+        started.invokeOnCompletion {
+            synchronized(PriceState.lock) {
+                if (it != null) {
+                    if (tag.isCurrent(prefsUtil)) message.postValue(it.message)
+                } else if (tag.isCurrent(prefsUtil)) {
+                    emitChanges()
+                } else if (publishedClearCount != PriceState.clearCount) {
+                    emitChanges()
+                }
             }
             noteTick.postValue(System.nanoTime())
         }
@@ -201,18 +231,28 @@ class ExchangeRateRepository {
     }
 
     private fun emitChanges() {
-        if (prefsUtil.exchangeRate!! <= 1) {
-            return
+        synchronized(PriceState.lock) {
+            val clearedNow = publishedClearCount != PriceState.clearCount
+            publishedClearCount = PriceState.clearCount
+            // #921: Hatafuri publishes USD only. If the saved currency is not
+            // USD, show no fiat rather than a USD figure under another label.
+            if (prefsUtil.exchangeSelection == HatafuriPriceNote.HATAFURI_KEY &&
+                prefsUtil.selectedCurrency != "USD"
+            ) {
+                if ((prefsUtil.exchangeRate ?: 0L) > 1L) PriceState.clearDisplayed(prefsUtil)
+                publishedClearCount = PriceState.clearCount
+                rateLiveData.postValue(Rate(prefsUtil.selectedCurrency ?: "USD", 0L))
+                return
+            }
+            if (prefsUtil.exchangeRate!! <= 1) {
+                if (clearedNow) {
+                    rateLiveData.postValue(Rate(prefsUtil.selectedCurrency ?: "USD", 0L))
+                }
+                return
+            }
+            rateLiveData.postValue(Rate(prefsUtil.selectedCurrency!!, prefsUtil.exchangeRate!!))
+            Timber.i("emitChanges: ")
         }
-        // #921: Hatafuri publishes USD only. If the saved currency is not
-        // USD, show no fiat rather than a USD figure under another label.
-        if (prefsUtil.exchangeSelection == HatafuriPriceNote.HATAFURI_KEY &&
-            prefsUtil.selectedCurrency != "USD"
-        ) {
-            return
-        }
-        rateLiveData.postValue(Rate(prefsUtil.selectedCurrency!!, prefsUtil.exchangeRate!!))
-        Timber.i("emitChanges: ")
     }
 
 }

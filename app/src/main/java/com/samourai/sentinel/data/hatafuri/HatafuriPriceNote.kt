@@ -19,6 +19,18 @@ object HatafuriPriceNote {
         USD_ONLY,
         /** Hatafuri was selected and the app is now on testnet. */
         MAINNET_ONLY,
+        /** The first Hatafuri price differs by more than 30% from the previous local price. */
+        DIFFERENT_PRICE,
+        DIFFERENT_PRICE_AND_OUT_OF_DATE,
+    }
+
+    fun withAdvisory(note: Note, different: Boolean): Note {
+        if (!different) return note
+        return when (note) {
+            Note.NONE -> Note.DIFFERENT_PRICE
+            Note.OUT_OF_DATE -> Note.DIFFERENT_PRICE_AND_OUT_OF_DATE
+            else -> note
+        }
     }
 
     fun decide(

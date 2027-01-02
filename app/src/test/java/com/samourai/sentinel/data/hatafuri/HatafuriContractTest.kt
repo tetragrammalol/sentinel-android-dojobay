@@ -308,7 +308,12 @@ class HatafuriContractTest {
             prefs.hatafuriPrice = 0L
             fetch(Reply(200, reading("price" to p).toString()))
             assertEquals(p, prefs.hatafuriPrice)
-            assertEquals(HatafuriPriceNote.Note.NONE, note())
+            // The second boundary is accepted too, with the local advisory
+            // because it differs greatly from the previous saved price.
+            assertEquals(
+                if (p == 99L) HatafuriPriceNote.Note.NONE else HatafuriPriceNote.Note.DIFFERENT_PRICE,
+                note()
+            )
         }
     }
 

@@ -710,14 +710,7 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
         }
         when (val checked = HatafuriOnion.validate(trimmed)) {
             is HatafuriOnion.Result.Valid -> {
-                if (checked.baseUrl != prefsUtil.hatafuriOnion) {
-                    // A different Hatafuri: forget the previous one's price.
-                    prefsUtil.hatafuriPrice = 0L
-                    prefsUtil.hatafuriDataTime = 0L
-                    prefsUtil.hatafuriBlockHash = ""
-                    prefsUtil.hatafuriHeight = -1L
-                    com.samourai.sentinel.data.hatafuri.HatafuriResponseCache.clear()
-                }
+                // Saving a different address clears the previous service's price.
                 prefsUtil.hatafuriOnion = checked.baseUrl
                 updateHatafuriAddressPreference()
                 exchangeRateRepository.fetch()
@@ -738,6 +731,7 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
     private fun setExchangeSettings() {
 
         fun setCurrencies() {
+            com.samourai.sentinel.data.hatafuri.PriceState.rememberCurrent(prefsUtil)
             prefsUtil.exchangeRate = -1L
             val entries: Array<CharSequence> = exchangeRateRepository.getCurrencies().toArray(arrayOfNulls<CharSequence>(exchangeRateRepository.getCurrencies().size))
             findPreference<ListPreference>("selectedCurrency")

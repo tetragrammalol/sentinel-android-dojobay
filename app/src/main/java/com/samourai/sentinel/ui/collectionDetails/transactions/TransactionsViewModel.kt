@@ -53,6 +53,7 @@ class TransactionsViewModel(application: Application) : AndroidViewModel(applica
 
 
     private fun getFiatBalance(balance: Long?, rate: ExchangeRateRepository.Rate?): String {
+        if (rate != null && rate.rate <= 0L) return ""
         if (rate != null) {
             balance?.let {
                 return try {

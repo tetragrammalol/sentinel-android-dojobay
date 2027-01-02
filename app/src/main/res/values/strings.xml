@@ -1011,4 +1011,7 @@
     <string name="hatafuri_age_hours" translatable="false">%1$d h ago</string>
     <string name="hatafuri_age_days" translatable="false">%1$d d ago</string>
     <string name="price_hatafuri_usd_only" translatable="false">Hatafuri provides USD prices only</string>
+    <string name="hatafuri_restore_missing_address" translatable="false">The restored backup has no valid Hatafuri address. Sentinel now uses CoinGecko. To use Hatafuri, enter its address in Settings.</string>
+    <string name="price_hatafuri_different" translatable="false">The first Hatafuri price differs by more than 30% from the previous price saved on this device</string>
+    <string name="price_hatafuri_different_out_of_date" translatable="false">Price may be out of date. The first Hatafuri price differs by more than 30% from the previous price saved on this device</string>
 </resources>

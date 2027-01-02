@@ -240,33 +240,35 @@ class SendReusedAddressCardTest {
     // --- the card ---
 
     @Test
-    fun `a pasted used address shows the card with both addresses, and the swap keeps the typed label`() {
+    fun `a pasted used address auto-swaps with both addresses shown, and keeps the typed label`() {
         val fragment = launch()
         val b = binding(fragment)
         val used = receiveAt(deposit.pubKey, 7)
         typeTo(b, used)
-        waitUntil { cardShown(b) }
-        assertTrue("the card shows for a used own address", cardShown(b))
-        assertTrue(b.reusedAddressBody.text.contains("already handed out"))
-        assertTrue(b.reusedAddressBody.text.contains("Desktop (receive #7)"))
-        assertEquals("Fresh in Desktop (receive #12, never used)", b.reusedAddressFreshCaption.text.toString())
+        waitUntil { cardShown(b) && b.btcAddress.text.toString() == receiveAt(deposit.pubKey, 12) }
+        assertTrue("the card shows for an auto-swapped own address", cardShown(b))
+        assertEquals("Switched to a fresh address", b.reusedAddressTitle.text.toString())
+        assertTrue(b.reusedAddressBody.text.contains("already shared"))
+        assertEquals("Original (Desktop, receive #7)", b.reusedAddressUsedCaption.text.toString())
+        assertEquals("Fresh (Desktop, receive #12)", b.reusedAddressFreshCaption.text.toString())
         assertEquals(receiveAt(deposit.pubKey, 12), b.reusedAddressFresh.text.toString())
         assertEquals(used, b.reusedAddressUsed.text.toString())
+        assertEquals("Keep original address", b.reusedAddressSwapBtn.text.toString())
         assertEquals(View.VISIBLE, b.reusedAddressSwapBtn.visibility)
         assertEquals(View.GONE, b.reusedAddressSyncNote.visibility)
+        assertEquals(receiveAt(deposit.pubKey, 12), b.btcAddress.text.toString())
+        assertEquals(12, fragment.viewModel.destinationWalkIndex())
+        shot(fragment, "A-card-after-swap", b.reusedAddressCard)
 
+        // a label typed while the swap card is up survives keeping the original and going fresh again
         b.destinationLabelEditText.setText("Rent, December")
         idle()
-        shot(fragment, "A-card-before-swap", b.reusedAddressCard)
-
+        b.reusedAddressSwapBtn.performClick()
+        waitUntil { b.btcAddress.text.toString() == used }
+        assertEquals("the label survives keeping the original", "Rent, December", b.destinationLabelEditText.text.toString())
         b.reusedAddressSwapBtn.performClick()
         waitUntil { b.btcAddress.text.toString() == receiveAt(deposit.pubKey, 12) }
-        assertEquals(receiveAt(deposit.pubKey, 12), b.btcAddress.text.toString())
-        assertEquals("the label survives a swap", "Rent, December", b.destinationLabelEditText.text.toString())
-        waitUntil { !cardShown(b) }
-        assertTrue("the card goes after a swap", !cardShown(b))
-        assertEquals(12, fragment.viewModel.destinationWalkIndex())
-        shot(fragment, "A-card-after-swap", b.destinationLabelLayout)
+        assertEquals("the label survives going back to the fresh address", "Rent, December", b.destinationLabelEditText.text.toString())
 
         // a pick through Send to my wallet is not a swap: it drops the label
         b.destinationLabelEditText.setText("Not for the pick")
@@ -284,19 +286,21 @@ class SendReusedAddressCardTest {
     }
 
     @Test
-    fun `a received-funds address says so, and keep hides the card`() {
+    fun `a received-funds address auto-swaps, and Keep original switches back and offers Use fresh`() {
         val fragment = launch()
         val b = binding(fragment)
         val used = receiveAt(deposit.pubKey, 13)
         RecentlyPaidOwnAddresses.recordBroadcast(listOf(scriptForAddress(used, params)))
         typeTo(b, used)
-        waitUntil { cardShown(b) }
-        assertTrue(b.reusedAddressBody.text.contains("has received funds before"))
+        waitUntil { cardShown(b) && b.btcAddress.text.toString() == receiveAt(deposit.pubKey, 12) }
+        assertTrue(b.reusedAddressBody.text.contains("already used"))
         // the walk skips the used index too: 12 is fresh, 13 is the used one
         assertEquals(receiveAt(deposit.pubKey, 12), b.reusedAddressFresh.text.toString())
-        b.reusedAddressKeepBtn.performClick()
-        idle()
-        assertTrue(!cardShown(b))
+        b.reusedAddressSwapBtn.performClick()
+        waitUntil { b.btcAddress.text.toString() == used }
+        assertTrue("card stays visible in Keeping reused address state", cardShown(b))
+        assertEquals("You're using the original address", b.reusedAddressTitle.text.toString())
+        assertEquals("Use fresh address", b.reusedAddressSwapBtn.text.toString())
         assertEquals(used, b.btcAddress.text.toString())
     }
 
@@ -315,8 +319,8 @@ class SendReusedAddressCardTest {
             ),
         )
         assertTrue(!b.reusedAddressSyncNote.text.contains("never"))
-        // "never used" is only said when the sync can back it up
-        assertEquals("Fresh in Desktop (receive #12, no known use)", b.reusedAddressFreshCaption.text.toString())
+        assertEquals("Fresh (Desktop, receive #12)", b.reusedAddressFreshCaption.text.toString())
+        assertEquals("Keep original address", b.reusedAddressSwapBtn.text.toString())
         assertEquals(View.VISIBLE, b.reusedAddressSwapBtn.visibility)
         shot(fragment, "A-card-failed-sync", b.reusedAddressCard)
     }
@@ -332,10 +336,10 @@ class SendReusedAddressCardTest {
         val b = binding(fragment)
         typeTo(b, receiveAt(postmix.pubKey, 4))
         waitUntil { cardShown(b) }
-        assertTrue(b.reusedAddressBody.text.contains("Mix watch (Postmix receive #4)"))
+        assertEquals("This address was already used", b.reusedAddressTitle.text.toString())
+        assertTrue(b.reusedAddressBody.text.contains("no Deposit account"))
         assertEquals(View.GONE, b.reusedAddressSwapBtn.visibility)
         assertEquals(View.GONE, b.reusedAddressFresh.visibility)
-        assertTrue(b.reusedAddressNote.text.contains("has no Deposit account of this address type"))
         shot(fragment, "A-card-no-fresh-address", b.reusedAddressCard)
     }
 
@@ -351,9 +355,9 @@ class SendReusedAddressCardTest {
         val b = binding(fragment)
         typeTo(b, single)
         waitUntil { cardShown(b) }
-        assertTrue(b.reusedAddressBody.text.contains("Paper (a single watched address)"))
+        assertEquals("This address was already used", b.reusedAddressTitle.text.toString())
+        assertTrue(b.reusedAddressBody.text.contains("single watched address"))
         assertEquals(View.GONE, b.reusedAddressSwapBtn.visibility)
-        assertTrue(b.reusedAddressNote.text.contains("single watched address"))
         shot(fragment, "A-card-single-address", b.reusedAddressCard)
     }
 
@@ -416,14 +420,13 @@ class SendReusedAddressCardTest {
         assertTrue(b.reusedAddressSyncNote.text.toString(), b.reusedAddressSyncNote.text.startsWith(
             "Sentinel couldn't confirm this address is unused yet: Desktop collection is syncing now. Last synced: "
         ))
-        assertEquals("Fresh in Desktop (receive #12, no known use)", b.reusedAddressFreshCaption.text.toString())
+        assertEquals("Fresh (Desktop, receive #12)", b.reusedAddressFreshCaption.text.toString())
         assertEquals(View.VISIBLE, b.reusedAddressSwapBtn.visibility)
         shot(fragment, "card-syncing", b.reusedAddressCard)
 
         SyncStateBus.syncState.value = SyncState.Success(System.currentTimeMillis())
         waitUntil { b.reusedAddressSyncNote.visibility == View.GONE }
         assertEquals(View.GONE, b.reusedAddressSyncNote.visibility)
-        assertEquals("Fresh in Desktop (receive #12, never used)", b.reusedAddressFreshCaption.text.toString())
     }
 
     @Test
@@ -571,7 +574,8 @@ class SendReusedAddressCardTest {
         seedHistory(used)
         typeTo(b, used)
         waitUntil { cardShown(b) }
-        b.reusedAddressKeepBtn.performClick()
+        b.reusedAddressSwapBtn.performClick()
+        waitUntil { b.btcAddress.text.toString() == used }
         idle()
         val change = SegwitAddress(
             HD_Account(params, deposit.pubKey, "", 0).getChain(1).getAddressAt(3).ecKey.pubKey, params,
@@ -618,7 +622,7 @@ class SendReusedAddressCardTest {
         fun announcements() = a11y.sentAccessibilityEvents.filter { event ->
             // the live-region event carries the card's content description
             event.eventType == android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
-                event.contentDescription?.toString()?.contains("received funds before") == true
+                event.contentDescription?.toString()?.contains("already used") == true
         }
         assertTrue(
             "the appearance is spoken (events=${a11y.sentAccessibilityEvents.map { it.eventType to (it.contentDescription ?: it.text) }})",
@@ -666,7 +670,7 @@ class SendReusedAddressCardTest {
         assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, b.reusedAddressCard.accessibilityLiveRegion)
         assertTrue(
             b.reusedAddressCard.contentDescription.toString(),
-            b.reusedAddressCard.contentDescription.toString().contains("received funds before"),
+            b.reusedAddressCard.contentDescription.toString().contains("already used"),
         )
         advanceAnnounceClear()
         // after the delay the card is a plain container again
@@ -677,7 +681,6 @@ class SendReusedAddressCardTest {
         // the heading and the buttons stay stops of their own
         assertTrue(b.reusedAddressTitle.isAccessibilityHeading)
         assertTrue(b.reusedAddressTitle.isImportantForAccessibility)
-        assertTrue(b.reusedAddressKeepBtn.isImportantForAccessibility)
         assertTrue(b.reusedAddressSwapBtn.isImportantForAccessibility)
     }
 
@@ -700,7 +703,7 @@ class SendReusedAddressCardTest {
         assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, card.accessibilityLiveRegion)
         assertTrue(
             card.contentDescription.toString(),
-            card.contentDescription.toString().contains("received funds before"),
+            card.contentDescription.toString().contains("already used"),
         )
         assertTrue("the appearance clear is queued", handler.hasCallbacks(first))
         typeTo(b, outside)
@@ -717,7 +720,7 @@ class SendReusedAddressCardTest {
         assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, card.accessibilityLiveRegion)
         assertTrue(
             card.contentDescription.toString(),
-            card.contentDescription.toString().contains("received funds before"),
+            card.contentDescription.toString().contains("already used"),
         )
         assertTrue(second !== first)
         assertTrue(handler.hasCallbacks(second))
@@ -748,7 +751,7 @@ class SendReusedAddressCardTest {
         assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, card.accessibilityLiveRegion)
         assertTrue(
             card.contentDescription.toString(),
-            card.contentDescription.toString().contains("received funds before"),
+            card.contentDescription.toString().contains("already used"),
         )
         assertTrue(handler.hasCallbacks(pending))
         val parent = card.parent as ViewGroup

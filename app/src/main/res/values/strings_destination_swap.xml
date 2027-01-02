@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Shared amber card for destination auto-swap: single send, batch rows and sweep. -->
+    <string name="swap_card_title_switched">Switched to a fresh address</string>
+    <string name="swap_card_title_kept">You\'re using the original address</string>
+    <string name="swap_card_keep_original">Keep original address</string>
+    <string name="swap_card_use_fresh">Use fresh address</string>
+    <string name="swap_card_your_collection">your collection</string>
+    <string name="swap_card_this_collection">This collection</string>
+    <string name="swap_card_original_caption">Original (%1$s)</string>
+    <string name="swap_card_fresh_caption">Fresh (%1$s, receive #%2$d)</string>
+    <string name="swap_card_fresh_caption_deposit">Fresh (%1$s Deposit, receive #%2$d)</string>
+    <string name="swap_card_position_collection">%1$s, %2$s</string>
+    <string name="swap_card_position_whirlpool">%1$s %2$s, %3$s</string>
+    <string name="swap_card_position_receive">receive #%1$d</string>
+    <string name="swap_card_position_change">change #%1$d</string>
+    <string name="swap_card_position_single">single watched address</string>
+    <string name="swap_card_whirlpool_premix">Premix</string>
+    <string name="swap_card_whirlpool_postmix">Postmix</string>
+    <string name="swap_card_whirlpool_bad_bank">Bad Bank</string>
+    <string name="swap_card_body_used">This %1$s address was already used. A fresh address helps keep your payments private.</string>
+    <string name="swap_card_body_shared">This address was already shared. A fresh address helps keep your payments private.</string>
+    <string name="swap_card_body_used_while_away">This %1$s address was used while you were away. A fresh address helps keep your payments private.</string>
+    <string name="swap_card_body_duplicate">Another payment already uses this %1$s address. A fresh address helps keep your payments private.</string>
+    <string name="swap_card_body_whirlpool">This %1$s %2$s address was already used. Switched to a fresh Deposit address in %3$s because Whirlpool accounts are not for receiving.</string>
+    <string name="swap_card_bip21_note">This payment request asked for the original address.</string>
+    <string name="swap_card_kept_reuse">Reusing it links your payments on chain.</string>
+    <string name="swap_card_kept_shared">This address was already shared. Reusing it can link your payments on chain.</string>
+    <string name="swap_card_kept_whirlpool">Paying a used %1$s address links payments on chain and bypasses Whirlpool.</string>
+    <string name="swap_card_external_title">You paid this address before</string>
+    <string name="swap_card_external_body">Paying it again links those payments on chain.</string>
+    <string name="swap_card_already_used">This address was already used</string>
+    <string name="swap_card_already_shared">This address was already shared</string>
+    <string name="swap_card_single_body">This is a single watched address, so Sentinel cannot derive a fresh one. Ask the wallet holding this key for a new address.</string>
+    <string name="swap_card_no_deposit_body">%1$s has no Deposit account of this address type, so Sentinel cannot swap to a fresh address. Whirlpool accounts are not for receiving.</string>
+    <string name="swap_card_no_fresh_body">No fresh address was found in %1$s within the next 100 addresses. Reusing it links your payments on chain.</string>
+    <string name="swap_card_multiple_body">This address appears in more than one collection (%1$s), so Sentinel kept it rather than guessing. Pick a fresh address from the collection you want to pay.</string>
+    <string name="swap_card_body_selected_whirlpool">Whirlpool accounts are not for receiving. Sentinel switched from %1$s %2$s to a fresh Deposit address in %3$s.</string>
+    <string name="swap_card_body_selected_redirect">Sentinel switched to a fresh Deposit address in %1$s.</string>
+    <string name="swap_card_selected_warning_title">Sentinel did not choose a fresh address</string>
+    <string name="swap_card_selected_no_deposit_body">%1$s has no Deposit account of this address type. Choose another collection or enter a fresh address. Whirlpool accounts are not for receiving.</string>
+    <string name="swap_card_selected_no_fresh_body">Sentinel could not verify a fresh address in %1$s. Choose another collection or enter a fresh address.</string>
+</resources>

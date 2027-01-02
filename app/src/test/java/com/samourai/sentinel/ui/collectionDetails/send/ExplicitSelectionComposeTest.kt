@@ -182,20 +182,20 @@ class ExplicitSelectionComposeTest {
         // #635: receivers is keyed by address, so paying the wallet's
         // own change address would overwrite the payment with the
         // change value. Always refused, change value aside.
+        // Payment colliding with the current change address picks the next change index instead of refusing.
         val composer = composer()
         runBlocking {
             withTimeout(20_000) {
                 val fee = async { composer.getMinerFee().receive() }
                 try {
-                    composer.compose(
+                    val ok = composer.compose(
                         inputUtxos = arrayListOf(wallet.funded(1_000_000L, 0).utxo),
                         inputAddress = wallet.changeAddress(),
                         inputFee = 1000L,
                         inputAmountSats = 50_000L
                     )
-                    fail("a destination equal to the change address must be refused")
-                } catch (expected: TransactionComposer.ChangeIsDestinationException) {
-                    assertEquals("Change address is the destination", expected.message)
+                    assertTrue(ok)
+                    assertEquals(2, composer.getPSBT()!!.transaction.outputs.size)
                 } finally {
                     fee.cancel()
                 }
@@ -204,24 +204,20 @@ class ExplicitSelectionComposeTest {
     }
 
     @Test
-    fun aDestinationThatPaysTheChangeScriptIsRefusedWhateverItsSpelling() {
-        // #635: the rule is about the output script, not the string. The
-        // same bech32 address in capitals pays the same script.
+    fun aDestinationThatPaysTheChangeScriptAdvancesChangeWhateverItsSpelling() {
         for (inputAmount in longArrayOf(50_000L, 1_000_000L)) {
             val composer = composer()
             runBlocking {
                 withTimeout(20_000) {
                     val fee = async { composer.getMinerFee().receive() }
                     try {
-                        composer.compose(
+                        val ok = composer.compose(
                             inputUtxos = arrayListOf(wallet.funded(1_000_000L, 0).utxo),
                             inputAddress = wallet.changeAddress().uppercase(),
                             inputFee = 1000L,
                             inputAmountSats = inputAmount
                         )
-                        fail("a destination with the change script must be refused")
-                    } catch (expected: TransactionComposer.ChangeIsDestinationException) {
-                        assertEquals("Change address is the destination", expected.message)
+                        assertTrue(ok)
                     } finally {
                         fee.cancel()
                     }
@@ -246,24 +242,20 @@ class ExplicitSelectionComposeTest {
     }
 
     @Test
-    fun spendAllToOwnChangeAddressIsRefusedToo() {
-        // #635: the spend-all case pins the "always" in the refusal -
-        // its change entry is zero-valued and would be stripped below,
-        // but the compose must not depend on that to stay correct.
+    fun spendAllToOwnChangeAddressSucceedsWithoutMarkingPaymentAsChange() {
         val composer = composer()
         runBlocking {
             withTimeout(20_000) {
                 val fee = async { composer.getMinerFee().receive() }
                 try {
-                    composer.compose(
+                    val ok = composer.compose(
                         inputUtxos = arrayListOf(wallet.funded(1_000_000L, 0).utxo),
                         inputAddress = wallet.changeAddress(),
                         inputFee = 1000L,
                         inputAmountSats = 1_000_000L
                     )
-                    fail("a spend-all to the wallet's own change address must be refused")
-                } catch (expected: TransactionComposer.ChangeIsDestinationException) {
-                    assertEquals("Change address is the destination", expected.message)
+                    assertTrue(ok)
+                    assertEquals(1, composer.getPSBT()!!.transaction.outputs.size)
                 } finally {
                     fee.cancel()
                 }

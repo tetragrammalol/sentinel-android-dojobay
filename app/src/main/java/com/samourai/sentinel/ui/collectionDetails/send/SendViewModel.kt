@@ -8,6 +8,7 @@ import androidx.lifecycle.Observer
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.samourai.sentinel.R
+import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.PubKeyCollection
 import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.data.Utxo
@@ -62,6 +63,9 @@ class SendViewModel : ViewModel() {
     private var pendingDraftPinnedOutpoints: Set<String>? = null
     private var pendingDraftFoldedFeeSats: Long? = null
     private var pendingSingleOwnOldAddress: String? = null
+    /** Original address of a swap saved with the draft being restored, if any. */
+    private var pendingSingleSwapOrigin: String? = null
+    private var pendingSingleFromBip21: Boolean = false
     private val pendingBatchOwnOldAddresses = HashMap<Long, Pair<String, String>>()
 
     /**
@@ -159,6 +163,11 @@ class SendViewModel : ViewModel() {
 
     private val _reusedAddress = MutableLiveData<ReuseCard?>(null)
     internal val reusedAddress: LiveData<ReuseCard?> = _reusedAddress
+
+    private val _destinationSwapStatus = MutableLiveData<DestinationSwapStatus>(DestinationSwapStatus.Unchanged)
+    internal val destinationSwapStatus: LiveData<DestinationSwapStatus> = _destinationSwapStatus
+
+    private var singleFromBip21Request: Boolean = false
 
     /**
      * #729: the own destination (picked or swapped) that Sentinel could
@@ -1115,17 +1124,17 @@ class SendViewModel : ViewModel() {
         }
     }
 
-    fun setDestinationAddress(enteredAddress: String) {
+    fun setDestinationAddress(enteredAddress: String, fromBip21: Boolean = false) {
         invalidateReviewedSnapshot()
         clearSmallChangeAcceptance()
+        val previousSwap = _destinationSwapStatus.value as? DestinationSwapStatus.AutoSwapped
         this.address = enteredAddress
-        // #635: a typed or pasted address is an external destination -
-        // any pending own-collection walk is superseded.
+        this.singleFromBip21Request = fromBip21
         ownDestinationJob?.cancel()
         destinationGeneration++
         clearOwnFreshness()
         destination = Destination.External(enteredAddress)
-        warmOwnOutputScan(enteredAddress)
+        warmOwnOutputScan(enteredAddress, previousSwap = previousSwap, fromBip21 = fromBip21)
         prepareSpend()
     }
 
@@ -1319,6 +1328,7 @@ class SendViewModel : ViewModel() {
                     address = payment.address,
                     label = row?.label?.trim()?.takeIf { it.isNotEmpty() },
                     isMax = payment.spendAll,
+                    amountSats = payment.amountSats,
                 )
             }
         } else {
@@ -1543,34 +1553,158 @@ class SendViewModel : ViewModel() {
      * cache, and the diagram build re-asks (and waits for this job when
      * it is for the same address). A newer destination cancels it.
      */
-    private fun warmOwnOutputScan(address: String) {
+    private fun warmOwnOutputScan(
+        address: String,
+        previousSwap: DestinationSwapStatus.AutoSwapped? = null,
+        fromBip21: Boolean = false,
+    ) {
         ownOutputWarmJob?.cancel()
         ownOutputWarmJob = null
         ownOutputWarmAddress = null
         _reusedAddress.value = null
+        if (destination is Destination.External) {
+            _destinationSwapStatus.value = DestinationSwapStatus.Unchanged
+        }
         if (!FormatsUtil.isValidBitcoinAddress(address) || isWrongNetworkAddress(address)) return
         val params = SentinelState.getNetworkParam() ?: return
         val collections = readOwnOutputCollections()
-        if (collections.isEmpty()) return
         val activeIsTestnet = SentinelState.isTestNet()
-        // #729 item 3: only a typed, pasted or scanned destination gets
-        // the card; a picked or swapped one is fresh by construction
-        // (the review still re-checks every destination).
         val typed = destination == Destination.External(address)
         ownOutputWarmAddress = address
         ownOutputWarmJob = viewModelScope.launch(Dispatchers.Default) {
-            val found = identifyPaymentCollections(address, params, collections, activeIsTestnet, null) {
-                ensureActive()
+            val found = if (collections.isEmpty()) {
+                emptyMap()
+            } else {
+                identifyPaymentCollections(address, params, collections, activeIsTestnet, null) {
+                    ensureActive()
+                }
             }
-            if (!typed || keptUsedAddress == address) return@launch
-            val card = reuseCardFor(address, params, found, collections, activeIsTestnet)
+            if (!typed) return@launch
+            val script = try {
+                scriptForAddress(address, params)
+            } catch (_: Exception) {
+                return@launch
+            }
+            val matches = found[ownScriptKey(script)].orEmpty()
+            val histories = HashMap<Pair<String, String>, Set<String>>()
+            for (match in matches) {
+                val key = match.collectionId to match.pubKey
+                if (key in histories) continue
+                histories[key] = txDao.getAllForPub(match.collectionId, match.pubKey)
+                    .flatMap { tx -> tx.out }
+                    .mapNotNull { it.addr }
+                    .toSet()
+            }
+            val labelled = labelRepository.labelledAddrRefs()
+            val network = RecentlyPaidOwnAddresses.networkName(activeIsTestnet)
+            val extUsed = if (matches.isEmpty()) {
+                isAddressUsedInLocalRecords(address, params, collections)
+            } else {
+                false
+            }
+            val keptKey = keptUsedAddress?.let { scriptKeySafe(it, params) }
+            val status = evaluateDestinationReuse(
+                address = address,
+                script = script,
+                matches = matches,
+                collections = collections,
+                activeIsTestnet = activeIsTestnet,
+                historyOf = { colId, pubKey -> histories[colId to pubKey].orEmpty() },
+                isLabelled = { it in labelled },
+                isRecentlyPaid = { RecentlyPaidOwnAddresses.containsAddress(network, it, params) },
+                isExternalUsed = { extUsed },
+                syncStateOf = { currentFreshnessState(it) },
+                lastSyncOf = { lastGoodSyncOf(it) },
+                walkFresh = { target, exclude ->
+                    val (walk, verified) = walkOwnFresh(target.pub, target.start, target.historyKeys, exclude, activeIsTestnet)
+                    val foundWalk = (walk as? FreshWalk.Found)?.takeIf { verified }
+                    if (foundWalk != null) FreshWalkOutcome.Found(foundWalk.address, foundWalk.index)
+                    else FreshWalkOutcome.Unavailable
+                },
+                fromBip21Request = fromBip21,
+                previousSwap = previousSwap,
+                keptScriptKey = keptKey,
+                scriptKeyOf = { scriptKeySafe(it, params) },
+            )
             withContext(Dispatchers.Main) {
                 if (ownOutputWarmAddress != address) return@withContext
-                if (destination != Destination.External(address) || keptUsedAddress == address) return@withContext
-                _reusedAddress.value = card
+                // Edge case 8: if Compose was tapped while this check ran, never mutate
+                // the reviewed PSBT silently; surface the stale warning on review instead.
+                if (reviewedPsbt != null) {
+                    if (status is DestinationSwapStatus.AutoSwapped) {
+                        val snapshot = reviewedPsbt!!
+                        val offer = if (!isBatchMode() &&
+                            destination == Destination.External(address) &&
+                            sameScriptSafe(snapshot.destination, address, params)
+                        ) lateReviewedOffer(status) else null
+                        if (offer != null) {
+                            snapshot.lateSwap = status
+                            snapshot.lateOffer = offer
+                            _offerReview.value = OfferReviewState.STALE
+                        } else {
+                            _offerReview.value = OfferReviewState.UNAVAILABLE
+                        }
+                    }
+                    return@withContext
+                }
+                if (destination != Destination.External(address)) return@withContext
+                when (status) {
+                    is DestinationSwapStatus.AutoSwapped -> {
+                        val targetCol = collections.firstOrNull { it.id == status.freshCollectionId }
+                        val targetPub = targetCol?.pubs?.firstOrNull { it.pubKey == status.freshPubKey }
+                        destination = Destination.Own(
+                            status.freshCollectionId,
+                            status.freshPubKey,
+                            status.freshAddress,
+                            true,
+                        )
+                        this@SendViewModel.address = status.freshAddress
+                        destinationWalkedIndex = status.freshIndex
+                        lastConfirmedFromSwap = true
+                        if (targetPub != null) {
+                            val holders = collections.flatMap { c ->
+                                c.pubs.filter { it.pubKey == targetPub.pubKey }.map { c.id to it }
+                            }
+                            val hKeys = holders.map { it.first to it.second.pubKey }.distinct()
+                            val pKeys = (hKeys.map { it.second } + targetPub.pubKey).distinct()
+                            ownWalkRecord = OwnWalkRecord(
+                                destinationGeneration,
+                                status.freshCollectionId,
+                                targetPub,
+                                status.freshAddress,
+                                holders.maxOfOrNull { it.second.account_index } ?: targetPub.account_index,
+                                hKeys,
+                                emptySet(),
+                                pKeys,
+                            )
+                            if (status.freshness != FreshnessState.CONFIRMED) {
+                                _destinationFreshness.value = freshnessNoteFor(
+                                    status.freshness,
+                                    status.freshCollectionLabel,
+                                    status.lastGoodSync,
+                                )
+                            }
+                        }
+                        _destinationSwapStatus.value = status
+                        _destinationNotice.value = R.string.send_freshness_autoswapped
+                        prepareSpend()
+                    }
+                    is DestinationSwapStatus.KeptOriginal -> {
+                        keptUsedAddress = status.originalAddress
+                        _destinationSwapStatus.value = status
+                    }
+                    is DestinationSwapStatus.WarningOnly -> {
+                        _destinationSwapStatus.value = status
+                    }
+                    DestinationSwapStatus.Unchanged -> {
+                        _destinationSwapStatus.value = DestinationSwapStatus.Unchanged
+                    }
+                }
             }
         }
     }
+
+
 
     /**
      * #729: a sync round started or ended while the card is up: read
@@ -1580,6 +1714,23 @@ class SendViewModel : ViewModel() {
      * user kept or one that left To.
      */
     private fun refreshReuseCard() {
+        val currentSwap = _destinationSwapStatus.value
+        if (currentSwap is DestinationSwapStatus.AutoSwapped) {
+            viewModelScope.launch(Dispatchers.Default) {
+                val freshState = currentFreshnessState(listOf(currentSwap.freshPubKey))
+                val lastSync = lastGoodSyncOf(listOf(currentSwap.freshPubKey))
+                withContext(Dispatchers.Main) {
+                    val live = _destinationSwapStatus.value as? DestinationSwapStatus.AutoSwapped ?: return@withContext
+                    if (live.freshAddress != currentSwap.freshAddress) return@withContext
+                    if (freshState != live.freshness || lastSync != live.lastGoodSync) {
+                        _destinationSwapStatus.value = live.copy(
+                            freshness = freshState,
+                            lastGoodSync = lastSync,
+                        )
+                    }
+                }
+            }
+        }
         val card = _reusedAddress.value ?: return
         val address = card.verdict.address
         val params = SentinelState.getNetworkParam() ?: return
@@ -1803,6 +1954,11 @@ class SendViewModel : ViewModel() {
      * publishes.
      */
     fun setOwnDestination(collectionId: String, pub: PubKeyModel) {
+        if (pub.type == AddressTypes.ADDRESS || !isPlainAccount(accountNumberOf(pub.pubKey))) {
+            val collection = readOwnOutputCollections().firstOrNull { it.id == collectionId }
+            startRedirectedOwnWalk(collectionId, pub, collection, depositForOwnDestination(collection, pub))
+            return
+        }
         startOwnWalk(
             collectionId = collectionId,
             pub = pub,
@@ -1811,6 +1967,115 @@ class SendViewModel : ViewModel() {
             exclude = emptySet(),
             fromSwap = false,
         )
+    }
+
+    private data class OwnRedirect(
+        val source: PubKeyModel,
+        val collectionLabel: String,
+    )
+
+    private fun depositForOwnDestination(collection: PubKeyCollection?, pub: PubKeyModel): PubKeyModel? {
+        if (collection == null) return null
+        return ownScriptFormOf(pub.type)?.let { depositFor(collection, pub, it, SentinelState.isTestNet()) }
+    }
+
+    private fun startRedirectedOwnWalk(
+        collectionId: String,
+        pub: PubKeyModel,
+        collection: PubKeyCollection?,
+        deposit: PubKeyModel?,
+        exclude: Set<String> = emptySet(),
+        fromSwap: Boolean = false,
+        expected: Pair<String, Int>? = null,
+    ) {
+        if (deposit == null || pubIsCrossNetwork(pub, SentinelState.isTestNet())) {
+            // The walk refuses a cross-network key, or shows the warning
+            // card when there is no Deposit account to use.
+            invalidateReviewedSnapshot()
+            ownDestinationJob?.cancel()
+            ++destinationGeneration
+            lastConfirmedFromSwap = false
+            clearOwnFreshness()
+            if (pubIsCrossNetwork(pub, SentinelState.isTestNet())) {
+                destination = Destination.External("")
+                address = ""
+                destinationWalkedIndex = null
+                _reusedAddress.value = null
+                _destinationNotice.value =
+                    if (SentinelState.isTestNet()) R.string.send_destination_cross_network_testnet
+                    else R.string.send_destination_cross_network_mainnet
+                clearPendingSingleRestore()
+                prepareSpend()
+                return
+            }
+            failOwnDestinationRedirect(
+                pub = pub,
+                collectionLabel = collection?.collectionLabel.orEmpty(),
+                noDeposit = true,
+                keepTypedAddress = expected != null,
+            )
+            return
+        }
+        val holders = readOwnOutputCollections().plus(listOfNotNull(collection)).flatMap { c ->
+            c.pubs.filter { it.pubKey == deposit.pubKey }.map { c.id to it }
+        }
+        startOwnWalk(
+            collectionId = collectionId,
+            pub = deposit,
+            start = (holders.maxOfOrNull { it.second.account_index } ?: deposit.account_index)
+                .coerceAtLeast(deposit.account_index),
+            historyKeys = (holders.map { it.first to it.second.pubKey } + (collectionId to deposit.pubKey)).distinct(),
+            exclude = exclude,
+            fromSwap = fromSwap,
+            expected = expected,
+            redirect = OwnRedirect(pub, collection?.collectionLabel.orEmpty()),
+        )
+    }
+
+    private fun clearPendingSingleRestore() {
+        pendingSingleOwnOldAddress = null
+        pendingSingleSwapOrigin = null
+        pendingSingleFromBip21 = false
+    }
+
+    /** No fresh address can be derived for this selection: keep what was saved, if anything, and only warn. */
+    private fun failOwnDestinationRedirect(
+        pub: PubKeyModel,
+        collectionLabel: String,
+        noDeposit: Boolean,
+        keepTypedAddress: Boolean = false,
+    ) {
+        val saved = pendingSingleOwnOldAddress
+        clearPendingSingleRestore()
+        ownOutputWarmJob?.cancel()
+        ownOutputWarmJob = null
+        ownOutputWarmAddress = null
+        _reusedAddress.value = null
+        clearOwnFreshness()
+        val retained = if (keepTypedAddress) {
+            address
+        } else if (!saved.isNullOrBlank()) {
+            saved
+        } else if (pub.type == AddressTypes.ADDRESS) {
+            pub.pubKey.trim()
+        } else {
+            ""
+        }
+        if (!keepTypedAddress) {
+            destination = Destination.External(retained)
+            address = retained
+            destinationWalkedIndex = null
+        }
+        _destinationSwapStatus.value = DestinationSwapStatus.WarningOnly(
+            address = retained,
+            kind = if (!noDeposit) DestinationWarningKind.NO_FRESH_ADDRESS
+                else if (pub.type == AddressTypes.ADDRESS) DestinationWarningKind.SINGLE_ADDRESS
+                else DestinationWarningKind.NO_DEPOSIT_ACCOUNT,
+            collectionLabels = listOf(collectionLabel),
+            whirlpool = if (pub.type == AddressTypes.ADDRESS) null else WhirlpoolAccount.of(accountNumberOf(pub.pubKey)),
+            accountSelection = true,
+        )
+        prepareSpend()
     }
 
     /**
@@ -1858,6 +2123,124 @@ class SendViewModel : ViewModel() {
         _reusedAddress.value = null
     }
 
+    /**
+     * User tapped "Keep original address" on the shared single-send amber card.
+     * Switches back to the original used address (preserving label/amount/fee)
+     * and collapses the card to a short reuse warning with "Use fresh address".
+     */
+    fun keepOriginalDestination() {
+        val swapped = _destinationSwapStatus.value as? DestinationSwapStatus.AutoSwapped ?: return
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        val collections = readOwnOutputCollections()
+        val activeIsTestnet = SentinelState.isTestNet()
+        val targetCol = collections.firstOrNull { it.id == swapped.freshCollectionId }
+        val targetPub = targetCol?.pubs?.firstOrNull { it.pubKey == swapped.freshPubKey }
+        val swapTarget = if (targetCol != null && targetPub != null) {
+            val holders = collections.flatMap { c ->
+                c.pubs.filter { it.pubKey == targetPub.pubKey }.map { c to it }
+            }
+            SwapTarget(
+                collectionId = targetCol.id,
+                collectionLabel = targetCol.collectionLabel,
+                pub = targetPub,
+                start = holders.maxOfOrNull { it.second.account_index } ?: targetPub.account_index,
+                historyKeys = holders.map { it.first.id to it.second.pubKey }.distinct(),
+            )
+        } else null
+
+        ownDestinationJob?.cancel()
+        destinationGeneration++
+        clearOwnFreshness()
+        keptUsedAddress = swapped.originalAddress
+        destination = Destination.External(swapped.originalAddress)
+        address = swapped.originalAddress
+        destinationWalkedIndex = swapped.originalIndex
+        lastConfirmedFromSwap = true
+        _destinationSwapStatus.value = DestinationSwapStatus.KeptOriginal(
+            originalAddress = swapped.originalAddress,
+            originalCollectionId = swapped.originalCollectionId,
+            originalCollectionLabel = swapped.originalCollectionLabel,
+            originalChain = swapped.originalChain,
+            originalIndex = swapped.originalIndex,
+            originalWhirlpool = swapped.originalWhirlpool,
+            target = swapTarget,
+            reason = swapped.reason,
+            keptViaReentry = false,
+            fromBip21Request = swapped.fromBip21Request,
+        )
+        _destinationNotice.value = R.string.send_freshness_autoswapped
+        prepareSpend()
+    }
+
+    /**
+     * User tapped "Use fresh address" on the collapsed kept-original card.
+     * Re-walks for a fresh verified address and restores the full swap card.
+     */
+    fun useFreshAfterKeepDestination() {
+        val kept = _destinationSwapStatus.value as? DestinationSwapStatus.KeptOriginal ?: return
+        val target = kept.target ?: return
+        invalidateReviewedSnapshot()
+        clearSmallChangeAcceptance()
+        keptUsedAddress = null
+        val activeIsTestnet = SentinelState.isTestNet()
+        ownDestinationJob?.cancel()
+        val generation = ++destinationGeneration
+        ownDestinationJob = viewModelScope.launch(Dispatchers.Default) {
+            val (walk, verified) = walkOwnFresh(
+                target.pub, target.start, target.historyKeys, setOf(kept.originalAddress), activeIsTestnet
+            )
+            val found = (walk as? FreshWalk.Found)?.takeIf { verified }
+            val pubKeys = (target.historyKeys.map { it.second } + target.pub.pubKey).distinct()
+            val freshness = currentFreshnessState(pubKeys)
+            val lastSync = lastGoodSyncOf(pubKeys)
+            withContext(Dispatchers.Main) {
+                if (generation != destinationGeneration) return@withContext
+                if (found == null) {
+                    _destinationSwapStatus.value = DestinationSwapStatus.WarningOnly(
+                        address = kept.originalAddress,
+                        kind = DestinationWarningKind.NO_FRESH_ADDRESS,
+                        collectionLabels = listOf(kept.originalCollectionLabel),
+                        whirlpool = kept.originalWhirlpool,
+                        chain = kept.originalChain,
+                        index = kept.originalIndex,
+                    )
+                    return@withContext
+                }
+                destination = Destination.Own(target.collectionId, target.pub.pubKey, found.address, true)
+                address = found.address
+                destinationWalkedIndex = found.index
+                lastConfirmedFromSwap = true
+                ownWalkRecord = OwnWalkRecord(
+                    generation, target.collectionId, target.pub, found.address,
+                    target.start, target.historyKeys, emptySet(), pubKeys,
+                )
+                if (freshness != FreshnessState.CONFIRMED) {
+                    _destinationFreshness.value = freshnessNoteFor(freshness, target.collectionLabel, lastSync)
+                }
+                _destinationSwapStatus.value = DestinationSwapStatus.AutoSwapped(
+                    originalAddress = kept.originalAddress,
+                    originalCollectionId = kept.originalCollectionId,
+                    originalCollectionLabel = kept.originalCollectionLabel,
+                    originalChain = kept.originalChain,
+                    originalIndex = kept.originalIndex,
+                    originalWhirlpool = kept.originalWhirlpool,
+                    freshAddress = found.address,
+                    freshCollectionId = target.collectionId,
+                    freshCollectionLabel = target.collectionLabel,
+                    freshPubKey = target.pub.pubKey,
+                    freshIndex = found.index,
+                    reason = kept.reason,
+                    fromBip21Request = kept.fromBip21Request,
+                    freshness = freshness,
+                    lastGoodSync = lastSync,
+                )
+                _destinationNotice.value = R.string.send_freshness_autoswapped
+                prepareSpend()
+            }
+        }
+    }
+
     /** #729 item 3: true when the last confirmed own destination came from a swap. */
     fun lastConfirmedWasSwap(): Boolean = lastConfirmedFromSwap
 
@@ -1878,6 +2261,10 @@ class SendViewModel : ViewModel() {
         exclude: Set<String>,
         activeIsTestnet: Boolean,
     ): Pair<FreshWalk, Boolean> {
+        // Final guard for every fresh-address walk, including sync rechecks.
+        if (pub.type == AddressTypes.ADDRESS || !isPlainAccount(accountNumberOf(pub.pubKey))) {
+            return FreshWalk.Exhausted(emptyList()) to false
+        }
         val historyAddresses = HashSet<String>()
         for ((collectionId, pubKey) in historyKeys.distinct()) {
             txDao.getAllForPub(collectionId, pubKey)
@@ -1925,6 +2312,7 @@ class SendViewModel : ViewModel() {
         fromSwap: Boolean,
         expected: Pair<String, Int>? = null,
         attempt: Int = 0,
+        redirect: OwnRedirect? = null,
     ) {
         invalidateReviewedSnapshot()
         ownDestinationJob?.cancel()
@@ -1947,6 +2335,18 @@ class SendViewModel : ViewModel() {
         // (#646 leg 4) - and any future caller of this door inherits
         // the refusal.
         val activeIsTestnet = SentinelState.isTestNet()
+        if (!pubIsCrossNetwork(pub, activeIsTestnet) &&
+            (pub.type == AddressTypes.ADDRESS || !isPlainAccount(accountNumberOf(pub.pubKey)))
+        ) {
+            // The same exclusion as batch rows: use the Deposit account of
+            // this address type, or warn without deriving a fresh address.
+            val col = readOwnOutputCollections().firstOrNull { it.id == collectionId }
+            startRedirectedOwnWalk(
+                collectionId, pub, col, depositForOwnDestination(col, pub),
+                exclude = exclude, fromSwap = fromSwap, expected = expected,
+            )
+            return
+        }
         if (pubIsCrossNetwork(pub, activeIsTestnet)) {
             destination = Destination.External("")
             address = ""
@@ -1986,6 +2386,7 @@ class SendViewModel : ViewModel() {
                         // address while this walk ran. Walk again, past it.
                         startOwnWalk(
                             collectionId, pub, start, historyKeys, exclude, fromSwap, expected, attempt + 1,
+                            redirect = redirect,
                         )
                         return@withContext
                     }
@@ -2021,8 +2422,38 @@ class SendViewModel : ViewModel() {
                         warmOwnOutputScan(found.address)
                         val oldRestoredAddr = pendingSingleOwnOldAddress
                         pendingSingleOwnOldAddress = null
-                        if (oldRestoredAddr != null && oldRestoredAddr != found.address) {
-                            appendDraftRestoreChange(DraftRestoreChange.SingleDestinationSwapped)
+                        val savedOrigin = pendingSingleSwapOrigin
+                        pendingSingleSwapOrigin = null
+                        val savedBip21 = pendingSingleFromBip21
+                        pendingSingleFromBip21 = false
+                        if (oldRestoredAddr != null && (oldRestoredAddr != found.address || savedOrigin != null)) {
+                            lastConfirmedFromSwap = true
+                            _destinationSwapStatus.value = DestinationSwapStatus.AutoSwapped(
+                                originalAddress = savedOrigin ?: oldRestoredAddr,
+                                originalCollectionId = collectionId,
+                                originalCollectionLabel = collection?.collectionLabel ?: redirect?.collectionLabel.orEmpty(),
+                                originalChain = if (redirect?.source?.type == AddressTypes.ADDRESS) null else 0,
+                                originalIndex = null,
+                                originalWhirlpool = redirect?.source
+                                    ?.takeIf { it.type != AddressTypes.ADDRESS }
+                                    ?.let { WhirlpoolAccount.of(accountNumberOf(it.pubKey)) },
+                                redirectedFromSelectedAccount = redirect != null,
+                                freshAddress = found.address,
+                                freshCollectionId = collectionId,
+                                freshCollectionLabel = collection?.collectionLabel ?: redirect?.collectionLabel.orEmpty(),
+                                freshPubKey = pub.pubKey,
+                                freshIndex = found.index,
+                                reason = DestinationSwapReason.USED_SINCE_SELECTED,
+                                fromBip21Request = savedBip21,
+                                freshness = state,
+                                lastGoodSync = lastGoodSyncOf(pubKeys),
+                            )
+                            if (oldRestoredAddr != found.address) {
+                                appendDraftRestoreChange(DraftRestoreChange.SingleDestinationSwapped)
+                            }
+                        } else if (!fromSwap) {
+                            // Initial picker selection: no card.
+                            _destinationSwapStatus.value = DestinationSwapStatus.Unchanged
                         }
                         _destinationNotice.value = R.string.send_destination_fresh_confirmed
                     }
@@ -2031,7 +2462,9 @@ class SendViewModel : ViewModel() {
                         // The walk found an address the re-derivation does
                         // not reproduce. Refuse - never hand out an
                         // unmatched pair.
-                        if (expected != null) {
+                        if (redirect != null && expected == null) {
+                            failOwnDestinationRedirect(redirect.source, redirect.collectionLabel, noDeposit = false)
+                        } else if (expected != null) {
                             // A swap must leave the typed address untouched
                             // and re-preview the card, the same as a preview
                             // that moved on.
@@ -2045,7 +2478,9 @@ class SendViewModel : ViewModel() {
                     }
                     else -> {
                         destinationWalkedIndex = null
-                        if (expected != null) {
+                        if (redirect != null && expected == null) {
+                            failOwnDestinationRedirect(redirect.source, redirect.collectionLabel, noDeposit = false)
+                        } else if (expected != null) {
                             // A swap that finds no fresh address keeps To
                             // as typed; the card re-reads and shows its
                             // no-fresh-address state.
@@ -2106,7 +2541,12 @@ class SendViewModel : ViewModel() {
      */
     fun recomposeStaleOffer() {
         val snapshot = reviewedPsbt ?: return
-        val offer = snapshot.offer ?: return
+        if (snapshot.lateBatch.isNotEmpty()) {
+            recomposeLateBatchReview(snapshot)
+            return
+        }
+        val offer = snapshot.offer ?: snapshot.lateOffer ?: return
+        val lateSwap = snapshot.lateSwap
         if (_offerReview.value != OfferReviewState.STALE) return
         if (recomposeJob?.isActive == true) return
         _offerReview.value = OfferReviewState.CHECKING
@@ -2115,7 +2555,7 @@ class SendViewModel : ViewModel() {
             val holders = readOwnOutputCollections().flatMap { c ->
                 c.pubs.filter { it.pubKey == offer.pubKey }.map { c to it }
             }
-            val pub = holders.firstOrNull()?.second
+            val pub = if (lateSwap != null) lateSwapTarget(lateSwap) else holders.firstOrNull()?.second
             val walked: Pair<FreshWalk, Boolean>? = if (pub == null) {
                 null
             } else {
@@ -2160,6 +2600,7 @@ class SendViewModel : ViewModel() {
                     walk = ownWalkRecord,
                     freshness = _destinationFreshness.value,
                     reuse = _reusedAddress.value,
+                    swapStatus = _destinationSwapStatus.value,
                 )
                 destination = Destination.Own(offer.collectionId, offer.pubKey, fresh.first, true)
                 address = fresh.first
@@ -2167,6 +2608,13 @@ class SendViewModel : ViewModel() {
                 lastConfirmedFromSwap = false
                 clearOwnFreshness()
                 warmOwnOutputScan(fresh.first)
+                if (lateSwap != null) {
+                    lastConfirmedFromSwap = true
+                    _destinationSwapStatus.value = lateSwap.copy(
+                        freshAddress = fresh.first,
+                        freshIndex = fresh.second,
+                    )
+                }
                 if (!prepareSpend()) {
                     restoreFormDestination(previous)
                     _offerReview.value = OfferReviewState.UNAVAILABLE
@@ -2177,8 +2625,15 @@ class SendViewModel : ViewModel() {
             job?.join()
             withContext(Dispatchers.Main) {
                 if (reviewedPsbt !== snapshot) return@withContext
+                if (lateSwap != null && snapshot.pendingLabel != null) {
+                    setDestinationLabel(snapshot.pendingLabel.label)
+                }
                 val composed = _validSpend.value == true && makeTx()
                 if (!composed) {
+                    if (lateSwap != null) {
+                        destinationLabelDraft = null
+                        snapshot.pendingLabel?.let { PendingDestinationLabel.arm(this@SendViewModel, it) }
+                    }
                     // makeTx refuses before replacing the snapshot, so
                     // the reviewed bytes are still the ones the user
                     // reviewed. The form has to name that same address.
@@ -2219,6 +2674,294 @@ class SendViewModel : ViewModel() {
         _autoSwapAdvisory.value = null
     }
 
+    private class LateBatchSwap(
+        val rowId: Long,
+        val reviewedAddress: String,
+        val status: DestinationSwapStatus.AutoSwapped,
+        val offer: ReviewedOffer?,
+    )
+
+    /** The Deposit account chosen by the shared rule, if it is still eligible. */
+    private fun lateSwapTarget(status: DestinationSwapStatus.AutoSwapped): PubKeyModel? {
+        val params = SentinelState.getNetworkParam() ?: return null
+        val col = readOwnOutputCollections().firstOrNull { it.id == status.freshCollectionId } ?: return null
+        val pub = col.pubs.firstOrNull { it.pubKey == status.freshPubKey } ?: return null
+        val form = try {
+            ownScriptFormOf(scriptForAddress(status.originalAddress, params))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (form == null || ownScriptFormOf(pub.type) != form) return null
+        if (pub.type == AddressTypes.ADDRESS || !isPlainAccount(accountNumberOf(pub.pubKey))) return null
+        if (pubIsCrossNetwork(pub, SentinelState.isTestNet())) return null
+        return pub
+    }
+
+    private fun lateReviewedOffer(status: DestinationSwapStatus.AutoSwapped): ReviewedOffer? {
+        val pub = lateSwapTarget(status) ?: return null
+        val holders = readOwnOutputCollections().flatMap { c ->
+            c.pubs.filter { it.pubKey == pub.pubKey }.map { c.id to it }
+        }
+        return ReviewedOffer(
+            collectionId = status.freshCollectionId,
+            address = status.originalAddress,
+            pubKey = pub.pubKey,
+            type = pub.type,
+            start = holders.maxOfOrNull { it.second.account_index } ?: pub.account_index,
+            // Use the Deposit counter, as the shared rule does. The
+            // original may belong to a Whirlpool account or change chain.
+            index = null,
+            historyKeys = holders.map { it.first to it.second.pubKey }.distinct(),
+            exclude = setOf(status.originalAddress),
+        )
+    }
+
+    internal fun hasLateBatchReview(): Boolean = reviewedPsbt?.lateBatch?.isNotEmpty() == true
+
+    internal fun isLateBatchAdvisoryOnly(): Boolean {
+        val snapshot = reviewedPsbt ?: return false
+        return _batchStaleAdvisory.value?.affectedRows.orEmpty().all { it.rowId in snapshot.lateBatch.keys }
+    }
+
+    private fun lateBatchStaleRows(snapshot: ReviewedPsbt): List<BatchStaleRow> {
+        val rows = _batchState.value?.rows.orEmpty()
+        return snapshot.lateBatch.values.mapNotNull { late ->
+            val offer = late.offer ?: return@mapNotNull null
+            val idx = rows.indexOfFirst { it.id == late.rowId }
+            if (idx < 0) return@mapNotNull null
+            BatchStaleRow(
+                rowId = late.rowId,
+                ordinal = idx + 1,
+                collectionId = offer.collectionId,
+                collectionName = late.status.freshCollectionLabel,
+                pubKey = offer.pubKey,
+                usedAddress = late.reviewedAddress,
+                usedIndex = late.status.originalIndex,
+            )
+        }.sortedBy { it.ordinal }
+    }
+
+    private fun recordLateBatchSwap(
+        snapshot: ReviewedPsbt,
+        rowId: Long,
+        addr: String,
+        status: DestinationSwapStatus.AutoSwapped,
+    ) {
+        val idx = _batchState.value?.rows.orEmpty().indexOfFirst { it.id == rowId }
+        if (idx < 0) return
+        val reviewed = snapshot.batchPaymentAddresses?.getOrNull(idx)
+        val offer = if (reviewed != null && sameScriptSafe(reviewed, addr, SentinelState.getNetworkParam())) {
+            lateReviewedOffer(status)
+        } else null
+        snapshot.lateBatch[rowId] = LateBatchSwap(rowId, addr, status, offer)
+        publishLateBatchAdvisory(snapshot)
+        if (_offerReview.value == OfferReviewState.CHECKING && recomposeJob?.isActive == true) return
+        _offerReview.value = if (snapshot.lateBatch.values.any { it.offer != null }) {
+            OfferReviewState.STALE
+        } else {
+            OfferReviewState.UNAVAILABLE
+        }
+    }
+
+    private fun publishLateBatchAdvisory(snapshot: ReviewedPsbt) {
+        val previous = _batchStaleAdvisory.value?.affectedRows.orEmpty()
+            .filter { it.rowId !in snapshot.lateBatch.keys }
+        val combined = (previous + lateBatchStaleRows(snapshot)).sortedBy { it.ordinal }
+        _batchStaleAdvisory.value = if (combined.isEmpty()) null else BatchStaleAdvisory(combined)
+    }
+
+    private fun batchHeldAddresses(rowId: Long): Set<String> {
+        val result = HashSet<String>()
+        _batchState.value?.let { result.addAll(it.heldOwnAddresses(excludingRowId = rowId)) }
+        result.addAll(OwnAddressReservations.heldByOthers(self = ownAddressClaim, selfMulti = batchAddressClaim))
+        return result
+    }
+
+    private fun batchAddressTaken(rowId: Long, candidate: String): Boolean {
+        val params = SentinelState.getNetworkParam()
+        return batchHeldAddresses(rowId).any { sameScriptSafe(it, candidate, params) }
+    }
+
+    /**
+     * Replace a frozen batch review after late reuse findings. The review
+     * changes only when the new transaction is composed; failure leaves
+     * the original reviewed bytes and destinations in place.
+     */
+    private fun recomposeLateBatchReview(snapshot: ReviewedPsbt) {
+        if (_offerReview.value != OfferReviewState.STALE) return
+        if (recomposeJob?.isActive == true) return
+        val entries = snapshot.lateBatch.values.toList().filter { it.offer != null }
+        if (entries.isEmpty()) {
+            _offerReview.value = OfferReviewState.UNAVAILABLE
+            return
+        }
+        _offerReview.value = OfferReviewState.CHECKING
+        val activeIsTestnet = SentinelState.isTestNet()
+        val params = SentinelState.getNetworkParam()
+        recomposeJob = viewModelScope.launch(Dispatchers.Default) {
+            val excluded = HashSet<String>()
+            while (true) {
+                val initial = withContext(Dispatchers.Main) {
+                    if (reviewedPsbt !== snapshot) null else _batchState.value
+                }
+                if (initial == null) return@launch
+                initial.rows.forEach { if (it.address.isNotBlank()) excluded.add(it.address) }
+                val chosen = LinkedHashMap<Long, FreshWalk.Found>()
+                var failed = false
+                for (entry in entries) {
+                    val offer = entry.offer!!
+                    val pub = lateSwapTarget(entry.status)
+                    val holders = readOwnOutputCollections().flatMap { c ->
+                        c.pubs.filter { it.pubKey == offer.pubKey }.map { c.id to it }
+                    }
+                    val result = try {
+                        if (pub == null) null else walkOwnFresh(
+                            pub,
+                            holders.maxOfOrNull { it.second.account_index } ?: pub.account_index,
+                            holders.map { it.first to it.second.pubKey }.distinct(),
+                            excluded + offer.address,
+                            activeIsTestnet,
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Timber.e(e, "batch recompose walk failed")
+                        null
+                    }
+                    val found = (result?.first as? FreshWalk.Found)?.takeIf { result?.second == true }
+                    if (found == null) {
+                        failed = true
+                        break
+                    }
+                    chosen[entry.rowId] = found
+                    excluded.add(found.address)
+                }
+
+                // 0 = stop, 1 = retry, 2 = applied
+                val outcome = withContext(Dispatchers.Main) {
+                    if (reviewedPsbt !== snapshot) return@withContext 0
+                    val latest = _batchState.value
+                    if (failed || latest == null || !latest.isBatchMode) {
+                        _offerReview.value = OfferReviewState.UNAVAILABLE
+                        return@withContext 0
+                    }
+                    OwnAddressReservations.commit {
+                        var next: BatchSendState = latest
+                        var collision = false
+                        for (entry in entries) {
+                            val found = chosen.getValue(entry.rowId)
+                            val row = next.rows.firstOrNull { it.id == entry.rowId }
+                            val pub = lateSwapTarget(entry.status)
+                            if (row == null || row.address != entry.reviewedAddress || pub == null) {
+                                return@commit -1
+                            }
+                            if (next.rows.any { it.id != entry.rowId && sameScriptSafe(it.address, found.address, params) } ||
+                                OwnAddressReservations.heldByOthers(
+                                    self = ownAddressClaim, selfMulti = batchAddressClaim,
+                                ).any { sameScriptSafe(it, found.address, params) }
+                            ) {
+                                collision = true
+                            }
+                            val status = entry.status
+                            next = BatchReducer.applyAutoSwap(
+                                state = next,
+                                rowId = entry.rowId,
+                                freshAddress = found.address,
+                                freshIndex = found.index,
+                                freshDerivationPath = com.samourai.sentinel.util.receivePathFor(
+                                    pub.copy(account_index = found.index), activeIsTestnet,
+                                ),
+                                collectionId = status.freshCollectionId,
+                                collectionName = status.freshCollectionLabel,
+                                pubKey = status.freshPubKey,
+                                originalIndex = status.originalIndex,
+                                reason = if (status.reason == DestinationSwapReason.DUPLICATE_OWN) {
+                                    BatchSwapReason.DUPLICATE_OWN
+                                } else BatchSwapReason.USED,
+                                sameCollectionAsFrom = selectedCollectionId() == status.freshCollectionId,
+                                farAheadWarning = (found.index - (entry.offer?.start ?: 0)) >
+                                    BatchReducer.FAR_AHEAD_GAP_THRESHOLD,
+                                originalChain = status.originalChain,
+                                originalWhirlpool = status.originalWhirlpool,
+                                originalCollectionId = status.originalCollectionId,
+                                originalCollectionName = status.originalCollectionLabel,
+                                detailReason = status.reason,
+                            )
+                            if (next.rows.firstOrNull { it.id == entry.rowId }?.address != found.address) {
+                                return@commit -1
+                            }
+                            if (status.freshness != FreshnessState.CONFIRMED) {
+                                next = next.copy(rows = next.rows.map {
+                                    if (it.id == entry.rowId) {
+                                        it.copy(freshnessUnconfirmed = status.freshCollectionLabel)
+                                    } else it
+                                })
+                            }
+                        }
+                        if (collision) {
+                            return@commit 1
+                        }
+                        _batchState.value = next
+                        2
+                    }.let { state ->
+                        when (state) {
+                            -1 -> {
+                                _offerReview.value = OfferReviewState.UNAVAILABLE
+                                0
+                            }
+                            2 -> {
+                                if (prepareSpend()) 2 else {
+                                    _batchState.value = latest
+                                    _offerReview.value = OfferReviewState.UNAVAILABLE
+                                    0
+                                }
+                            }
+                            else -> state
+                        }
+                    }
+                }
+                if (outcome == 1) continue
+                if (outcome != 2) return@launch
+
+                job?.join()
+                withContext(Dispatchers.Main) {
+                    // If the review closed, leave the already requested
+                    // fresh destinations in the form.
+                    if (reviewedPsbt !== snapshot) return@withContext
+                    val composed = _validSpend.value == true && makeTx()
+                    if (!composed) {
+                        _batchState.value = initial
+                        prepareSpend()
+                        _offerReview.value = OfferReviewState.UNAVAILABLE
+                        return@withContext
+                    }
+                    buildTxDiagram()
+                    lastOfferSequence = null
+                    val replacement = reviewedPsbt!!
+                    val remaining = snapshot.lateBatch.values.filter { late ->
+                        entries.none { it === late }
+                    }
+                    entries.forEach { pendingBatchOwnOldAddresses.remove(it.rowId) }
+                    val otherStale = _batchStaleAdvisory.value?.affectedRows.orEmpty()
+                        .filter { row -> entries.none { it.rowId == row.rowId } && row.rowId !in snapshot.lateBatch.keys }
+                    _offerReview.value = OfferReviewState.CURRENT
+                    _batchStaleAdvisory.value =
+                        if (otherStale.isEmpty()) null else BatchStaleAdvisory(otherStale)
+                    remaining.forEach { replacement.lateBatch[it.rowId] = it }
+                    if (remaining.isNotEmpty()) {
+                        publishLateBatchAdvisory(replacement)
+                        _offerReview.value = if (remaining.any { it.offer != null }) {
+                            OfferReviewState.STALE
+                        } else OfferReviewState.UNAVAILABLE
+                    }
+                }
+                return@launch
+            }
+        }
+    }
+
     /**
      * The form destination as it was before a recompose attempt
      * rewrote it. Restored when that attempt does not land a new
@@ -2233,6 +2976,7 @@ class SendViewModel : ViewModel() {
         val walk: OwnWalkRecord?,
         val freshness: FreshnessNote?,
         val reuse: ReuseCard?,
+        val swapStatus: DestinationSwapStatus?,
     )
 
     private fun restoreFormDestination(held: HeldFormDestination) {
@@ -2246,6 +2990,7 @@ class SendViewModel : ViewModel() {
         ownWalkRecord = held.walk
         _destinationFreshness.value = held.freshness
         _reusedAddress.value = held.reuse
+        _destinationSwapStatus.value = held.swapStatus
     }
 
     /**
@@ -2338,6 +3083,24 @@ class SendViewModel : ViewModel() {
         _destinationFreshness.value = null
         warmOwnOutputScan(found.address)
         prepareSpend()
+        val previous = _destinationSwapStatus.value as? DestinationSwapStatus.AutoSwapped
+        _destinationSwapStatus.value = DestinationSwapStatus.AutoSwapped(
+            originalAddress = previous?.originalAddress ?: record.address,
+            originalCollectionId = previous?.originalCollectionId ?: record.collectionId,
+            originalCollectionLabel = previous?.originalCollectionLabel ?: label,
+            originalChain = previous?.originalChain ?: 0,
+            originalIndex = previous?.originalIndex,
+            originalWhirlpool = previous?.originalWhirlpool,
+            freshAddress = found.address,
+            freshCollectionId = record.collectionId,
+            freshCollectionLabel = label,
+            freshPubKey = record.pub.pubKey,
+            freshIndex = found.index,
+            reason = DestinationSwapReason.USED_SINCE_SELECTED,
+            fromBip21Request = previous?.fromBip21Request == true,
+            freshness = currentFreshnessState(record.pubKeys),
+            lastGoodSync = lastGoodSyncOf(record.pubKeys),
+        )
         _autoSwapAdvisory.value = label
         _destinationNotice.value = R.string.send_freshness_autoswapped
     }
@@ -2654,8 +3417,46 @@ class SendViewModel : ViewModel() {
         invalidateReviewedSnapshot()
         clearSmallChangeAcceptance()
         val own = destination as? Destination.Own
+        // Carry the single-send card state into the first batch row.
+        val singleStatus = _destinationSwapStatus.value
+        val carriedSwap = (singleStatus as? DestinationSwapStatus.AutoSwapped)?.takeIf { it.freshAddress == address.trim() }?.let {
+            BatchRowSwapInfo(
+                originalAddress = it.originalAddress,
+                originalIndex = it.originalIndex,
+                originalCollectionId = it.originalCollectionId,
+                originalCollectionName = it.originalCollectionLabel,
+                reason = if (it.reason == DestinationSwapReason.DUPLICATE_OWN) BatchSwapReason.DUPLICATE_OWN else BatchSwapReason.USED,
+                detailReason = it.reason,
+                originalChain = it.originalChain,
+                originalWhirlpool = it.originalWhirlpool,
+                freshCollectionName = it.freshCollectionLabel,
+                fromBip21Request = it.fromBip21Request,
+            )
+        }
+        val carriedKept = singleStatus as? DestinationSwapStatus.KeptOriginal
+        val carriedWarning = (singleStatus as? DestinationSwapStatus.WarningOnly)
+            ?.takeIf { it.kind != DestinationWarningKind.EXTERNAL_USED && it.address == address.trim() }
         val seedRow = BatchPaymentRow(
             id = 1L,
+            swapInfo = carriedSwap,
+            keptUsedAddress = carriedKept?.originalAddress ?: keptUsedAddress,
+            keptSwapInfo = carriedKept?.let {
+                BatchRowSwapInfo(
+                    originalAddress = it.originalAddress,
+                    originalIndex = it.originalIndex,
+                    originalCollectionId = it.originalCollectionId,
+                    originalCollectionName = it.originalCollectionLabel,
+                    reason = BatchSwapReason.USED,
+                    detailReason = it.reason,
+                    originalChain = it.originalChain,
+                    originalWhirlpool = it.originalWhirlpool,
+                    fromBip21Request = it.fromBip21Request,
+                )
+            },
+            keptViaReentry = carriedKept?.keptViaReentry ?: false,
+            externalUsedInRecords = (singleStatus as? DestinationSwapStatus.WarningOnly)?.kind == DestinationWarningKind.EXTERNAL_USED,
+            batchWarning = carriedWarning,
+            fromBip21Request = singleFromBip21Request,
             address = address.trim(),
             amountSats = if (enteredAmountSats > 0L) enteredAmountSats else null,
             label = currentLabel.trim().ifEmpty { destinationLabelDraft?.label.orEmpty() },
@@ -2703,6 +3504,11 @@ class SendViewModel : ViewModel() {
             } else {
                 Destination.External(sole.address)
             }
+            // Carry the remaining row's card state back to single send.
+            _destinationSwapStatus.value = batchRowSwapStatus(sole)
+            keptUsedAddress = sole.keptUsedAddress
+            singleFromBip21Request = sole.fromBip21Request
+            lastConfirmedFromSwap = sole.swapInfo != null || sole.keptUsedAddress != null
             _batchValidation.value = null
             _batchMaxComputedSats.value = null
         }
@@ -2945,7 +3751,9 @@ class SendViewModel : ViewModel() {
                 }
                 withContext(Dispatchers.Main) {
                     if (reviewedPsbt !== snapshot) return@withContext
-                    _batchStaleAdvisory.value = if (stale.isNotEmpty()) BatchStaleAdvisory(stale) else null
+                    val combined = stale.filter { it.rowId !in snapshot.lateBatch.keys } + lateBatchStaleRows(snapshot)
+                    _batchStaleAdvisory.value =
+                        if (combined.isNotEmpty()) BatchStaleAdvisory(combined.sortedBy { it.ordinal }) else null
                 }
             }
         }
@@ -2957,6 +3765,11 @@ class SendViewModel : ViewModel() {
      * where the user chose to keep the original untouched.
      */
     fun recomposeBatchWithFreshAddresses() {
+        val snapshot = reviewedPsbt
+        if (snapshot != null && snapshot.lateBatch.isNotEmpty()) {
+            recomposeLateBatchReview(snapshot)
+            return
+        }
         val advisory = _batchStaleAdvisory.value ?: return
         _batchStaleAdvisory.value = null
         invalidateReviewedSnapshot()
@@ -3013,9 +3826,15 @@ class SendViewModel : ViewModel() {
         val activeIsTestnet = SentinelState.isTestNet()
         val fromId = selectedCollectionId()
         batchRowCheckJobs[rowId] = viewModelScope.launch(Dispatchers.Default) {
+            val script = try {
+                scriptForAddress(addr, params)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@launch
+            }
             val matches: List<OwnOutputMatch> = try {
-                val script = scriptForAddress(addr, params)
-                identifyPaymentCollections(
+                if (collections.isEmpty()) emptyList() else identifyPaymentCollections(
                     destination = addr,
                     params = params,
                     collections = collections,
@@ -3028,75 +3847,227 @@ class SendViewModel : ViewModel() {
             } catch (_: Exception) {
                 emptyList()
             }
-            if (matches.isNotEmpty()) {
-                val first = matches.first()
-                val col = collections.firstOrNull { it.id == first.collectionId }
-                val colName = col?.collectionLabel?.ifBlank { col.id } ?: first.collectionId
-                val pub = col?.pubs?.firstOrNull { it.pubKey == first.pubKey }
-                val stateNow = _batchState.value ?: return@launch
-                val rowNow = stateNow.rows.firstOrNull { it.id == rowId } ?: return@launch
-                if (rowNow.address != addr) return@launch
-                val isDuplicateOwn = stateNow.rows.any { other ->
-                    other.id != rowId && sameScriptSafe(other.address, addr, params)
-                }
-                val isUsedLocally = isAddressUsedInLocalRecords(addr, params, collections)
-                val keptThis = rowNow.keptUsedAddress != null &&
-                    sameScriptSafe(rowNow.keptUsedAddress, addr, params)
+            val stateNow = _batchState.value ?: return@launch
+            val rowNow = stateNow.rows.firstOrNull { it.id == rowId } ?: return@launch
+            if (rowNow.address != addr) return@launch
 
-                if ((isUsedLocally || isDuplicateOwn) && !keptThis && !rowNow.handEditPausedAutoSwap && pub != null) {
-                    val syncInFlight = isSyncInFlight(SyncStateBus.syncState.value ?: SyncState.Idle)
-                    if (syncInFlight) {
-                        withContext(Dispatchers.Main) {
-                            updateBatchRow(rowId) {
-                                it.copy(
-                                    ownCollectionId = first.collectionId,
-                                    ownCollectionName = colName,
-                                    ownPubKey = first.pubKey,
-                                    ownVerified = true,
-                                    sameCollectionAsFrom = (fromId != null && fromId == first.collectionId),
-                                    freshnessUnconfirmed = "$colName is syncing",
-                                )
+            val histories = HashMap<Pair<String, String>, Set<String>>()
+            for (match in matches) {
+                val key = match.collectionId to match.pubKey
+                if (key in histories) continue
+                histories[key] = txDao.getAllForPub(match.collectionId, match.pubKey)
+                    .flatMap { tx -> tx.out }
+                    .mapNotNull { it.addr }
+                    .toSet()
+            }
+            val labelled = labelRepository.labelledAddrRefs()
+            val network = RecentlyPaidOwnAddresses.networkName(activeIsTestnet)
+            val isDuplicateOwn = matches.isNotEmpty() && stateNow.rows.any { other ->
+                other.id != rowId && sameScriptSafe(other.address, addr, params)
+            }
+            val extUsed = if (matches.isEmpty()) isAddressUsedInLocalRecords(addr, params, collections) else false
+            val keptThis = rowNow.keptUsedAddress != null &&
+                sameScriptSafe(rowNow.keptUsedAddress, addr, params)
+            val keptKey = if (keptThis) scriptKeySafe(rowNow.keptUsedAddress!!, params) else null
+            val exclude = HashSet<String>().apply {
+                addAll(stateNow.heldOwnAddresses(excludingRowId = rowId))
+                addAll(OwnAddressReservations.heldByOthers(self = ownAddressClaim, selfMulti = batchAddressClaim))
+            }
+            // One shared rule for every batch row, the same one single send uses.
+            var currentStatus = evaluateDestinationReuse(
+                address = addr,
+                script = script,
+                matches = matches,
+                collections = collections,
+                activeIsTestnet = activeIsTestnet,
+                historyOf = { colId, pubKey -> histories[colId to pubKey].orEmpty() },
+                isLabelled = { it in labelled },
+                isRecentlyPaid = { RecentlyPaidOwnAddresses.containsAddress(network, it, params) },
+                isExternalUsed = { extUsed },
+                syncStateOf = { currentFreshnessState(it) },
+                lastSyncOf = { lastGoodSyncOf(it) },
+                walkFresh = { target, ex ->
+                    val (walk, verified) = walkOwnFresh(target.pub, target.start, target.historyKeys, ex + exclude, activeIsTestnet)
+                    val foundWalk = (walk as? FreshWalk.Found)?.takeIf { verified }
+                    if (foundWalk != null) FreshWalkOutcome.Found(foundWalk.address, foundWalk.index)
+                    else FreshWalkOutcome.Unavailable
+                },
+                duplicateOfOtherPayment = isDuplicateOwn,
+                keptScriptKey = keptKey,
+                scriptKeyOf = { scriptKeySafe(it, params) },
+                fromBip21Request = rowNow.fromBip21Request,
+            )
+            val first = matches.firstOrNull()
+            var retryExcluded: Set<String> = emptySet()
+            while (true) {
+                var retry = false
+                var needsPrepare = false
+                withContext(Dispatchers.Main) {
+                    coroutineContext.ensureActive()
+                    val status = currentStatus
+                    try {
+                        OwnAddressReservations.commit {
+                            val latest = _batchState.value ?: return@withContext
+                            val rowLatest = latest.rows.firstOrNull { it.id == rowId } ?: return@withContext
+                            if (rowLatest.address != addr) return@withContext
+                            if (reviewedPsbt != null && status is DestinationSwapStatus.AutoSwapped) {
+                                // Edge case 8: Compose already froze the form; warn on review instead.
+                                val keptNow = rowLatest.keptUsedAddress != null &&
+                                    sameScriptSafe(rowLatest.keptUsedAddress, addr, params)
+                                if (!rowLatest.handEditPausedAutoSwap && !keptThis && !keptNow) {
+                                    recordLateBatchSwap(reviewedPsbt!!, rowId, addr, status as DestinationSwapStatus.AutoSwapped)
+                                }
+                                return@withContext
                             }
-                            prepareSpend()
+                            when (status) {
+                                is DestinationSwapStatus.AutoSwapped -> {
+                                    if (rowLatest.handEditPausedAutoSwap || keptThis) return@withContext
+                                    if (batchAddressTaken(rowLatest.id, status.freshAddress)) {
+                                        retryExcluded = retryExcluded + status.freshAddress
+                                        retry = true
+                                        return@commit
+                                    }
+                                    val farAhead = false
+                                    val freshPub = collections.firstOrNull { it.id == status.freshCollectionId }
+                                        ?.pubs?.firstOrNull { it.pubKey == status.freshPubKey }
+                                    val path = freshPub?.let {
+                                        com.samourai.sentinel.util.receivePathFor(it.copy(account_index = status.freshIndex), activeIsTestnet)
+                                    }
+                                    val reason = when (status.reason) {
+                                        DestinationSwapReason.DUPLICATE_OWN -> BatchSwapReason.DUPLICATE_OWN
+                                        else -> BatchSwapReason.USED
+                                    }
+                                    _batchState.value = BatchReducer.applyAutoSwap(
+                                        state = latest,
+                                        rowId = rowId,
+                                        freshAddress = status.freshAddress,
+                                        freshIndex = status.freshIndex,
+                                        freshDerivationPath = path,
+                                        collectionId = status.freshCollectionId,
+                                        collectionName = status.freshCollectionLabel,
+                                        pubKey = status.freshPubKey,
+                                        originalIndex = status.originalIndex,
+                                        reason = reason,
+                                        sameCollectionAsFrom = (fromId != null && fromId == status.freshCollectionId),
+                                        farAheadWarning = farAhead,
+                                        originalChain = status.originalChain,
+                                        originalWhirlpool = status.originalWhirlpool,
+                                        originalCollectionId = status.originalCollectionId,
+                                        originalCollectionName = status.originalCollectionLabel,
+                                        detailReason = status.reason,
+                                    )
+                                    if (status.freshness != FreshnessState.CONFIRMED) {
+                                        updateBatchRow(rowId) { it.copy(freshnessUnconfirmed = status.freshCollectionLabel) }
+                                    }
+                                    val oldBatchEntry = pendingBatchOwnOldAddresses.remove(rowId)
+                                    if (oldBatchEntry != null) {
+                                        appendDraftRestoreChange(DraftRestoreChange.PaymentAddressSwapped(oldBatchEntry.second))
+                                    }
+                                }
+                                is DestinationSwapStatus.KeptOriginal -> {
+                                    updateBatchRow(rowId) {
+                                        it.copy(
+                                            keptUsedAddress = status.originalAddress,
+                                            keptViaReentry = it.keptViaReentry || status.keptViaReentry,
+                                            keptSwapInfo = it.keptSwapInfo ?: it.swapInfo ?: BatchRowSwapInfo(
+                                                originalAddress = status.originalAddress,
+                                                originalIndex = status.originalIndex,
+                                                originalCollectionId = status.originalCollectionId,
+                                                originalCollectionName = status.originalCollectionLabel,
+                                                reason = BatchSwapReason.USED,
+                                                detailReason = status.reason,
+                                                originalChain = status.originalChain,
+                                                originalWhirlpool = status.originalWhirlpool,
+                                                fromBip21Request = status.fromBip21Request,
+                                            ),
+                                            ownCollectionId = first?.collectionId ?: it.ownCollectionId,
+                                            ownCollectionName = first?.let { m -> collections.firstOrNull { c -> c.id == m.collectionId }?.collectionLabel } ?: it.ownCollectionName,
+                                            ownPubKey = first?.pubKey ?: it.ownPubKey,
+                                            ownVerified = true,
+                                        )
+                                    }
+                                }
+                                is DestinationSwapStatus.WarningOnly -> {
+                                    updateBatchRow(rowId) {
+                                        if (status.kind == DestinationWarningKind.EXTERNAL_USED) {
+                                            it.copy(externalUsedInRecords = true)
+                                        } else {
+                                            it.copy(
+                                                ownCollectionId = first?.collectionId,
+                                                ownCollectionName = first?.let { m -> collections.firstOrNull { c -> c.id == m.collectionId }?.collectionLabel },
+                                                ownPubKey = first?.pubKey,
+                                                ownReceiveIndex = first?.index,
+                                                ownVerified = true,
+                                                sameCollectionAsFrom = (fromId != null && fromId == first?.collectionId),
+                                                batchWarning = status,
+                                            )
+                                        }
+                                    }
+                                }
+                                DestinationSwapStatus.Unchanged -> {
+                                    if (first != null) {
+                                        updateBatchRow(rowId) {
+                                            it.copy(
+                                                ownCollectionId = first.collectionId,
+                                                ownCollectionName = collections.firstOrNull { c -> c.id == first.collectionId }?.collectionLabel,
+                                                ownPubKey = first.pubKey,
+                                                ownReceiveIndex = first.index,
+                                                ownVerified = true,
+                                                sameCollectionAsFrom = (fromId != null && fromId == first.collectionId),
+                                                batchWarning = null,
+                                            )
+                                        }
+                                    } else {
+                                        updateBatchRow(rowId) { it.copy(externalUsedInRecords = false) }
+                                    }
+                                }
+                            }
+                            needsPrepare = true
                         }
-                        return@launch
-                    }
-                    withContext(Dispatchers.Main) {
-                        resolveFreshAddressForBatchRow(
-                            rowId = rowId,
-                            collectionId = first.collectionId,
-                            pubKeyStr = first.pubKey,
-                            reason = if (isDuplicateOwn) BatchSwapReason.DUPLICATE_OWN else BatchSwapReason.USED,
-                            originalIndex = first.index,
-                        )
-                    }
-                } else {
-                    withContext(Dispatchers.Main) {
-                        updateBatchRow(rowId) {
-                            it.copy(
-                                ownCollectionId = first.collectionId,
-                                ownCollectionName = colName,
-                                ownPubKey = first.pubKey,
-                                ownReceiveIndex = first.index,
-                                ownVerified = true,
-                                sameCollectionAsFrom = (fromId != null && fromId == first.collectionId),
-                                cannotSwapReason = if ((isUsedLocally || isDuplicateOwn) && pub == null) {
-                                    "No fresh receive address is available for this account."
-                                } else null,
-                            )
-                        }
-                        prepareSpend()
+                    } finally {
+                        if (needsPrepare) prepareSpend()
                     }
                 }
-            } else {
-                // External address: check ONLY our own local records (never Dojo).
-                val usedLocally = isAddressUsedInLocalRecords(addr, params, collections)
-                withContext(Dispatchers.Main) {
-                    updateBatchRow(rowId) {
-                        if (it.address != addr) it
-                        else it.copy(externalUsedInRecords = usedLocally)
-                    }
-                    prepareSpend()
+                if (!retry) break
+                val previousSwap = currentStatus as? DestinationSwapStatus.AutoSwapped ?: break
+                val pub = lateSwapTarget(previousSwap)
+                val holders = readOwnOutputCollections().flatMap { c ->
+                    c.pubs.filter { it.pubKey == previousSwap.freshPubKey }.map { c.id to it }
+                }
+                val held = withContext(Dispatchers.Main) { batchHeldAddresses(rowId) }
+                val keys = holders.map { it.first to it.second.pubKey }.distinct()
+                val result = try {
+                    if (pub == null) null else walkOwnFresh(
+                        pub,
+                        holders.maxOfOrNull { it.second.account_index } ?: pub.account_index,
+                        keys,
+                        exclude + held + retryExcluded + addr,
+                        activeIsTestnet,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.e(e, "batch swap retry failed")
+                    null
+                }
+                val found = (result?.first as? FreshWalk.Found)?.takeIf { result?.second == true }
+                currentStatus = if (found != null && pub != null) {
+                    val pubKeys = (keys.map { it.second } + pub.pubKey).distinct()
+                    previousSwap.copy(
+                        freshAddress = found.address,
+                        freshIndex = found.index,
+                        freshness = currentFreshnessState(pubKeys),
+                        lastGoodSync = lastGoodSyncOf(pubKeys),
+                    )
+                } else {
+                    DestinationSwapStatus.WarningOnly(
+                        address = addr,
+                        kind = DestinationWarningKind.NO_FRESH_ADDRESS,
+                        collectionLabels = listOf(previousSwap.originalCollectionLabel),
+                        whirlpool = previousSwap.originalWhirlpool,
+                        chain = previousSwap.originalChain,
+                        index = previousSwap.originalIndex,
+                    )
                 }
             }
         }
@@ -3135,7 +4106,32 @@ class SendViewModel : ViewModel() {
         batchRowCheckJobs.remove(rowId)?.cancel()
         val collections = readOwnOutputCollections()
         val col = collections.firstOrNull { it.id == collectionId } ?: return
-        val pub = col.pubs.firstOrNull { it.pubKey == pubKeyStr } ?: return
+        var pub = col.pubs.firstOrNull { it.pubKey == pubKeyStr } ?: return
+        var collectionId = collectionId
+        // Whirlpool accounts and single watched addresses never supply a fresh
+        // address. Walk the Deposit account of the same type instead, and when
+        // there is none, leave the row as it is and warn.
+        if (pub.type == AddressTypes.ADDRESS || !isPlainAccount(accountNumberOf(pub.pubKey))) {
+            val form = ownScriptFormOf(pub.type)
+            val deposit = form?.let { depositFor(col, pub, it, SentinelState.isTestNet()) }
+            if (deposit == null) {
+                if (reason != null) {
+                    updateBatchRow(rowId) {
+                        it.copy(
+                            cannotSwapReason = if (pub.type == AddressTypes.ADDRESS) {
+                                "This is a single watched address, so there is no fresh address to swap in."
+                            } else {
+                                "No Deposit account of this address type, so there is no fresh address to swap in."
+                            },
+                        )
+                    }
+                    prepareSpend()
+                }
+                return
+            }
+            pub = deposit
+        }
+        val pubKeyStr = pub.pubKey
         val colName = col.collectionLabel.ifBlank { col.id }
         val fromId = selectedCollectionId()
         val stateNow = _batchState.value ?: return
@@ -3151,82 +4147,137 @@ class SendViewModel : ViewModel() {
         val activeIsTestnet = SentinelState.isTestNet()
 
         batchRowCheckJobs[rowId] = viewModelScope.launch(Dispatchers.Default) {
-            val (walk, verified) = walkOwnFresh(
-                pub = pub,
-                start = startIndex,
-                historyKeys = historyKeys,
-                exclude = exclude,
-                activeIsTestnet = activeIsTestnet,
-            )
-            withContext(Dispatchers.Main) {
-                val latest = _batchState.value ?: return@withContext
-                when (walk) {
-                    is FreshWalk.Found -> {
-                        val farAhead = (walk.index - startIndex) > BatchReducer.FAR_AHEAD_GAP_THRESHOLD
-                        val path = com.samourai.sentinel.util.receivePathFor(
-                            pub.copy(account_index = walk.index),
-                            activeIsTestnet,
-                        )
-                        val nextState = when {
-                            reason != null -> BatchReducer.applyAutoSwap(
-                                state = latest,
-                                rowId = rowId,
-                                freshAddress = walk.address,
-                                freshIndex = walk.index,
-                                freshDerivationPath = path,
-                                collectionId = collectionId,
-                                collectionName = colName,
-                                pubKey = pubKeyStr,
-                                originalIndex = originalIndex,
-                                reason = reason,
-                                sameCollectionAsFrom = (fromId != null && fromId == collectionId),
-                                farAheadWarning = farAhead,
-                            )
-                            clearKept -> BatchReducer.useFreshAfterKeep(
-                                state = latest,
-                                rowId = rowId,
-                                freshAddress = walk.address,
-                                freshIndex = walk.index,
-                                freshDerivationPath = path,
-                                farAheadWarning = farAhead,
-                            )
-                            else -> latest.copy(
-                                rows = latest.rows.map { r ->
-                                    if (r.id == rowId) {
-                                        r.copy(
-                                            address = walk.address,
-                                            ownCollectionId = collectionId,
-                                            ownCollectionName = colName,
-                                            ownPubKey = pubKeyStr,
-                                            ownReceiveIndex = walk.index,
-                                            ownDerivationPath = path,
-                                            ownVerified = verified,
+            var retryExcluded: Set<String> = emptySet()
+            var retryHeld: Set<String> = emptySet()
+            while (true) {
+                val (walk, verified) = walkOwnFresh(
+                    pub = pub,
+                    start = startIndex,
+                    historyKeys = historyKeys,
+                    exclude = exclude + retryExcluded + retryHeld,
+                    activeIsTestnet = activeIsTestnet,
+                )
+                var retry = false
+                var needsPrepare = false
+                withContext(Dispatchers.Main) {
+                    try {
+                        OwnAddressReservations.commit {
+                            coroutineContext.ensureActive()
+                            val latest = _batchState.value ?: return@withContext
+                            if (walk is FreshWalk.Found && batchAddressTaken(rowId, walk.address)) {
+                                if (latest.rows.none { it.id == rowId }) return@commit
+                                retryExcluded = retryExcluded + walk.address
+                                retryHeld = batchHeldAddresses(rowId)
+                                retry = true
+                                return@commit
+                            }
+                            when (walk) {
+                                is FreshWalk.Found -> {
+                                    val farAhead = (walk.index - startIndex) > BatchReducer.FAR_AHEAD_GAP_THRESHOLD
+                                    val path = com.samourai.sentinel.util.receivePathFor(
+                                        pub.copy(account_index = walk.index),
+                                        activeIsTestnet,
+                                    )
+                                    var nextState = when {
+                                        reason != null -> BatchReducer.applyAutoSwap(
+                                            state = latest,
+                                            rowId = rowId,
+                                            freshAddress = walk.address,
+                                            freshIndex = walk.index,
+                                            freshDerivationPath = path,
+                                            collectionId = collectionId,
+                                            collectionName = colName,
+                                            pubKey = pubKeyStr,
+                                            originalIndex = originalIndex,
+                                            reason = reason,
                                             sameCollectionAsFrom = (fromId != null && fromId == collectionId),
                                             farAheadWarning = farAhead,
-                                            invalidAddress = false,
-                                            wrongNetwork = false,
                                         )
-                                    } else r
+                                        clearKept -> BatchReducer.useFreshAfterKeep(
+                                            state = latest,
+                                            rowId = rowId,
+                                            freshAddress = walk.address,
+                                            freshIndex = walk.index,
+                                            freshDerivationPath = path,
+                                            farAheadWarning = farAhead,
+                                        )
+                                        else -> latest.copy(
+                                            rows = latest.rows.map { r ->
+                                                if (r.id == rowId) {
+                                                    r.copy(
+                                                        address = walk.address,
+                                                        ownCollectionId = collectionId,
+                                                        ownCollectionName = colName,
+                                                        ownPubKey = pubKeyStr,
+                                                        ownReceiveIndex = walk.index,
+                                                        ownDerivationPath = path,
+                                                        ownVerified = verified,
+                                                        sameCollectionAsFrom = (fromId != null && fromId == collectionId),
+                                                        farAheadWarning = farAhead,
+                                                        invalidAddress = false,
+                                                        wrongNetwork = false,
+                                                    )
+                                                } else r
+                                            }
+                                        )
+                                    }
+                                    val oldBatchEntry = pendingBatchOwnOldAddresses.remove(rowId)
+                                    if (reason == null && !clearKept && oldBatchEntry != null && verified) {
+                                        val rowBefore = nextState.rows.firstOrNull { it.id == rowId }
+                                        val origin = rowBefore?.restoredSwapOrigin
+                                        if (oldBatchEntry.first != walk.address) {
+                                            // Restored own row moved on because its address was used while away.
+                                            nextState = BatchReducer.applyAutoSwap(
+                                                state = nextState,
+                                                rowId = rowId,
+                                                freshAddress = walk.address,
+                                                freshIndex = walk.index,
+                                                freshDerivationPath = path,
+                                                collectionId = collectionId,
+                                                collectionName = colName,
+                                                pubKey = pubKeyStr,
+                                                originalIndex = rowBefore?.ownReceiveIndex,
+                                                reason = BatchSwapReason.RESTORED_TAKEN,
+                                                sameCollectionAsFrom = (fromId != null && fromId == collectionId),
+                                                farAheadWarning = farAhead,
+                                            ).let { st ->
+                                                st.copy(rows = st.rows.map { r ->
+                                                    if (r.id == rowId && r.swapInfo != null && origin == null) {
+                                                        r.copy(swapInfo = r.swapInfo.copy(
+                                                            originalAddress = oldBatchEntry.first,
+                                                            reason = BatchSwapReason.RESTORED_TAKEN,
+                                                        ))
+                                                    } else r
+                                                })
+                                            }
+                                            appendDraftRestoreChange(DraftRestoreChange.PaymentAddressSwapped(oldBatchEntry.second))
+                                        } else if (origin != null && rowBefore != null) {
+                                            // Still the fresh address from an earlier swap: show that card again.
+                                            nextState = nextState.copy(rows = nextState.rows.map { r ->
+                                                if (r.id == rowId) r.copy(swapInfo = origin, restoredSwapOrigin = null) else r
+                                            })
+                                        }
+                                    }
+                                    _batchState.value = nextState
+                                    needsPrepare = true
                                 }
-                            )
+                                is FreshWalk.Exhausted -> {
+                                    updateBatchRow(rowId) {
+                                        it.copy(
+                                            // When swapping an already-entered address, warn only instead of blocking Compose.
+                                            ownVerified = reason != null && it.address.isNotBlank(),
+                                            cannotSwapReason = "No unused address found within 100 indexes.",
+                                        )
+                                    }
+                                    needsPrepare = true
+                                }
+                            }
                         }
-                        _batchState.value = nextState
-                        val oldBatchEntry = pendingBatchOwnOldAddresses.remove(rowId)
-                        if (oldBatchEntry != null && oldBatchEntry.first != walk.address) {
-                            appendDraftRestoreChange(DraftRestoreChange.PaymentAddressSwapped(oldBatchEntry.second))
-                        }
-                        prepareSpend()
-                    }
-                    is FreshWalk.Exhausted -> {
-                        updateBatchRow(rowId) {
-                            it.copy(
-                                ownVerified = false,
-                                cannotSwapReason = "No unused address found within 100 indexes.",
-                            )
-                        }
-                        prepareSpend()
+                    } finally {
+                        if (needsPrepare) prepareSpend()
                     }
                 }
+                if (!retry) break
             }
         }
     }
@@ -3299,6 +4350,8 @@ class SendViewModel : ViewModel() {
                     ownTarget = ownTarget,
                     keptUsedAddress = r.keptUsedAddress,
                     keptViaReentry = r.keptViaReentry,
+                    swappedFromAddress = (r.swapInfo ?: r.keptSwapInfo ?: r.restoredSwapOrigin)?.originalAddress,
+                    fromBip21Request = r.fromBip21Request || (r.swapInfo?.fromBip21Request == true),
                     batchRowId = r.id,
                 )
             }
@@ -3337,6 +4390,11 @@ class SendViewModel : ViewModel() {
                 entrySource = if (own != null) BatchEntrySource.PICKED else BatchEntrySource.TYPED,
                 ownTarget = ownTarget,
                 keptUsedAddress = keptUsedAddress,
+                swappedFromAddress = (_destinationSwapStatus.value as? DestinationSwapStatus.AutoSwapped)?.originalAddress
+                    ?: (_destinationSwapStatus.value as? DestinationSwapStatus.KeptOriginal)?.originalAddress
+                        ?.takeIf { keptUsedAddress == null },
+                fromBip21Request = singleFromBip21Request ||
+                    (_destinationSwapStatus.value as? DestinationSwapStatus.AutoSwapped)?.fromBip21Request == true,
             )
             SendDraft(
                 sourceCollectionId = sourceCollectionId,
@@ -3370,6 +4428,7 @@ class SendViewModel : ViewModel() {
         pendingBatchOwnOldAddresses.clear()
         _draftRestoreChanges.value = emptyList()
         _reusedAddress.value = null
+        _destinationSwapStatus.value = DestinationSwapStatus.Unchanged
         _autoSwapAdvisory.value = null
         clearOwnFreshness()
 
@@ -3418,6 +4477,17 @@ class SendViewModel : ViewModel() {
                     sameCollectionAsFrom = (fromId != null && fromId == p.ownTarget?.collectionId),
                     keptUsedAddress = p.keptUsedAddress,
                     keptViaReentry = p.keptViaReentry,
+                    fromBip21Request = p.fromBip21Request,
+                    restoredSwapOrigin = p.swappedFromAddress?.takeIf { p.keptUsedAddress == null }?.let { origin ->
+                        BatchRowSwapInfo(
+                            originalAddress = origin,
+                            originalIndex = null,
+                            originalCollectionId = p.ownTarget?.collectionId,
+                            originalCollectionName = p.ownTarget?.collectionName,
+                            reason = BatchSwapReason.RESTORED_TAKEN,
+                            fromBip21Request = p.fromBip21Request,
+                        )
+                    },
                 )
             }
             _batchState.value = BatchSendState(
@@ -3467,7 +4537,19 @@ class SendViewModel : ViewModel() {
                 val pub = col?.pubs?.firstOrNull { it.pubKey == ownTarget.pubKey }
                 if (pub != null) {
                     pendingSingleOwnOldAddress = ownTarget.lastAddress?.takeIf { it.isNotBlank() }
-                    setOwnDestination(ownTarget.collectionId, pub)
+                    pendingSingleSwapOrigin = payment.swappedFromAddress
+                    pendingSingleFromBip21 = payment.fromBip21Request
+                    if (pub.type == AddressTypes.ADDRESS || !isPlainAccount(accountNumberOf(pub.pubKey))) {
+                        // Check the saved account against its collection before
+                        // restoring: Whirlpool and watched addresses never supply
+                        // a fresh address.
+                        pendingSingleOwnOldAddress = pendingSingleOwnOldAddress
+                            ?: payment.address.takeIf { it.isNotBlank() }
+                        val deposit = depositForOwnDestination(col, pub)
+                        startRedirectedOwnWalk(ownTarget.collectionId, pub, col, deposit)
+                    } else {
+                        setOwnDestination(ownTarget.collectionId, pub)
+                    }
                 } else {
                     setDestinationAddress(payment.address)
                 }
@@ -3511,6 +4593,7 @@ class SendViewModel : ViewModel() {
         psbtExportedOrShared = false
         destinationLabelDraft = null
         _reusedAddress.value = null
+        _destinationSwapStatus.value = DestinationSwapStatus.Unchanged
         _autoSwapAdvisory.value = null
         clearOwnFreshness()
 
@@ -3566,9 +4649,7 @@ class SendViewModel : ViewModel() {
         if (summary.postmixRefusedRowIds.isNotEmpty()) {
             return block(SpendBlocker.BATCH_POSTMIX_UNSUPPORTED)
         }
-        if (summary.duplicateExternalGroups.isNotEmpty() || summary.duplicateOwnGroups.isNotEmpty()) {
-            return block(SpendBlocker.BATCH_DUPLICATE_DESTINATION)
-        }
+        // Duplicate destinations warn and offer optional merge; they do not block Compose.
         if (summary.hasBlockingIssue) {
             return block(SpendBlocker.BATCH_INCOMPLETE)
         }
@@ -3727,6 +4808,10 @@ class SendViewModel : ViewModel() {
         /** #722: every payment address of a reviewed batch, captured with its bytes. */
         val batchPaymentAddresses: List<String>? = null,
     ) {
+        /** Late reuse findings change only the advisory attached to these frozen bytes. */
+        var lateSwap: DestinationSwapStatus.AutoSwapped? = null
+        var lateOffer: ReviewedOffer? = null
+        val lateBatch = LinkedHashMap<Long, LateBatchSwap>()
         /** #722: per-payment compose ordinals and labels for the shuffled review diagram. */
         var batchPayments: List<BatchPaymentDiagramInfo>? = null
         /** #722: exact small-change amount folded into the miner fee after explicit opt-in. */

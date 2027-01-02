@@ -43,23 +43,27 @@ public class SendFactory	{
     }
 
     public Transaction makeTransaction(final int accountIdx, final List<MyTransactionOutPoint> unspent, final HashMap<String, BigInteger> receivers) throws Exception {
-        return makeTransaction(accountIdx, receivers, unspent);
+        return makeTransaction(accountIdx, unspent, new ArrayList<Map.Entry<String, BigInteger>>(receivers.entrySet()));
+    }
+
+    public Transaction makeTransaction(final int accountIdx, final List<MyTransactionOutPoint> unspent, final List<Map.Entry<String, BigInteger>> receivers) throws Exception {
+        return makeTransactionEntries(accountIdx, receivers, unspent);
     }
 
     /*
     Used by spends
      */
-    private Transaction makeTransaction(int accountIdx, HashMap<String, BigInteger> receivers, List<MyTransactionOutPoint> unspent) throws Exception {
+    private Transaction makeTransactionEntries(int accountIdx, List<Map.Entry<String, BigInteger>> receivers, List<MyTransactionOutPoint> unspent) throws Exception {
 
         BigInteger amount = BigInteger.ZERO;
-        for (Map.Entry<String, BigInteger> mapEntry : receivers.entrySet()) {
+        for (Map.Entry<String, BigInteger> mapEntry : receivers) {
             amount = amount.add(mapEntry.getValue());
         }
 
         List<TransactionOutput> outputs = new ArrayList<TransactionOutput>();
         Transaction tx = new Transaction(SentinelState.Companion.getNetworkParam());
 
-        for (Map.Entry<String, BigInteger> mapEntry : receivers.entrySet()) {
+        for (Map.Entry<String, BigInteger> mapEntry : receivers) {
             String toAddress = mapEntry.getKey();
             BigInteger value = mapEntry.getValue();
             boolean bip47OpReturn = FormatsUtilGeneric.getInstance().isValidBIP47OpReturn(toAddress);

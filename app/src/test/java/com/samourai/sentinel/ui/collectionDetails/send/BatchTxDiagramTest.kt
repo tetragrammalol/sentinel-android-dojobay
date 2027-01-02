@@ -80,6 +80,27 @@ class BatchTxDiagramTest {
     }
 
     @Test
+    fun shuffledPaymentsToTheSameAddressKeepTheirOwnLabelsByAmount() {
+        val diagram = diagramFor(
+            inputs = listOf(TxDiagramInput("a".repeat(64) + ":0", 100_000L)),
+            outputs = listOf(out(addr1, 60_000L), out(addr1, 30_000L)),
+            destinationAddress = addr1,
+            params = params,
+            coinLabels = emptyMap(),
+            addressLabels = emptyMap(),
+            batchPayments = listOf(
+                BatchPaymentDiagramInfo(ordinal = 1, address = addr1, label = "Demo rent", amountSats = 30_000L),
+                BatchPaymentDiagramInfo(ordinal = 2, address = addr1, label = "Demo savings", amountSats = 60_000L),
+            ),
+        )
+        val rows = diagram.rows.filter { it.kind == TxDiagramRow.Kind.DESTINATION }
+        assertEquals(listOf(2, 1), rows.map { it.ordinal })
+        assertEquals(listOf("Demo savings", "Demo rent"), rows.map { it.label })
+        assertEquals(listOf(60_000L, 30_000L), rows.map { it.sats })
+        assertEquals(90_000L, diagram.paymentSats)
+        assertEquals(10_000L, diagram.feeSats)
+    }
+    @Test
     fun tenBatchOutputsAreAllDrawnIndividuallyAsDestinations() {
         val inputs = listOf(TxDiagramInput("b".repeat(64) + ":0", 500_000L))
         // Generate 10 distinct mainnet P2WPKH addresses deterministically

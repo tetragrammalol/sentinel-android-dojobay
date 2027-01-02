@@ -61,4 +61,7 @@ internal object OwnAddressReservations {
         }
         return result
     }
+    /** Serialize checking and publishing fresh addresses across Send screens. */
+    inline fun <T> commit(action: () -> T): T = synchronized(this) { action() }
+
 }

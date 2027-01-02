@@ -422,7 +422,7 @@ class TransactionComposer {
                     "A Postmix batch cannot pay a legacy (1...) or nested SegWit (3...) address"
                 )
             }
-            val changeAddressForFee = getNextChangeAddress(accountIdx1, changeTypeForPayments(payments))
+            val changeAddressForFee = getNextNonCollidingChangeAddress(accountIdx1, changeTypeForPayments(payments), paymentScripts)
             val changeScriptForFee = changeAddressForFee?.takeIf { it.isNotEmpty() }
                 ?.let { outputScriptFor(it) }
             fun feeForOutputs(types: Triple<Int, Int, Int>, withChange: Boolean): Long =
@@ -684,33 +684,32 @@ class TransactionComposer {
             if (payments.any { sameOutputScript(changeAddress, it.address) }) {
                 throw ChangeIsDestinationException()
             }
-            // #722: one entry per payment. Duplicate scripts were refused
-            // above, so no two payments share an address key, and the
-            // change key differs from all of them.
+            // Allow duplicate destination addresses as separate outputs (protocol-valid).
+            // Keep receivers populated for any legacy readers, while passing an ordered
+            // entry list to SendFactory so duplicate addresses never overwrite each other.
+            val receiverEntries = ArrayList<Map.Entry<String, BigInteger>>(payments.size + 1)
             for ((i, payment) in payments.withIndex()) {
-                receivers[payment.address] = BigInteger.valueOf(sentAmounts[i])
+                val amt = BigInteger.valueOf(sentAmounts[i])
+                receivers[payment.address] = amt
+                if (sentAmounts[i] > 0L) {
+                    receiverEntries.add(java.util.AbstractMap.SimpleImmutableEntry(payment.address, amt))
+                }
             }
-            receivers[changeAddress] = BigInteger.valueOf(change)
-
+            if (change > 0L) {
+                val changeAmt = BigInteger.valueOf(change)
+                receivers[changeAddress] = changeAmt
+                receiverEntries.add(java.util.AbstractMap.SimpleImmutableEntry(changeAddress, changeAmt))
+            }
 
             val outPoints: ArrayList<MyTransactionOutPoint> = ArrayList()
-
 
             for (u in selectedUtxos) {
                 outPoints.addAll(u.outpoints)
             }
 
-            val iterator = receivers.iterator()
-            while (iterator.hasNext()) {
-                val receiver = iterator.next()
-                if (receiver.value.toLong() == 0L) {
-                    iterator.remove()
-                }
-            }
-
             val transaction = try {
                 SendFactory.getInstance()
-                    .makeTransaction(accountIdx1.toInt(), outPoints, receivers)
+                    .makeTransaction(accountIdx1.toInt(), outPoints, receiverEntries)
             } catch (e: CancellationException) {
                 // A cancelled compose is not an "Unable to create tx".
                 throw e
@@ -1099,9 +1098,39 @@ class TransactionComposer {
     private fun changeTypeForPayments(payments: List<Payment>): String =
         changeTypeForPayments(payments.map { it.address })
 
-    private fun getNextChangeAddress(accountIdx: Long = 0L, toAddrType: String = ""): String? {
+    private fun getNextNonCollidingChangeAddress(
+        accountIdx: Long = 0L,
+        toAddrType: String = "",
+        paymentScripts: List<ByteArray>,
+    ): String? {
+        val pubKey = this.selectPubKeyModel[0] ?: return null
+        if (pubKey.type == AddressTypes.ADDRESS) {
+            return getNextChangeAddress(accountIdx, toAddrType, 0)
+        }
+        val baseIndex = pubKey.change_index
+        for (offset in 0 until 100) {
+            val candidate = getNextChangeAddress(accountIdx, toAddrType, offset)
+                ?.takeIf { it.isNotEmpty() } ?: return null
+            val candidateScript = try {
+                outputScriptFor(candidate)
+            } catch (_: Exception) {
+                return candidate
+            }
+            if (paymentScripts.none { it.contentEquals(candidateScript) }) {
+                return candidate
+            }
+        }
+        // Fallback to the base index so the existing ChangeIsDestinationException guard fires.
+        return getNextChangeAddress(accountIdx, toAddrType, 0)
+    }
+
+    private fun getNextChangeAddress(
+        accountIdx: Long = 0L,
+        toAddrType: String = "",
+        indexOffset: Int = 0,
+    ): String? {
         val pubKey = this.selectPubKeyModel[0];
-        changeIndex = pubKey?.change_index!!
+        changeIndex = pubKey?.change_index!! + indexOffset
         val account = getAccount()
 
         return when (this.selectPubKeyModel[0]?.type) {
@@ -1260,16 +1289,33 @@ class TransactionComposer {
             }
             outputSum += value
             val script = out.scriptBytes
-            val index = paymentScripts.indexOfFirst { it.contentEquals(script) }
-            if (index >= 0) {
-                if (seen[index]) refuse("A payment output appears twice")
-                seen[index] = true
-                if (index == maxIndex) {
-                    maxValue = value
-                } else if (value != requestedPayments[index]) {
-                    refuse("A payment output does not match the amount to send")
+            // Match unseen fixed payments by (script, exact amount) first so duplicate
+            // destination addresses with distinct or identical amounts are accounted for 1-to-1.
+            val fixedMatch = paymentScripts.indices.firstOrNull { idx ->
+                !seen[idx] && idx != maxIndex &&
+                    paymentScripts[idx].contentEquals(script) &&
+                    requestedPayments[idx] == value
+            }
+            val maxMatch = if (fixedMatch == null && maxIndex >= 0 && !seen[maxIndex] &&
+                paymentScripts[maxIndex].contentEquals(script)
+            ) maxIndex else null
+            val mismatchedPayment = if (fixedMatch == null && maxMatch == null) {
+                paymentScripts.indices.firstOrNull { idx ->
+                    !seen[idx] && idx != maxIndex && paymentScripts[idx].contentEquals(script)
                 }
+            } else null
+
+            if (fixedMatch != null) {
+                seen[fixedMatch] = true
                 paymentSum += value
+            } else if (maxMatch != null) {
+                seen[maxMatch] = true
+                maxValue = value
+                paymentSum += value
+            } else if (mismatchedPayment != null) {
+                refuse("A payment output does not match the amount to send")
+            } else if (paymentScripts.any { it.contentEquals(script) }) {
+                refuse("A payment output appears twice")
             } else if (script.contentEquals(changeScript)) {
                 changeOutputs++
                 if (changeOutputs > 1) refuse("The change output appears twice")
@@ -1481,13 +1527,7 @@ class TransactionComposer {
             if (fixedTotal > MAX_MONEY_SATS) {
                 throw ComposeException("Total payment is too large")
             }
-            for (i in paymentScripts.indices) {
-                for (j in i + 1 until paymentScripts.size) {
-                    if (paymentScripts[i].contentEquals(paymentScripts[j])) {
-                        throw DuplicateDestinationException()
-                    }
-                }
-            }
+            // Duplicate destination scripts are protocol-valid and allowed as separate outputs.
         }
 
         /**

@@ -142,6 +142,7 @@ internal data class BatchPaymentDiagramInfo(
     val address: String,
     val label: String? = null,
     val isMax: Boolean = false,
+    val amountSats: Long? = null,
 )
 
 internal fun diagramFor(
@@ -191,7 +192,15 @@ internal fun diagramFor(
         .toMutableList()
     outputs.forEach { output ->
         val batchIndex = if (batchInfoList != null) {
-            remainingPayments.indexOfFirst { it.second.contentEquals(output.script) }
+            val exact = remainingPayments.indexOfFirst {
+                it.second.contentEquals(output.script) && it.first.amountSats == output.sats
+            }
+            if (exact >= 0) exact else {
+                val max = remainingPayments.indexOfFirst {
+                    it.second.contentEquals(output.script) && it.first.isMax
+                }
+                if (max >= 0) max else remainingPayments.indexOfFirst { it.second.contentEquals(output.script) }
+            }
         } else {
             -1
         }

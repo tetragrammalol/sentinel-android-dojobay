@@ -200,6 +200,12 @@ class MultiOutputComposeTest {
                 assertEquals(name, "refused ComposeException: Payment 1 is dust", actual)
                 continue
             }
+            if (name == "change is the destination") {
+                // Paying the wallet's current change address now advances change to the next index instead of refusing.
+                assertEquals(name, "refused ChangeIsDestinationException: Change address is the destination", golden[name])
+                assertTrue(name, actual.startsWith("in="))
+                continue
+            }
             if (name == "more than the coins hold") {
                 // The reason text only: a total the coins cannot cover used
                 // to say "Change is dust 2". It now says "Not enough funds".
@@ -653,23 +659,46 @@ class MultiOutputComposeTest {
     }
 
     @Test
-    fun theSameDestinationTwiceIsRefused() {
+    fun theSameDestinationTwiceProducesSeparateOutputs() {
         val pool = listOf(wallet.funded(1_000_000L, 0))
-        val refused = "refused DuplicateDestinationException: Two payments go to the same destination"
-        assertEquals(refused, batch(listOf(pay(P2WPKH, 50_000L), pay(P2WPKH, 60_000L)), pool))
-        // the same script in another casing is the same destination
-        assertEquals(refused, batch(listOf(pay(P2TR, 50_000L), pay(P2TR.uppercase(), 60_000L)), pool))
-        // a spend-all to a destination already paid
-        assertEquals(refused, batch(listOf(pay(P2SH, 50_000L), payRest(P2SH)), pool))
+        val two = composeBatch(composer(), listOf(pay(P2WPKH, 50_000L), pay(P2WPKH, 60_000L)), pool)
+        assertEquals(3, two.tx.outputs.size) // 2 separate payments + change
+        assertEquals(listOf(50_000L, 60_000L), two.tx.outputs.filter { it.scriptBytes.contentEquals(scriptOf(P2WPKH)) }.map { it.value.value }.sorted())
+
+        // The same script in another casing produces two separate outputs.
+        val mixedCase = composeBatch(composer(), listOf(pay(P2TR, 50_000L), pay(P2TR.uppercase(), 60_000L)), pool)
+        assertEquals(3, mixedCase.tx.outputs.size)
+
+        // A spend-all to a destination already paid produces two separate outputs and no change.
+        val withMax = composeBatch(composer(), listOf(pay(P2SH, 50_000L), payRest(P2SH)), pool)
+        assertEquals(2, withMax.tx.outputs.size)
+        assertTrue(withMax.tx.outputs.all { it.scriptBytes.contentEquals(scriptOf(P2SH)) })
     }
 
     @Test
-    fun changeEqualToAnyDestinationIsRefused() {
+    fun theSameDestinationTwiceWithTheSameAmountProducesSeparateOutputs() {
+        val payments = listOf(pay(P2WPKH, 50_000L), pay(P2WPKH, 50_000L))
+        val composer = composer()
+        val two = composeBatch(composer, payments, listOf(wallet.funded(1_000_000L, 0)))
+        assertEquals(3, two.tx.outputs.size) // two identical payments + change
+        assertEquals(
+            listOf(50_000L, 50_000L),
+            two.tx.outputs.filter { it.scriptBytes.contentEquals(scriptOf(P2WPKH)) }.map { it.value.value },
+        )
+        assertEquals(100_000L, composer.getComposedAmountSats())
+        assertEquals(payments, composer.getComposedPayments())
+        assertEquals(1_000_000L, two.tx.outputs.sumOf { it.value.value } + two.fee)
+    }
+
+    @Test
+    fun changeEqualToAnyDestinationAdvancesChangeAddress() {
         val pool = listOf(wallet.funded(1_000_000L, 0))
-        val refused = "refused ChangeIsDestinationException: Change address is the destination"
-        assertEquals(refused, batch(listOf(pay(P2WPKH, 50_000L), pay(wallet.changeAddress, 60_000L)), pool))
-        assertEquals(refused, batch(listOf(pay(wallet.changeAddress.uppercase(), 50_000L), pay(P2TR, 60_000L)), pool))
-        assertEquals(refused, batch(listOf(pay(P2TR, 60_000L), payRest(wallet.changeAddress)), pool))
+        val a = composeBatch(composer(), listOf(pay(P2WPKH, 50_000L), pay(wallet.changeAddress, 60_000L)), pool)
+        assertEquals(3, a.tx.outputs.size)
+        val b = composeBatch(composer(), listOf(pay(wallet.changeAddress.uppercase(), 50_000L), pay(P2TR, 60_000L)), pool)
+        assertEquals(3, b.tx.outputs.size)
+        val c = composeBatch(composer(), listOf(pay(P2TR, 60_000L), payRest(wallet.changeAddress)), pool)
+        assertEquals(2, c.tx.outputs.size)
     }
 
     @Test
@@ -1055,15 +1084,16 @@ class MultiOutputComposeTest {
     }
 
     @Test
-    fun aPaymentToOurOwnChangeAddressIsRefusedRatherThanMarkedChange() {
+    fun aPaymentToOurOwnChangeAddressAdvancesChangeIndexRatherThanMarkingPaymentAsChange() {
         val params = SentinelState.getNetworkParam()!!
         val hd = HD_Account(params, wallet.zpub, "", 0)
-        val ownChange = SegwitAddress(hd.getChain(1).getAddressAt(CHANGE_INDEX).ecKey.pubKey, params).bech32AsString
+        val ownChange0 = SegwitAddress(hd.getChain(1).getAddressAt(CHANGE_INDEX).ecKey.pubKey, params).bech32AsString
+        val ownChange1 = SegwitAddress(hd.getChain(1).getAddressAt(CHANGE_INDEX + 1).ecKey.pubKey, params).bech32AsString
         val pool = listOf(wallet.funded(1_000_000L, 0))
-        assertEquals(
-            "refused ChangeIsDestinationException: Change address is the destination",
-            batch(listOf(pay(P2TR, 30_000L), pay(ownChange, 40_000L)), pool)
-        )
+        val res = composeBatch(composer(), listOf(pay(P2TR, 30_000L), pay(ownChange0, 40_000L)), pool)
+        assertEquals(3, res.tx.outputs.size)
+        val changeOut = res.tx.outputs.single { it.scriptBytes.contentEquals(scriptOf(ownChange1)) }
+        assertEquals(1_000_000L - 70_000L - res.fee, changeOut.value.value)
     }
 
     @Test
@@ -1766,7 +1796,6 @@ class MultiOutputComposeTest {
         )
         val failures = listOf(
             Failure("empty list", emptyList()),
-            Failure("duplicate destination", listOf(pay(P2WPKH, 10_000L), pay(P2WPKH, 20_000L))),
             Failure("dust", listOf(pay(P2WPKH, 300L))),
             Failure("insufficient funds", listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)), coin = 60_000L),
             Failure("too many outputs", (1..11).map { pay(wallet.receiveAddress(it + 10), 10_000L) }),

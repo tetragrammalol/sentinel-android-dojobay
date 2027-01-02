@@ -53,12 +53,13 @@ class TransactionsViewModel(application: Application) : AndroidViewModel(applica
 
 
     private fun getFiatBalance(balance: Long?, rate: ExchangeRateRepository.Rate?): String {
+        if (rate != null && rate.rate <= 0L) return ""
         if (rate != null) {
             balance?.let {
                 return try {
                     val fiatRate = MonetaryUtil.getInstance().getFiatFormat(prefsUtil.selectedCurrency)
                             .format((balance/1e8) * rate.rate)
-                    "$fiatRate ${rate.currency}"
+                    com.samourai.sentinel.data.hatafuri.HatafuriFiat.format("$fiatRate ${rate.currency}", prefsUtil)
                 } catch (e: Exception) {
                     "00.00 ${rate.currency}"
                 }

@@ -62,7 +62,21 @@ val PREFS_OMITTED_FROM_BACKUP = setOf(
     "dojoBayPinnedCode",
     "dojoReportedVersion",
     "hideAsTasks",
+    "priceSourceFallbackPending",
+    // #921: the Hatafuri address is kept in the encrypted backup.
+    // Cached prices and status stay on the device.
+    "hatafuriRestoreFallbackPending",
+    "hatafuriPendingReadings",
+    "hatafuriAdvisoryReference",
+    "lastKnownUsdPrice",
+    "hatafuriPrice",
+    "hatafuriDataTime",
+    "hatafuriLastFetchFailed",
+    "hatafuriBlockHash",
+    "hatafuriHeight",
 )
+private val PRICE_CONTEXT_KEYS = setOf("exchangeSelection", "selectedCurrency", "hatafuriOnion")
+
 const val XPUB = "xpub"
 const val SCRAMBLE_PIN = "scramblePin"
 const val HAPTIC_PIN = "hapticPin"
@@ -116,6 +130,27 @@ class PrefsUtil(context: Context) : Preferences(context, "${context.packageName}
             dojoTokens().accessToken = value.orEmpty()
         }
     var exchangeSelection by stringPref(defaultValue = "coingecko.com")
+    // #920: pending one-time note; stays on this device.
+    var priceSourceFallbackPending by booleanPref(defaultValue = false)
+    // #921: normalized base URL of the user's own Hatafuri, stored apart
+    // from Dojo pairing data. Included in encrypted backups; cleared by clearAll().
+    var hatafuriOnion by stringPref(defaultValue = "")
+    // #921: last good Hatafuri price (whole USD), the time of the block
+    // it describes, and whether the latest fetch failed or was not fresh.
+    var hatafuriPrice by longPref(defaultValue = 0L)
+    var hatafuriDataTime by longPref(defaultValue = 0L)
+    var hatafuriLastFetchFailed by booleanPref(defaultValue = false)
+    // #921: identifies the block of the last good Hatafuri reading.
+    var hatafuriBlockHash by stringPref(defaultValue = "")
+    // #921: height of the last good Hatafuri reading; -1 when unknown.
+    var hatafuriHeight by longPref(defaultValue = -1L)
+    // #921: local recovery, advisory and restore state.
+    var hatafuriPendingReadings by stringPref(defaultValue = "")
+    var hatafuriAdvisoryReference by longPref(defaultValue = 0L)
+    var hatafuriRestoreFallbackPending by booleanPref(defaultValue = false)
+    // Last accepted USD price from any source, kept for the local comparison
+    // with the first Hatafuri price, even after Settings clears exchangeRate.
+    var lastKnownUsdPrice by longPref(defaultValue = 0L)
     var exchangeRate by longPref(defaultValue = 1L)
     var selectedCurrency by stringPref(defaultValue = "USD")
     var refreshToken: String?
@@ -232,8 +267,12 @@ class PrefsUtil(context: Context) : Preferences(context, "${context.packageName}
 
     /** Wipes preferences and the sealed Dojo tokens (unpair, erase wallet). */
     override fun clearAll() {
-        super.clearAll()
-        DojoTokenStore.forContext(appContext).clear()
+        synchronized(com.samourai.sentinel.data.hatafuri.PriceState.lock) {
+            com.samourai.sentinel.data.hatafuri.PriceState.invalidate()
+            super.clearAll()
+            DojoTokenStore.forContext(appContext).clear()
+            com.samourai.sentinel.data.hatafuri.HatafuriResponseCache.clear()
+        }
     }
 
     /**
@@ -311,9 +350,24 @@ class PrefsUtil(context: Context) : Preferences(context, "${context.packageName}
     /**
      * Imports JSON payload and writes to the fields using reflection
      */
-    fun import(payload: JSONObject): JSONObject {
+    fun import(payload: JSONObject): JSONObject =
+        synchronized(com.samourai.sentinel.data.hatafuri.PriceState.lock) {
+            val state = com.samourai.sentinel.data.hatafuri.PriceState
+            val priceRestore = payload.has("exchangeSelection") || payload.has("hatafuriOnion")
+            if (priceRestore) {
+                state.rememberCurrent(this)
+                state.invalidate()
+            }
+            try {
+                importValues(payload, priceRestore)
+            } finally {
+                if (priceRestore) state.invalidate()
+            }
+        }
+
+    private fun importValues(payload: JSONObject, priceRestore: Boolean): JSONObject {
         val clazz = this.javaClass.kotlin
-        val skip = PREFS_OMITTED_FROM_BACKUP + setOf("apiEndPoint", "apiEndPointTor")
+        val skip = PREFS_OMITTED_FROM_BACKUP + setOf("apiEndPoint", "apiEndPointTor", "hatafuriOnion")
         importRejectedCustomExplorer = false
         payload.keys().forEach { key ->
             clazz.declaredMemberProperties.forEach {
@@ -333,7 +387,39 @@ class PrefsUtil(context: Context) : Preferences(context, "${context.packageName}
             customExplorerUrl = scrubbed.customUrl.orEmpty()
             scrubbed.selection?.let { selectedExplorer = it }
         }
+        if (priceRestore) restoreHatafuriAddress(payload)
         return payload
+    }
+
+    private fun restoreHatafuriAddress(payload: JSONObject) {
+        val state = com.samourai.sentinel.data.hatafuri.PriceState
+        val restored = com.samourai.sentinel.data.hatafuri.HatafuriOnion.validate(
+            payload.opt("hatafuriOnion") as? String
+        )
+        val selectsHatafuri = payload.opt("exchangeSelection") == "hatafuri"
+        if (restored is com.samourai.sentinel.data.hatafuri.HatafuriOnion.Result.Valid) {
+            hatafuriOnion = restored.baseUrl
+        } else if (selectsHatafuri) {
+            // An older backup, or an invalid address: never leave Hatafuri
+            // selected without an address, and never switch silently.
+            state.rememberCurrent(this)
+            hatafuriOnion = ""
+            exchangeSelection = "coingecko.com"
+            state.clearDisplayed(this)
+            hatafuriRestoreFallbackPending = true
+            com.samourai.sentinel.ui.PriceSourceFallbackNotice.notifyPending()
+            return
+        }
+        if (selectsHatafuri) {
+            // The previous cached price may belong to another service or source.
+            state.rememberCurrent(this)
+            val cached = hatafuriPrice ?: 0L
+            if (cached > 1L && selectedCurrency == "USD") {
+                exchangeRate = cached
+            } else {
+                state.clearDisplayed(this)
+            }
+        }
     }
 
 }
@@ -416,9 +502,24 @@ abstract class Preferences(private var context: Context, private val name: Strin
                 }
 
         override fun setValue(thisRef: Any?, property: KProperty<*>, value: T?) {
+            val key = prefKey ?: property.name
+            val owner = this@Preferences
+            if (owner is PrefsUtil && key in PRICE_CONTEXT_KEYS) {
+                synchronized(com.samourai.sentinel.data.hatafuri.PriceState.lock) {
+                    val old = getValue(thisRef, property)
+                    if (old != value) {
+                        com.samourai.sentinel.data.hatafuri.PriceState.beforeChange(owner, key)
+                    }
+                    writeValue(property, key, value)
+                }
+            } else {
+                writeValue(property, key, value)
+            }
+        }
+
+        private fun writeValue(property: KProperty<*>, key: String, value: T?) {
             listeners.forEach { it.onSharedPrefChanged(property) }
             val editor = prefs.edit()
-            val key = prefKey ?: property.name
             when (type) {
                 StorableType.String -> editor.putString(key, value as String?)
                 StorableType.Int -> editor.putInt(key, value as Int)

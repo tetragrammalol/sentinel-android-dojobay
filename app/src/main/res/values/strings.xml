@@ -984,4 +984,39 @@
     <string name="receive_browser_options">Address options</string>
     <string name="receive_browser_copy">Copy address</string>
     <string name="receive_browser_share">Share address</string>
+    <string name="price_source_fallback_notice" translatable="false">Your saved price source is no longer available. Sentinel now uses CoinGecko. You can choose another source in Settings.</string>
+
+    <!-- #921: Hatafuri price source -->
+    <string name="hatafuri_address_not_set" translatable="false">Not set. Paste or scan your Hatafuri onion address.</string>
+    <string name="hatafuri_address_title" translatable="false">Hatafuri address</string>
+    <string name="hatafuri_address_save" translatable="false">Save</string>
+    <string name="hatafuri_address_hint" translatable="false">Onion address of your Hatafuri</string>
+    <string name="hatafuri_address_paste" translatable="false">Paste or type the address</string>
+    <string name="hatafuri_address_scan" translatable="false">Scan a QR code</string>
+    <string name="hatafuri_address_invalid" translatable="false">Enter a valid v3 onion address for your Hatafuri.</string>
+    <string name="hatafuri_usd_only_title" translatable="false">Hatafuri uses USD only</string>
+    <string name="hatafuri_usd_only_message" translatable="false">Hatafuri provides USD prices only. To use another currency, choose a different exchange first. To use Hatafuri, set the currency to USD first. Nothing was changed.</string>
+    <string name="price_source_coingecko" translatable="false">coingecko.com</string>
+    <string name="price_source_cryptocompare" translatable="false">cryptocompare.com</string>
+    <string name="price_source_cexio" translatable="false">cex.io</string>
+    <string name="price_source_hatafuri" translatable="false">Hatafuri (on-chain, USD)</string>
+    <string name="price_may_be_out_of_date" translatable="false">Price may be out of date</string>
+    <string name="hatafuri_about_title" translatable="false">About Hatafuri</string>
+    <string name="hatafuri_about" translatable="false">24-hour smoothed indicative USD price. Needs a mainnet, unpruned node.</string>
+    <string name="hatafuri_about_testnet" translatable="false">Hatafuri is available on mainnet only and needs an unpruned node. It provides a 24-hour smoothed indicative USD price.</string>
+    <string name="price_hatafuri_mainnet_only" translatable="false">Hatafuri is available on mainnet only</string>
+    <string name="price_source_hatafuri_testnet" translatable="false">Hatafuri (mainnet only)</string>
+    <string name="hatafuri_status_title" translatable="false">Last Hatafuri reading</string>
+    <string name="hatafuri_status_reading" translatable="false">Block %1$s · %2$s</string>
+    <string name="hatafuri_status_age_only" translatable="false">Last reading %1$s</string>
+    <string name="hatafuri_status_out_of_date" translatable="false">%1$s · %2$s</string>
+    <string name="hatafuri_status_none" translatable="false">No Hatafuri price yet</string>
+    <string name="hatafuri_age_now" translatable="false">just now</string>
+    <string name="hatafuri_age_minutes" translatable="false">%1$d min ago</string>
+    <string name="hatafuri_age_hours" translatable="false">%1$d h ago</string>
+    <string name="hatafuri_age_days" translatable="false">%1$d d ago</string>
+    <string name="price_hatafuri_usd_only" translatable="false">Hatafuri provides USD prices only</string>
+    <string name="hatafuri_restore_missing_address" translatable="false">The restored backup has no valid Hatafuri address. Sentinel now uses CoinGecko. To use Hatafuri, enter its address in Settings.</string>
+    <string name="price_hatafuri_different" translatable="false">The first Hatafuri price differs by more than 30% from the previous price saved on this device</string>
+    <string name="price_hatafuri_different_out_of_date" translatable="false">Price may be out of date. The first Hatafuri price differs by more than 30% from the previous price saved on this device</string>
 </resources>

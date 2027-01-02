@@ -807,6 +807,46 @@ open class ApiService {
     }
 
 
+    /**
+     * #921: Hatafuri is reached directly over Tor at the address the user
+     * saved for it. This client does not read the Dojo endpoint, carries
+     * no Dojo credentials, and does not replace the shared client.
+     */
+    internal suspend fun hatafuriRequest(request: Request): Response {
+        if (!SentinelTorManager.isTorReady()) throw ApiNotConfigured()
+        val url = request.url
+        if (url.scheme != "http" || url.port != 80 ||
+            com.samourai.sentinel.data.hatafuri.HatafuriOnion.validate("http://" + url.host)
+                !is com.samourai.sentinel.data.hatafuri.HatafuriOnion.Result.Valid
+        ) throw java.io.IOException("Invalid Hatafuri address")
+        val http = buildClient(
+            excludeApiKey = true,
+            url = "http://" + url.host,
+            apiService = null,
+            authToken = null,
+            excludeAuthenticator = true,
+        ).newBuilder()
+            .cache(null)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addNetworkInterceptor { chain ->
+                val original = chain.request()
+                chain.proceed(
+                    original.newBuilder()
+                        .removeHeader("Cache-Control")
+                        .removeHeader("Pragma")
+                        .build()
+                )
+            }
+            .build()
+        beforeNewCall?.invoke(http, request)
+        val response = notifyWhenClosed(
+            http.newCall(request).await(maxBodyBytes = SafeJson.SMALL_BODY_MAX_BYTES)
+        )
+        afterCall?.invoke(response)
+        return response
+    }
+
     public fun getAPIUrl(): String? {
         return if (SentinelState.isTorRequired()) {
             if (prefsUtil.apiEndPointTor == null) {

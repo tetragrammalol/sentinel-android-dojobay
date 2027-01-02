@@ -147,7 +147,15 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
         }
         onAdmittedResume()
         LabelSaveWarnings.onResumed(this)
+        PriceSourceFallbackNotice.onResumed(this, prefsUtil) {
+            val koin = org.koin.core.context.GlobalContext.getOrNull()
+            koin?.getOrNull<com.samourai.sentinel.data.repository.ExchangeRateRepository>()
+                ?.reloadChanges()
+        }
     }
+
+    internal fun priceSourceNoticeLocked(): Boolean = hasShowingLockScreen()
+    internal fun priceSourceNoticePrefs(): com.samourai.sentinel.ui.utils.PrefsUtil = prefsUtil
 
     /** Resume work for subclasses. Never called while the session is expired. */
     protected open fun onAdmittedResume() {}
@@ -160,6 +168,7 @@ open class SentinelActivity : AppCompatActivity(), SwipeBackActivityBase {
      */
     override fun onPause() {
         LabelSaveWarnings.onPaused(this)
+        PriceSourceFallbackNotice.onPaused(this)
         if (resumedActivity?.get() === this) {
             resumedActivity = null
         }

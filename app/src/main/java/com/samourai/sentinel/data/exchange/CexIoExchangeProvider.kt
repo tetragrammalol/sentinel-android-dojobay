@@ -7,6 +7,7 @@ import okhttp3.Request
 import okhttp3.Response
 import org.koin.java.KoinJavaComponent.inject
 import timber.log.Timber
+import com.samourai.sentinel.data.hatafuri.PriceState
 import kotlin.coroutines.cancellation.CancellationException
 
 class CexIoExchangeProvider : ExchangeProviderImpl {
@@ -42,7 +43,7 @@ class CexIoExchangeProvider : ExchangeProviderImpl {
 
     override fun setRate(rate: Long) {
         this.rate = rate
-        prefsUtil.exchangeRate = rate
+        PriceState.record(prefsUtil, prefsUtil.selectedCurrency, rate)
     }
 
     override fun getKey(): String {
@@ -50,11 +51,17 @@ class CexIoExchangeProvider : ExchangeProviderImpl {
     }
 
     override suspend fun fetch() {
+        val tag = PriceState.tag(prefsUtil, getKey())
         try {
             val request = Request.Builder()
-                .url(endpoint + prefsUtil.selectedCurrency)
+                .url(endpoint + tag.currency)
                 .build()
-            val response = apiService.request(request)
+            val tagged = PriceState.Tagged(tag, apiService.request(request))
+            val response = tagged.value
+            if (!tagged.tag.isCurrent(prefsUtil)) {
+                response.close()
+                return
+            }
             if (response.isSuccessful) {
                 val body = response.body?.string()
                 body?.let { responseBody ->
@@ -66,7 +73,9 @@ class CexIoExchangeProvider : ExchangeProviderImpl {
                         }
                     }
                     avgPrice?.let {
-                        setRate(it)
+                        synchronized(PriceState.lock) {
+                            if (tagged.tag.isCurrent(prefsUtil)) setRate(it)
+                        }
                     }
                 }
             }

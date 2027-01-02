@@ -75,6 +75,29 @@
             app:title="Exchange"
             app:useSimpleSummaryProvider="true" />
 
+        <!-- #921: shown only while Hatafuri is the price source. -->
+        <Preference
+            app:key="hatafuriAddress"
+            app:persistent="false"
+            app:title="Hatafuri address"
+            app:summary="Not set"
+            app:isPreferenceVisible="false" />
+
+
+        <Preference
+            app:key="hatafuriAbout"
+            app:persistent="false"
+            app:selectable="false"
+            app:title="@string/hatafuri_about_title"
+            app:summary="@string/hatafuri_about"
+            app:isPreferenceVisible="false" />
+
+        <Preference
+            app:key="hatafuriStatus"
+            app:persistent="false"
+            app:selectable="false"
+            app:title="@string/hatafuri_status_title"
+            app:isPreferenceVisible="false" />
 
         <ListPreference
             app:key="selectedCurrency"

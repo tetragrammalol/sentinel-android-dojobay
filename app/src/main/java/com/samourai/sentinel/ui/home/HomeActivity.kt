@@ -31,6 +31,7 @@ import com.samourai.sentinel.R
 import com.samourai.sentinel.core.ConnectionIndicator
 import com.samourai.sentinel.core.SentinelState
 import com.samourai.sentinel.core.SyncState
+import com.samourai.sentinel.data.hatafuri.bindPriceNote
 import com.samourai.sentinel.ui.views.ConnectionIndicatorController
 import com.samourai.sentinel.databinding.ActivityHomeBinding
 import com.samourai.sentinel.service.DojoPushNotices
@@ -88,6 +89,7 @@ class HomeActivity : SentinelActivity() {
     private val liveUpdates: DojoLiveUpdatesController by inject(DojoLiveUpdatesController::class.java)
     private var liveUpdatesNoteJob: kotlinx.coroutines.Job? = null
     private val prefsUtil: PrefsUtil by inject(PrefsUtil::class.java)
+    private var priceNoteBinding: com.samourai.sentinel.data.hatafuri.PriceNoteBinding? = null
     private var torAutoSyncFired = false
     private lateinit var binding: ActivityHomeBinding
     private val model: HomeViewModel by viewModels()
@@ -253,6 +255,7 @@ class HomeActivity : SentinelActivity() {
         }
 
         model.getFiatBalance().observe(this) { applyBalanceDisplayMode() }
+        priceNoteBinding = binding.homePriceNote.bindPriceNote(this)
 
         binding.fab.setBackgroundResource(R.drawable.background_gradient);
         // The welcome text shares the area behind the floating New button.
@@ -560,12 +563,14 @@ class HomeActivity : SentinelActivity() {
         )
         if (balance == -1L) {
             paintFiat(showFiat)
+            priceNoteBinding?.refresh()
             renderFrozenCaption()
             return
         }
         if (balanceHiddenByStreetMode() || mode == BalanceDisplayMode.MASKED) {
             binding.homeBalanceBtc.text = BalanceDisplayFormatter.MASKED_TEXT
             paintFiat(false)
+            priceNoteBinding?.refresh()
             renderFrozenCaption()
             return
         }
@@ -575,6 +580,7 @@ class HomeActivity : SentinelActivity() {
             updateBalance(balance)
         }
         paintFiat(showFiat)
+        priceNoteBinding?.refresh()
         renderFrozenCaption()
     }
 

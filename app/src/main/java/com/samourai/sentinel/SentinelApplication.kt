@@ -268,6 +268,26 @@ class SentinelApplication : Application() {
                 },
             ),
         )
+        com.samourai.sentinel.data.hatafuri.HatafuriForeground.set(
+            lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        )
+        val rates by lazy {
+            org.koin.java.KoinJavaComponent.get<com.samourai.sentinel.data.repository.ExchangeRateRepository>(
+                com.samourai.sentinel.data.repository.ExchangeRateRepository::class.java
+            )
+        }
+        lifecycle.addObserver(
+            com.samourai.sentinel.data.hatafuri.HatafuriForegroundPoller(
+                prefs = prefsUtil,
+                lastAttempt = { rates.lastHatafuriAttempt() },
+                poll = { rates.pollHatafuri() },
+                cancel = {
+                    org.koin.core.context.GlobalContext.getOrNull()
+                        ?.getOrNull<com.samourai.sentinel.data.repository.ExchangeRateRepository>()
+                        ?.cancelHatafuriForBackground()
+                },
+            )
+        )
         registerIdleLock(lifecycle)
         // #917: polling while the socket keeps failing runs only in the foreground.
         lifecycle.addObserver(

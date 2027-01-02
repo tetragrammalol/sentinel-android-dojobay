@@ -279,7 +279,7 @@ class SettingsPinGateTest {
     fun `cleared PIN data with encrypted payloads keeps the export and erase gates`() {
         storePinInVault()
         SentinelCollectionStore().getCollectionStore().writeToFile("""{"collections":[]}""")
-        assertTrue(SentinelCollectionStore().getCollectionStore().file.readText().startsWith("sentinel-gcm-v1:"))
+        assertTrue(SentinelCollectionStore().getCollectionStore().file.readText().startsWith(com.samourai.sentinel.data.db.PayloadCipher.PREFIX))
         // The PIN data is cleared; the encrypted payload stays.
         prefs.pinKeyMaterial = ""
         prefs.pinHash = ""

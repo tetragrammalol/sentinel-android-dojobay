@@ -52,6 +52,7 @@ val PREFS_OMITTED_FROM_BACKUP = setOf(
     "pinHash",
     "pinEnabled",
     "pinKeyMaterial",
+    "pinKeyRotationPending",
     "pinAttemptState",
     "authorization",
     "refreshToken",
@@ -94,6 +95,9 @@ class PrefsUtil(context: Context) : Preferences(context, "${context.packageName}
     // Argon2id wrap of the payload data key. Empty until a PIN is set
     // with the current format (or an older install is migrated).
     var pinKeyMaterial by stringPref(defaultValue = "", commitWrite = true)
+    // #818: durable in-flight data-key rotation state. Cleared once every
+    // payload has been verified under the new key and the new wrap is promoted.
+    var pinKeyRotationPending by stringPref(defaultValue = "", commitWrite = true)
     var displaySecure by booleanPref(defaultValue = false)
     var scramblePin by booleanPref(defaultValue = false)
     var fiatDisabled by booleanPref(defaultValue = false)
@@ -269,7 +273,7 @@ class PrefsUtil(context: Context) : Preferences(context, "${context.packageName}
      * the Export and Erase gates stay, and unlock reports the missing data.
      */
     fun isPinConfigured(): Boolean {
-        return !pinKeyMaterial.isNullOrBlank() || !pinHash.isNullOrBlank() || hasEncryptedPayloads()
+        return !pinKeyMaterial.isNullOrBlank() || !pinKeyRotationPending.isNullOrBlank() || !pinHash.isNullOrBlank() || hasEncryptedPayloads()
     }
 
     /**

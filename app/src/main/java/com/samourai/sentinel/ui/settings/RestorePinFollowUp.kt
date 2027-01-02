@@ -83,7 +83,7 @@ internal fun enablePinOnKeylessInstall(
     records: List<PayloadRecord> = emptyList(),
     legacySentinel: LegacySentinelDat? = null,
 ) {
-    vault.enable(pin)
+    vault.enable(pin, records, legacySentinel)
     if (!vault.upgradeExisting(records)) {
         throw IllegalStateException("Could not update saved payloads")
     }

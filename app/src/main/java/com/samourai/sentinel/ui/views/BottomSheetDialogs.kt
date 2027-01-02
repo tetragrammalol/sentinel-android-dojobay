@@ -124,6 +124,33 @@ open class GenericBottomSheet() : BottomSheetDialogFragment() {
  */
 class InputBottomSheet() : GenericBottomSheet() {
 
+    /** Retry text from a failed label save. Never written to arguments. */
+    private var memoryPrefill: String? = null
+    private var retryEdit: com.samourai.sentinel.ui.LabelSaveWarnings.Token? = null
+
+    internal fun retainMemoryPrefill(
+        text: String,
+        retry: com.samourai.sentinel.ui.LabelSaveWarnings.Token? = null,
+    ) {
+        requireArguments().putBoolean(ARG_MEMORY_ONLY, true)
+        memoryPrefill = text
+        retryEdit = retry
+    }
+
+    internal fun clearMemoryPrefill() {
+        memoryPrefill = null
+        view?.findViewById<TextInputEditText>(R.id.bottomSheetInputField)?.text?.clear()
+    }
+
+    private fun lostRetryText(): Boolean =
+        arguments?.getBoolean(ARG_MEMORY_ONLY, false) == true && memoryPrefill == null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Retry text is never restored. Close the editor rather than show an empty field.
+        if (lostRetryText()) dismissAllowingStateLoss()
+    }
+
     private val label: String
         get() = arguments?.getString(ARG_LABEL) ?: ""
     private val buttonLabel: String
@@ -165,6 +192,18 @@ class InputBottomSheet() : GenericBottomSheet() {
 
         positiveButton?.text = buttonLabel
         textInputLayout?.hint = hint
+        val memoryOnly = arguments?.getBoolean(ARG_MEMORY_ONLY, false) == true
+        if (memoryOnly && lostRetryText()) {
+            positiveButton?.isEnabled = false
+            dismissAllowingStateLoss()
+        }
+        if (memoryOnly) {
+            textInput?.isSaveEnabled = false
+            textInput?.isSaveFromParentEnabled = false
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                textInput?.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            }
+        }
         if (!editable) {
             textInput?.isFocusable = false
             textInput?.isFocusableInTouchMode = false
@@ -176,7 +215,7 @@ class InputBottomSheet() : GenericBottomSheet() {
                 100
             )
         }
-        textInput?.setText(prefill)
+        textInput?.setText(if (memoryOnly) memoryPrefill.orEmpty() else prefill)
         fun applyHelper() {
             val blank = textInput?.text.isNullOrBlank()
             textInputLayout?.helperText = if (editable && helperWhenBlank != null && blank) helperWhenBlank else null
@@ -193,10 +232,21 @@ class InputBottomSheet() : GenericBottomSheet() {
         }
         textInput?.filters = arrayOf<InputFilter>(InputFilter.LengthFilter(maxLen))
         positiveButton?.setOnClickListener { _ ->
+            if (lostRetryText()) {
+                dismissAllowingStateLoss()
+                return@setOnClickListener
+            }
             val text = textInput?.text.toString()
+            memoryPrefill = null
             parentFragmentManager.setFragmentResult(
                 requestKey,
-                Bundle().apply { putString(RESULT_INPUT, text) }
+                Bundle().apply {
+                    putString(RESULT_INPUT, text)
+                    retryEdit?.let {
+                        putLong(RESULT_RETRY_SEQUENCE, it.sequence)
+                        putLong(RESULT_RETRY_ERASE, it.erase)
+                    }
+                }
             )
             dismiss()
         }
@@ -216,6 +266,7 @@ class InputBottomSheet() : GenericBottomSheet() {
         const val ARG_LABEL = "input_bottom_sheet_arg_label"
         const val ARG_BUTTON_LABEL = "input_bottom_sheet_arg_button_label"
         const val ARG_VALUE = "input_bottom_sheet_arg_value"
+        const val ARG_MEMORY_ONLY = "input_bottom_sheet_arg_memory_only"
         const val ARG_LABEL_EDIT_TEXT = "input_bottom_sheet_arg_label_edit_text"
         const val ARG_MASK_INPUT = "input_bottom_sheet_arg_mask_input"
         const val ARG_MAX_LEN = "input_bottom_sheet_arg_max_len"
@@ -223,6 +274,8 @@ class InputBottomSheet() : GenericBottomSheet() {
         const val ARG_REQUEST_KEY = "input_bottom_sheet_arg_request_key"
         const val ARG_HELPER_WHEN_BLANK = "input_bottom_sheet_arg_helper_when_blank"
         const val RESULT_INPUT = "input_bottom_sheet_result_input"
+        const val RESULT_RETRY_SEQUENCE = "input_bottom_sheet_result_retry_sequence"
+        const val RESULT_RETRY_ERASE = "input_bottom_sheet_result_retry_erase"
 
         fun newInstance(
             label: String,

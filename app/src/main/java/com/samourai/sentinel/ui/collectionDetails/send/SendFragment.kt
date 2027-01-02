@@ -1216,6 +1216,7 @@ class SendFragment : Fragment() {
      */
     private fun renderOfferReview() {
         if (_fragmentSpendBinding == null) return
+        renderBatchStaleAdvisory(viewModel.batchStaleAdvisory.value)
         val sheet = fragmentSpendBinding.fragmentBroadcastTx
         val state = viewModel.offerReview.value ?: run {
             sheet.staleOfferCard.visibility = View.GONE
@@ -3342,7 +3343,11 @@ class SendFragment : Fragment() {
 
     private fun renderBatchStaleAdvisory(advisory: SendViewModel.BatchStaleAdvisory?) {
         val sheet = _fragmentSpendBinding?.fragmentBroadcastTx ?: return
-        if (advisory == null || advisory.affectedRows.isEmpty()) {
+        // Late findings use the same recompose action as single Send.
+        // Keep the separate card only for other rows found by a later sync.
+        val onlyLate = viewModel.hasLateBatchReview() && viewModel.offerReview.value != null &&
+            viewModel.isLateBatchAdvisoryOnly()
+        if (advisory == null || advisory.affectedRows.isEmpty() || onlyLate) {
             sheet.batchStaleAdvisoryCard.visibility = View.GONE
             return
         }

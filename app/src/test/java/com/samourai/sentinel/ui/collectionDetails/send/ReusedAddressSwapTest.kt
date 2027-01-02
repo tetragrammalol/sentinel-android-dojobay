@@ -4,6 +4,8 @@ import android.app.Application
 import android.os.Looper
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.launch
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.room.Room
@@ -1219,6 +1221,275 @@ class ReusedAddressSwapTest {
         val decision = offerReviewDecision(vm.offerReview.value!!)
         assertEquals("Recompose with fresh address", decision.recomposeLabel)
         assertTrue(decision.recomposeEnabled)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun fundForRecompose(vm: SendViewModel) {
+        vm.dojoPaired = { true }
+        (vm.getField("utxos") as ArrayList<Utxo>).apply {
+            clear()
+            add(spending.funded(1_000_000L, 0))
+        }
+        vm.setField("enteredAmountSats", 50_000L)
+        vm.setField("selectedFee", 1000L)
+        val composer = vm.getField("transactionComposer") as TransactionComposer
+        vm.viewModelScope.launch { for (ignored in composer.getMinerFee()) Unit }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun composeBatchReview(vm: SendViewModel) {
+        val coin = spending.funded(1_000_000L, 0)
+        val composer = TransactionComposer().apply { setPubKey(listOf(spending.pub)) }
+        val payments = vm.batchState.value!!.rows.map {
+            TransactionComposer.Payment(
+                address = it.address,
+                amountSats = it.amountSats ?: 0L,
+                spendAll = it.isMax,
+            )
+        }
+        runBlocking {
+            withTimeout(20_000) {
+                val fee = async { composer.getMinerFee().receive() }
+                assertTrue(
+                    composer.composePayments(
+                        inputUtxos = arrayListOf(coin),
+                        payments = payments,
+                        inputFee = 1000L,
+                        explicitSelection = true,
+                    )
+                )
+                fee.await()
+            }
+        }
+        vm.setField("transactionComposer", composer)
+        (vm.getField("_validSpend") as MutableLiveData<Boolean>).value = true
+        assertTrue(vm.makeTx())
+    }
+
+    private fun pays(vm: SendViewModel, address: String): Boolean =
+        broadcastScripts(vm).any { it.contentEquals(scriptOf(address)) }
+
+    private fun lateSingleReview(): SendViewModel {
+        seedRepositoryCollections()
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        vm.walkAddressVerified = { address, pub, index ->
+            entered.countDown()
+            release.await(20, java.util.concurrent.TimeUnit.SECONDS)
+            walkAddressMatches(address, pub.pubKey, pub.type, index)
+        }
+        try {
+            vm.setDestinationAddress(used)
+            assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            compose(vm, used, "Studio rent")
+            fundForRecompose(vm)
+            val reviewed = vm.getPsbtBytes()!!.copyOf()
+            release.countDown()
+            waitUntil { vm.offerReview.value == OfferReviewState.STALE }
+            assertEquals(OfferReviewState.STALE, vm.offerReview.value)
+            assertTrue(reviewed.contentEquals(vm.getPsbtBytes()))
+        } finally {
+            release.countDown()
+        }
+        return vm
+    }
+
+    private fun lateBatchReview(rows: Int = 1): SendViewModel {
+        seedRepositoryCollections()
+        val used = spending.receiveAt(0)
+        val usedTwo = spending.receiveAt(1)
+        seedHistory(used, usedTwo)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        vm.enterBatchMode()
+        if (rows > 1) vm.addBatchPayment()
+        val ids = vm.batchState.value!!.rows.map { it.id }
+        ids.forEach { vm.setBatchRowAmount(it, 30_000L) }
+        vm.setBatchRowAddress(ids.last(), outside, BatchEntrySource.TYPED)
+        waitFor(200)
+        val entered = java.util.concurrent.CountDownLatch(rows)
+        val release = java.util.concurrent.CountDownLatch(1)
+        vm.walkAddressVerified = { address, pub, index ->
+            entered.countDown()
+            release.await(20, java.util.concurrent.TimeUnit.SECONDS)
+            walkAddressMatches(address, pub.pubKey, pub.type, index)
+        }
+        try {
+            vm.setBatchRowAddress(ids[0], used, BatchEntrySource.PASTED)
+            if (rows > 1) vm.setBatchRowAddress(ids[1], usedTwo, BatchEntrySource.TYPED)
+            assertTrue("batch checks reach the fresh walk", entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            composeBatchReview(vm)
+            fundForRecompose(vm)
+            val reviewed = vm.getPsbtBytes()!!.copyOf()
+            release.countDown()
+            waitUntil {
+                vm.offerReview.value == OfferReviewState.STALE &&
+                    vm.batchStaleAdvisory.value?.affectedRows?.size == rows
+            }
+            assertEquals(OfferReviewState.STALE, vm.offerReview.value)
+            assertEquals(used, vm.batchState.value!!.rows[0].address)
+            assertTrue("the composed batch is untouched", reviewed.contentEquals(vm.getPsbtBytes()))
+        } finally {
+            release.countDown()
+        }
+        return vm
+    }
+
+    @Test
+    fun tappingRecomposeAfterLateSingleFindingPaysFreshAddress() {
+        val vm = lateSingleReview()
+        val used = spending.receiveAt(0)
+        val fresh = spending.receiveAt(2)
+        assertTrue(offerReviewDecision(vm.offerReview.value!!).recomposeEnabled)
+
+        vm.recomposeStaleOffer()
+        waitUntil { vm.offerReview.value != OfferReviewState.CHECKING && vm.offerReview.value != OfferReviewState.STALE }
+
+        assertEquals("blocker: " + vm.spendBlocker.value, OfferReviewState.CURRENT, vm.offerReview.value)
+        assertEquals(fresh, vm.destinationAddress())
+        assertTrue(pays(vm, fresh))
+        assertFalse(pays(vm, used))
+        val swap = vm.destinationSwapStatus.value as DestinationSwapStatus.AutoSwapped
+        assertEquals(used, swap.originalAddress)
+        assertEquals(fresh, swap.freshAddress)
+
+        vm.keepOriginalDestination()
+        assertEquals(used, vm.destinationAddress())
+        assertTrue(vm.destinationSwapStatus.value is DestinationSwapStatus.KeptOriginal)
+    }
+
+    @Test
+    fun tappingRecomposeAfterLateBatchFindingsPaysDistinctFreshAddresses() {
+        val vm = lateBatchReview(rows = 2)
+        val rowsBefore = vm.batchState.value!!.rows
+        assertEquals(rowsBefore.take(2).map { it.id }, vm.batchStaleAdvisory.value!!.affectedRows.map { it.rowId })
+        assertTrue(offerReviewDecision(vm.offerReview.value!!).recomposeEnabled)
+
+        vm.recomposeStaleOffer()
+        waitUntil { vm.offerReview.value != OfferReviewState.CHECKING && vm.offerReview.value != OfferReviewState.STALE }
+
+        assertEquals("blocker: " + vm.spendBlocker.value, OfferReviewState.CURRENT, vm.offerReview.value)
+        val rowsNow = vm.batchState.value!!.rows
+        assertEquals(
+            setOf(spending.receiveAt(2), spending.receiveAt(3)),
+            rowsNow.take(2).map { it.address }.toSet(),
+        )
+        assertEquals(outside, rowsNow.last().address)
+        assertTrue(pays(vm, spending.receiveAt(2)))
+        assertTrue(pays(vm, spending.receiveAt(3)))
+        assertTrue(pays(vm, outside))
+        assertFalse(pays(vm, spending.receiveAt(0)))
+        assertFalse(pays(vm, spending.receiveAt(1)))
+        assertNull(vm.batchStaleAdvisory.value)
+
+        vm.undoBatchRowSwap(rowsNow[0].id)
+        assertEquals(spending.receiveAt(0), vm.batchState.value!!.rows[0].address)
+    }
+
+    @Test
+    fun batchReviewActionAlsoRecomposesLateFinding() {
+        val vm = lateBatchReview()
+        vm.recomposeBatchWithFreshAddresses()
+        waitUntil { vm.offerReview.value != OfferReviewState.CHECKING && vm.offerReview.value != OfferReviewState.STALE }
+        assertEquals("blocker: " + vm.spendBlocker.value, OfferReviewState.CURRENT, vm.offerReview.value)
+        assertEquals(spending.receiveAt(2), vm.batchState.value!!.rows[0].address)
+        assertTrue(pays(vm, spending.receiveAt(2)))
+    }
+
+    @Test
+    fun lateFindingWithoutDepositDisablesRecomposeAndKeepsOriginalReview() {
+        seedRepositoryCollections()
+        val used = spending.receiveAt(0)
+        seedHistory(used)
+        val vm = sendViewModel()
+        val col = desktop(lastRefreshed = 1_764_000_000_000L)
+        vm.ownOutputCollections = { listOf(col) }
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        vm.walkAddressVerified = { address, pub, index ->
+            entered.countDown()
+            release.await(20, java.util.concurrent.TimeUnit.SECONDS)
+            walkAddressMatches(address, pub.pubKey, pub.type, index)
+        }
+        try {
+            vm.setDestinationAddress(used)
+            assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            compose(vm, used, "")
+            val reviewed = vm.getPsbtBytes()!!.copyOf()
+            vm.ownOutputCollections = { emptyList() }
+            release.countDown()
+            waitUntil { vm.offerReview.value == OfferReviewState.UNAVAILABLE }
+            assertEquals(OfferReviewState.UNAVAILABLE, vm.offerReview.value)
+            val decision = offerReviewDecision(vm.offerReview.value!!)
+            assertFalse(decision.recomposeEnabled)
+            assertNotNull(decision.warning)
+            vm.recomposeStaleOffer()
+            assertTrue(reviewed.contentEquals(vm.getPsbtBytes()))
+            assertEquals(used, vm.destinationAddress())
+        } finally {
+            release.countDown()
+        }
+    }
+
+    private fun concurrentBatchRows(picked: Boolean) {
+        seedRepositoryCollections()
+        val used = spending.receiveAt(0)
+        val usedTwo = spending.receiveAt(1)
+        seedHistory(used, usedTwo)
+        val vm = sendViewModel()
+        vm.ownOutputCollections = { listOf(desktop(lastRefreshed = 1_764_000_000_000L)) }
+        vm.enterBatchMode()
+        val ids = vm.batchState.value!!.rows.map { it.id }
+        assertEquals(2, ids.size)
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val entered = java.util.concurrent.CountDownLatch(2)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val firstAddresses = java.util.Collections.synchronizedList(mutableListOf<String>())
+        vm.walkAddressVerified = { address, pub, index ->
+            if (calls.incrementAndGet() <= 2) {
+                firstAddresses.add(address)
+                entered.countDown()
+                release.await(20, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            walkAddressMatches(address, pub.pubKey, pub.type, index)
+        }
+        try {
+            if (picked) {
+                vm.setBatchRowOwnDestination(ids[0], "desktop", spending.pub)
+                vm.setBatchRowOwnDestination(ids[1], "desktop", spending.pub)
+            } else {
+                vm.setBatchRowAddress(ids[0], used, BatchEntrySource.TYPED)
+                vm.setBatchRowAddress(ids[1], usedTwo, BatchEntrySource.PASTED)
+            }
+            assertTrue("both rows chose an address before either applied it",
+                entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(listOf(spending.receiveAt(2), spending.receiveAt(2)), firstAddresses.toList())
+            release.countDown()
+            waitUntil {
+                val rows = vm.batchState.value!!.rows
+                rows.all { it.ownVerified && (it.address == spending.receiveAt(2) || it.address == spending.receiveAt(3)) }
+            }
+            assertEquals(
+                setOf(spending.receiveAt(2), spending.receiveAt(3)),
+                vm.batchState.value!!.rows.map { it.address }.toSet(),
+            )
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
+    fun concurrentPickedBatchRowsReserveDistinctFreshAddresses() {
+        concurrentBatchRows(picked = true)
+    }
+
+    @Test
+    fun concurrentEnteredBatchRowsReserveDistinctFreshAddresses() {
+        concurrentBatchRows(picked = false)
     }
 
     private fun mixedCollection(kind: WhirlpoolAccount, withDeposit: Boolean): Pair<Account, PubKeyCollection> {

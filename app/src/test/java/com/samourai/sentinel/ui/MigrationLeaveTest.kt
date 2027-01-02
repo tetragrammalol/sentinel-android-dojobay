@@ -131,7 +131,7 @@ class MigrationLeaveTest {
     fun wrongKeyDoesNotCallTheFileInTheClear() {
         PinVault(prefs).enable(PIN)
         val original = access.dataKey!!.copyOf()
-        val file = writeLegacy(PayloadCipher.encrypt("""{"bip84":[]}""", original))
+        val file = writeLegacy(PayloadCipher.encrypt("""{"bip84":[]}""", original, "sentinel.dat"))
         val other = ByteArray(AesGcm.KEY_LEN) { 9 }
         access.dataKey = other
         val activity = launch()
@@ -166,7 +166,7 @@ class MigrationLeaveTest {
     @Test
     fun armoredFileWithNoPinSaysItIsProtectedForm() {
         val key = ByteArray(AesGcm.KEY_LEN) { 3 }
-        writeLegacy(PayloadCipher.encrypt("""{"bip84":[]}""", key))
+        writeLegacy(PayloadCipher.encrypt("""{"bip84":[]}""", key, "sentinel.dat"))
         val activity = launch()
         activity.onBackPressed()
         val message = waitForLeaveMessage(activity)

@@ -113,4 +113,19 @@ class BackupPreviewLineTest {
         assertEquals("Valid backup file", line)
     }
 
+    @Test
+    fun previewAcceptsOnlyTheParallelismValuesUsedByBackupProfiles() {
+        for (parallelism in listOf(1, 4)) {
+            assertEquals(parallelism, previewParallelismOrNull(parallelism))
+            val dump = JSONObject(backupEnvelopeDump(JSONObject().put("parallelism", parallelism)))
+            assertEquals(parallelism, dump.getInt("parallelism"))
+        }
+        for (parallelism in listOf(-1, 0, 2, 3, 5, Int.MAX_VALUE)) {
+            assertEquals(null, previewParallelismOrNull(parallelism))
+            val dump = JSONObject(backupEnvelopeDump(JSONObject().put("parallelism", parallelism)))
+            assertFalse(dump.has("parallelism"))
+        }
+        assertEquals(null, previewParallelismOrNull(null))
+    }
+
 }

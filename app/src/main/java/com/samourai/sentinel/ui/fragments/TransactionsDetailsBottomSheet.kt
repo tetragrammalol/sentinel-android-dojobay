@@ -1,6 +1,5 @@
 package com.samourai.sentinel.ui.fragments
 
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -30,6 +29,7 @@ import com.samourai.sentinel.ui.collectionDetails.transactions.LabelEdit
 import com.samourai.sentinel.ui.collectionDetails.transactions.TxPerspectiveLabel
 import com.samourai.sentinel.ui.collectionDetails.transactions.TxUtxoLabels
 import com.samourai.sentinel.ui.utils.PrefsUtil
+import com.samourai.sentinel.ui.utils.SensitiveClipboard
 import com.samourai.sentinel.ui.views.GenericBottomSheet
 import com.samourai.sentinel.ui.views.InputBottomSheet
 import com.samourai.sentinel.ui.webview.ExplorerBinding
@@ -61,7 +61,7 @@ import java.util.*
  * rides the base-class argument. Callers pass Disable Screenshots,
  * not Street Mode.
  */
-class TransactionsDetailsBottomSheet() : GenericBottomSheet() {
+class TransactionsDetailsBottomSheet() : GenericBottomSheet(), com.samourai.sentinel.ui.LabelRetryTarget {
 
     data class TxFeeData(val fee: Long?, val feeRate: Long?, val size: Long?)
 
@@ -199,8 +199,31 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet() {
         // recreation still saves. An unchanged save does not write.
         childFragmentManager.setFragmentResultListener(REQUEST_KEY_TX_LABEL, viewLifecycleOwner) { _, bundle ->
             val text = bundle.getString(InputBottomSheet.RESULT_INPUT).orEmpty()
+            val warnings = com.samourai.sentinel.ui.LabelSaveWarnings
+            val retry = if (bundle.containsKey(InputBottomSheet.RESULT_RETRY_SEQUENCE)) {
+                warnings.retryToken(
+                    bundle.getLong(InputBottomSheet.RESULT_RETRY_ERASE),
+                    bundle.getLong(InputBottomSheet.RESULT_RETRY_SEQUENCE),
+                )
+            } else null
+            if (retry != null && warnings.isStaleRetry(this@TransactionsDetailsBottomSheet, retry)) {
+                return@setFragmentResultListener
+            }
             if (LabelEdit.isNoOp(text, currentLabel, currentOrigin, currentShown)) return@setFragmentResultListener
-            apiScope.launch { labelRepository.setTxLabel(tx.hash.split("-")[0], text) }
+            val txid = tx.hash.split("-")[0]
+            val network = labelRepository.currentNetwork()
+            val token = warnings.saveToken(this@TransactionsDetailsBottomSheet, retry)
+                ?: return@setFragmentResultListener
+            apiScope.launch {
+                if (retry != null && warnings.isStaleRetry(this@TransactionsDetailsBottomSheet, retry)) {
+                    return@launch
+                }
+                if (com.samourai.sentinel.ui.trySaveUserLabel { labelRepository.setTxLabel(txid, text) }) {
+                    warnings.editSaved(token, this@TransactionsDetailsBottomSheet)
+                } else {
+                    warnings.editFailed(token, this@TransactionsDetailsBottomSheet, text, network)
+                }
+            }
         }
         binding.txDetailsLabel.setOnClickListener { showLabelEditor() }
         binding.txDetailsLabel.setOnLongClickListener {
@@ -314,6 +337,46 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet() {
             requestKey = REQUEST_KEY_TX_LABEL
         )
         editor.show(childFragmentManager, editor.tag)
+    }
+
+    private var labelRetryEditor = java.lang.ref.WeakReference<InputBottomSheet>(null)
+
+    override val labelRetryActivity: android.app.Activity?
+        get() = activity
+
+    override fun canReopenLabelEditor(): Boolean =
+        isAdded && view != null && !isRemoving &&
+            !childFragmentManager.isStateSaved && !childFragmentManager.isDestroyed &&
+            childFragmentManager.fragments.none { it is InputBottomSheet && it.isAdded && !it.isRemoving }
+
+    override fun reopenLabelEditor(text: String) = openRetryEditor(text, null)
+
+    override fun reopenLabelEditor(text: String, retryErase: Long, retrySequence: Long) =
+        openRetryEditor(text, com.samourai.sentinel.ui.LabelSaveWarnings.retryToken(retryErase, retrySequence))
+
+    private fun openRetryEditor(
+        text: String,
+        retry: com.samourai.sentinel.ui.LabelSaveWarnings.Token?,
+    ) {
+        if (!canReopenLabelEditor()) return
+        val editor = InputBottomSheet.newInstance(
+            label = "Transaction label",
+            buttonLabel = "Save",
+            value = "",
+            maxLen = 64,
+            requestKey = REQUEST_KEY_TX_LABEL,
+        )
+        editor.retainMemoryPrefill(text, retry)
+        if (secure) editor.requireArguments().putBoolean(GenericBottomSheet.ARG_SECURE, true)
+        labelRetryEditor = java.lang.ref.WeakReference(editor)
+        editor.show(childFragmentManager, editor.tag)
+    }
+
+    override fun closeLabelRetryEditor() {
+        val editor = labelRetryEditor.get() ?: return
+        labelRetryEditor.clear()
+        editor.clearMemoryPrefill()
+        if (editor.isAdded) editor.dismissAllowingStateLoss()
     }
 
     private fun setTx(tx: Tx) {
@@ -520,10 +583,9 @@ class TransactionsDetailsBottomSheet() : GenericBottomSheet() {
 
     private fun copyToClipBoard(txtView: TextView) {
         val cm = context?.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager?
-        val clipData = ClipData
-                .newPlainText("", (txtView).text)
+        val clipData = SensitiveClipboard.sensitivePlainText("", txtView.text)
         if (cm != null) {
-            cm.setPrimaryClip(clipData)
+            SensitiveClipboard.copy(context, cm, clipData)
             Toast.makeText(context, getString(R.string.copied_to_clipboard), Toast.LENGTH_SHORT).show()
         }
     }

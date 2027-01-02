@@ -142,7 +142,7 @@ open class EntryActivity : AppCompatActivity() {
             val result = try {
                 try {
                     withContext(Dispatchers.IO) {
-                        val unlocked = PinVault(prefsUtil).unlock(pin, appWalletPayloads(filesDir))
+                        val unlocked = PinVault(prefsUtil).unlock(pin, appWalletPayloads(filesDir), applicationContext.openLegacySentinelDat())
                         // A postponed sentinel.dat is not one of the payload
                         // files. Encrypt it once the data key is in hand, and keep
                         // it so the migration screen can still import it.

@@ -72,6 +72,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class SendFeeRefreshAppliesTiersTest {
 
     private lateinit var server: MockWebServer
+    private lateinit var sockets: TrackingServerSockets
     private lateinit var prefs: PrefsUtil
     private lateinit var feeRepository: FeeRepository
     private lateinit var dojoUtility: DojoUtility
@@ -86,6 +87,8 @@ class SendFeeRefreshAppliesTiersTest {
     @Before
     fun setUp() {
         server = MockWebServer()
+        sockets = TrackingServerSockets()
+        server.serverSocketFactory = sockets
         server.start(InetAddress.getByName("127.0.0.1"), 0)
         val app = ApplicationProvider.getApplicationContext<Application>()
         File(app.filesDir, "app_wallet/dojo.payload").delete()
@@ -164,6 +167,9 @@ class SendFeeRefreshAppliesTiersTest {
         shadowOf(Looper.getMainLooper()).idle()
         GlobalContext.getOrNull()?.let { stopKoin() }
         DojoUtility.skipAsyncPayloadRead = false
+        // MockWebServer can miss a connection accepted while it is shutting down.
+        // Close the connections tracked here so teardown does not wait on them.
+        sockets.closeAll()
         server.shutdown()
     }
 
@@ -436,4 +442,48 @@ class SendFeeRefreshAppliesTiersTest {
         shadowOf(Looper.getMainLooper()).idle()
         if (!condition()) error("timed out")
     }
+
+    /** Tracks accepted connections independently of MockWebServer's own cleanup. */
+    private class TrackingServerSockets : javax.net.ServerSocketFactory() {
+        private val accepted = ArrayList<java.net.Socket>()
+        private var listener: java.net.ServerSocket? = null
+        private var stopping = false
+
+        override fun createServerSocket(): java.net.ServerSocket {
+            val created = object : java.net.ServerSocket() {
+                override fun accept(): java.net.Socket {
+                    val socket = super.accept()
+                    synchronized(this@TrackingServerSockets) {
+                        if (stopping) socket.close() else accepted.add(socket)
+                    }
+                    return socket
+                }
+            }
+            synchronized(this) {
+                listener = created
+            }
+            return created
+        }
+
+        override fun createServerSocket(port: Int): java.net.ServerSocket =
+            createServerSocket(port, 50, null)
+
+        override fun createServerSocket(port: Int, backlog: Int): java.net.ServerSocket =
+            createServerSocket(port, backlog, null)
+
+        override fun createServerSocket(port: Int, backlog: Int, address: InetAddress?): java.net.ServerSocket {
+            val created = createServerSocket()
+            created.bind(address?.let { java.net.InetSocketAddress(it, port) } ?: java.net.InetSocketAddress(port), backlog)
+            return created
+        }
+
+        @Synchronized
+        fun closeAll() {
+            stopping = true
+            listener?.close()
+            accepted.forEach { it.close() }
+            accepted.clear()
+        }
+    }
+
 }

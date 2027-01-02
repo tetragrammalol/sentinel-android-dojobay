@@ -1,6 +1,9 @@
 package com.samourai.sentinel.ui.home
 
 import android.content.Context
+import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.widget.TextView
 import com.samourai.sentinel.R
@@ -98,6 +101,29 @@ internal suspend fun bindLiveUpdatesNote(
     states: StateFlow<LiveUpdatesState>,
     textFor: (LiveUpdatesState) -> String?,
     render: (String?) -> Unit,
+    preferences: SharedPreferences? = null,
 ) {
-    states.collect { state -> render(textFor(state)) }
+    val main = Handler(Looper.getMainLooper())
+    var active = true
+    val repaint = Runnable {
+        if (active) render(textFor(states.value))
+    }
+    // Android reports the change after the new value is stored.
+    val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == "streetMode") {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                repaint.run()
+            } else {
+                main.post(repaint)
+            }
+        }
+    }
+    preferences?.registerOnSharedPreferenceChangeListener(listener)
+    try {
+        states.collect { state -> render(textFor(state)) }
+    } finally {
+        active = false
+        preferences?.unregisterOnSharedPreferenceChangeListener(listener)
+        main.removeCallbacks(repaint)
+    }
 }

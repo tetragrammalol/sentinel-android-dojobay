@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.random.Random
 
 /** #917: reconnects closer together than this share one catch-up refresh. */
 internal const val LIVE_UPDATES_CATCH_UP_COALESCE_MS = 2_000L
@@ -23,8 +24,9 @@ internal const val LIVE_UPDATES_DROP_WINDOW_MS = 5 * 60_000L
 /** How long a resubscribed socket must stay up before a flapping history is forgotten. */
 internal const val LIVE_UPDATES_STABLE_MS = 60_000L
 
-/** Fixed interval between balance checks while live updates are unavailable, in the foreground. */
+/** Polling interval bounds while live updates are unavailable, in the foreground. */
 internal const val LIVE_UPDATES_POLL_INTERVAL_MS = 60_000L
+internal const val LIVE_UPDATES_POLL_MAX_MS = 120_000L
 
 /** How often a waiting refresh looks again at a sync round in flight. */
 internal const val LIVE_UPDATES_BUSY_RECHECK_MS = 1_000L
@@ -57,7 +59,7 @@ internal enum class LiveUpdatesPhase {
     /** Live updates have been unavailable past the grace period, and Tor is not connected. */
     WAITING_FOR_TOR,
 
-    /** Live updates have been unavailable past the grace period. Balances are checked every minute. */
+    /** Live updates have been unavailable past the grace period. Balances are checked every 1 to 2 minutes. */
     CHECKING,
 
     /** No Dojo is paired. */
@@ -115,7 +117,7 @@ internal enum class SocketEndReason {
  *   [LIVE_UPDATES_CATCH_UP_MIN_SPACING_MS] apart. The first connect is
  *   skipped while the initial sync round is running;
  * - while live updates are unavailable in the foreground, the watched
- *   collections are checked every [LIVE_UPDATES_POLL_INTERVAL_MS]. Checks
+ *   collections are checked every 60 to 120 seconds, with jitter. Checks
  *   stop as soon as the wallet subscriptions are sent again;
  * - only real drops are counted: a close from Dojo, or a transport failure
  *   after the wallet subscriptions were sent. Sentinel's own resets,
@@ -146,6 +148,8 @@ internal class DojoLiveUpdatesController(
     private val stableMs: Long = LIVE_UPDATES_STABLE_MS,
     private val pollIntervalMs: Long = LIVE_UPDATES_POLL_INTERVAL_MS,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val pollMaxMs: Long = LIVE_UPDATES_POLL_MAX_MS,
+    private val random: Random = Random.Default,
 ) {
     private val lock = Any()
     private val refreshMutex = Mutex()
@@ -533,7 +537,7 @@ internal class DojoLiveUpdatesController(
             if (pollJob?.isActive == true) return
             pollJob = scope.launch {
                 while (true) {
-                    delay(pollIntervalMs)
+                    delay(pollIntervalMs + (random.nextDouble() * (pollMaxMs - pollIntervalMs)).toLong())
                     val ok = refreshOneCycle()
                     synchronized(lock) {
                         if (ok != null && unavailableNowLocked()) {

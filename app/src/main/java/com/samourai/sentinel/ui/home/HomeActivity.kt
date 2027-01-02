@@ -297,19 +297,15 @@ class HomeActivity : SentinelActivity() {
         liveUpdatesNoteJob = lifecycleScope.launch {
             bindLiveUpdatesNote(
                 states = liveUpdates.state,
-                textFor = { state ->
+                textFor = {
                     liveUpdatesNoteText(
                         this@HomeActivity,
-                        state,
+                        it,
                         hidden = balanceHiddenByStreetMode(),
                     )
                 },
-                render = { text ->
-                    paintLiveUpdatesNote(binding.liveUpdatesNote, text)
-                    binding.liveUpdatesNote.contentDescription = text?.let {
-                        getString(R.string.live_updates_note_description, it.replace('\n', ' '))
-                    }
-                },
+                render = { text -> renderLiveUpdatesNote(text) },
+                preferences = getSharedPreferences(packageName + "_preferences", android.content.Context.MODE_PRIVATE),
             )
         }
 
@@ -555,6 +551,13 @@ class HomeActivity : SentinelActivity() {
     private fun currentDisplayMode(): BalanceDisplayMode =
         BalanceDisplayMode.fromString(prefsUtil.balanceDisplayMode)
 
+    private fun renderLiveUpdatesNote(text: String?) {
+        paintLiveUpdatesNote(binding.liveUpdatesNote, text)
+        binding.liveUpdatesNote.contentDescription = text?.let {
+            getString(R.string.live_updates_note_description, it.replace('\n', ' '))
+        }
+    }
+
     /** Street Mode hides the home total. The decision lives in one helper. */
     private fun balanceHiddenByStreetMode(): Boolean =
         StreetModeDisplay.masks(prefsUtil.streetMode == true, StreetModeDisplay.Surface.BALANCE)
@@ -626,6 +629,15 @@ class HomeActivity : SentinelActivity() {
 
     override fun onAdmittedResume() {
         super.onAdmittedResume()
+        if (liveUpdatesNoteJob != null) {
+            renderLiveUpdatesNote(
+                liveUpdatesNoteText(
+                    this,
+                    liveUpdates.state.value,
+                    hidden = balanceHiddenByStreetMode(),
+                ),
+            )
+        }
         renderNoDojoCard()
         // #787: the lock cleared the rows. Put the in-memory list back
         // once the session is open again. It was not written empty.

@@ -21,6 +21,14 @@ class DojoLiveUpdatesControllerTest {
     private var cause = LiveUpdatesCause.DOJO
     private var dojoOn = true
 
+    private class FixedRandom(private val values: List<Double>) : kotlin.random.Random() {
+        private var index = 0
+        override fun nextBits(bitCount: Int): Int = 0
+        override fun nextDouble(): Double = values[index++ % values.size]
+    }
+
+    private var pollRandom: kotlin.random.Random = FixedRandom(listOf(0.0))
+
     private fun kotlinx.coroutines.test.TestScope.controller(
         refresh: (suspend () -> Unit)? = null,
     ) = DojoLiveUpdatesController(
@@ -34,6 +42,7 @@ class DojoLiveUpdatesControllerTest {
         causeNow = { cause },
         dojoEnabled = { dojoOn },
         nowMs = { testScheduler.currentTime },
+        random = pollRandom,
     )
 
     private fun kotlinx.coroutines.test.TestScope.moveTo(timeMs: Long) {
@@ -438,5 +447,22 @@ class DojoLiveUpdatesControllerTest {
         assertTrue(c.state.value.lastCheckFailed)
         c.onSocketOpened()
         assertFalse(c.state.value.lastCheckFailed)
+    }
+
+    @Test
+    fun foregroundChecksAreJitteredBetweenOneAndTwoMinutes() = runTest {
+        pollRandom = FixedRandom(listOf(0.0, 0.5, 0.999999))
+        val c = controller()
+        c.onSocketOpened()
+        moveTo(LIVE_UPDATES_CATCH_UP_COALESCE_MS + 1)
+        val base = refreshes
+        c.onSocketDisconnected()
+
+        listOf(60_000L, 90_000L, 119_999L).forEachIndexed { i, interval ->
+            moveTo(testScheduler.currentTime + interval - 1)
+            assertEquals(base + i, refreshes)
+            moveTo(testScheduler.currentTime + 1)
+            assertEquals(base + i + 1, refreshes)
+        }
     }
 }

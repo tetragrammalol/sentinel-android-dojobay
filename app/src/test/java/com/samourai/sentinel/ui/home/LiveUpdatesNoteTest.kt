@@ -189,4 +189,51 @@ class LiveUpdatesNoteTest {
         runCurrent()
         assertTrue(rendered.all { it == null })
     }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun streetModeChangesHideAndRestoreTheNoteImmediately() = runTest {
+        val prefs = com.samourai.sentinel.ui.utils.PrefsUtil(ctx)
+        prefs.streetMode = false
+        val stored = ctx.getSharedPreferences(ctx.packageName + "_preferences", android.content.Context.MODE_PRIVATE)
+        val states = MutableStateFlow(LiveUpdatesState(LiveUpdatesPhase.CHECKING, LiveUpdatesCause.DOJO))
+        val view = TextView(ctx)
+        val job = backgroundScope.launch {
+            bindLiveUpdatesNote(
+                states = states,
+                textFor = { state ->
+                    liveUpdatesNoteText(
+                        ctx,
+                        state,
+                        hidden = com.samourai.sentinel.util.StreetModeDisplay.masks(
+                            prefs.streetMode == true,
+                            com.samourai.sentinel.util.StreetModeDisplay.Surface.BALANCE,
+                        ),
+                    )
+                },
+                render = { paintLiveUpdatesNote(view, it) },
+                preferences = stored,
+            )
+        }
+        try {
+            runCurrent()
+            assertEquals(View.VISIBLE, view.visibility)
+
+            prefs.streetMode = true
+            assertEquals(View.GONE, view.visibility)
+            assertEquals("", view.text.toString())
+
+            prefs.streetMode = false
+            assertEquals(View.VISIBLE, view.visibility)
+
+            job.cancel()
+            runCurrent()
+            prefs.streetMode = true
+            // The cancelled binding no longer listens.
+            assertEquals(View.VISIBLE, view.visibility)
+        } finally {
+            job.cancel()
+            prefs.streetMode = false
+        }
+    }
 }

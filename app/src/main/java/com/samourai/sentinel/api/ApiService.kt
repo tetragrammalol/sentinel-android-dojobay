@@ -304,6 +304,20 @@ open class ApiService {
     }
 
     /**
+     * Renews a sign-in that Dojo rejected on the websocket, through the same
+     * shared refresh-then-login flow as other requests. A failed renewal fails
+     * the Job so the caller can report it.
+     */
+    internal fun renewRejectedDojoAuth(): Job {
+        val failureHandler = CoroutineExceptionHandler { _, t ->
+            Timber.e(t, "Dojo re-auth failed")
+        }
+        return apiScope.launch(failureHandler) {
+            if (!refreshDojoAuth()) throw java.io.IOException("Dojo sign-in renewal failed")
+        }
+    }
+
+    /**
      * Synchronously obtains a fresh Dojo access token. Returns true on success.
      *
      * Dojo access tokens are valid for only 15 minutes, so this is the routine

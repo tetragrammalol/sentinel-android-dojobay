@@ -42,6 +42,7 @@ import com.samourai.sentinel.util.ImportLimits
 import com.samourai.sentinel.util.ImportTooLargeException
 import com.samourai.sentinel.util.dataBaseScope
 import com.samourai.wallet.psbt.PSBT
+import com.sparrowwallet.hummingbird.UR
 import com.sparrowwallet.hummingbird.registry.CryptoPSBT
 import com.sparrowwallet.hummingbird.registry.RegistryType
 import kotlinx.coroutines.CancellationException
@@ -51,13 +52,12 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.bitcoinj.core.ProtocolException
 import org.bitcoinj.core.Transaction
 import org.bouncycastle.util.encoders.Hex
 import org.koin.java.KoinJavaComponent.inject
 import timber.log.Timber
 import java.io.FileNotFoundException
-import java.nio.ByteBuffer
-import java.nio.charset.StandardCharsets
 
 private const val REQUEST_SCAN_TX = "broadcast_scan_tx"
 
@@ -444,47 +444,26 @@ class ScanTxFragment : BottomSheetDialogFragment() {
             mCodeScanner.stopScanner()
             result.fold(
                 onSuccess = {
-                    if (it.ur.registryType == RegistryType.CRYPTO_PSBT) {
-                        val cryptoPSBT = it.ur.decodeFromRegistry() as CryptoPSBT
-                        deliver(String(Hex.encode(cryptoPSBT.psbt)))
-                    }
-                    else {
-                        val urBytes = it.ur.decodeFromRegistry()
-                        try {
-                            val cryptoPSBT = it.ur.decodeFromRegistry() as CryptoPSBT
-                            deliver(String(Hex.encode(cryptoPSBT.psbt)))
-                        } catch (e: java.lang.Exception) {
-                            //ignore, bytes not parsable as PSBT
-                        }
-                        try {
-                            val transaction = Transaction(SentinelState.getNetworkParam(),
-                                urBytes as ByteArray?
-                            )
-                            deliver(String(org.apache.commons.codec.binary.Hex.encodeHex(transaction.bitcoinSerialize())))
-                        } catch (e: java.lang.Exception) {
-                            //ignore, bytes not parsable as tx
-                        }
-
-                        try {
-                            val decoder = StandardCharsets.UTF_8.newDecoder()
-                            val buf = ByteBuffer.wrap(urBytes as ByteArray)
-                            val charBuffer = decoder.decode(buf)
-                        } catch (e: java.lang.Exception) {
-                            //ignore, bytes not parsable as utf-8
-                        }
-                    }
+                    dispatchScannedTxUr(
+                        decodeScannedTxUr(it.ur),
+                        ::deliver,
+                        ::showUrDecodeError,
+                    )
                 },
                 onFailure = {
-                    mCodeScanner.stopScanner()
-                    MaterialAlertDialogBuilder(requireContext())
-                        .setTitle("Error decoding UR")
-                        .setMessage("Exception: ${it.message}")
-                        .setPositiveButton("Ok") { dialog, which ->
-                            dialog.dismiss()
-                        }.show()
+                    showUrDecodeError(it.message)
                 }
             )
         }
+    }
+
+    private fun showUrDecodeError(detail: String?) {
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle("Error decoding UR")
+            .setMessage("Exception: $detail")
+            .setPositiveButton("Ok") { dialog, which ->
+                dialog.dismiss()
+            }.show()
     }
 
     override fun onResume() {
@@ -510,4 +489,55 @@ class ScanTxFragment : BottomSheetDialogFragment() {
         }
     }
 
+}
+
+/**
+ * #913: the Broadcast scanner's decode result. A malformed CBOR payload
+ * is rejected with a message instead of throwing out of the scanner
+ * listener and closing the screen.
+ */
+internal sealed interface ScannedTxUr {
+    data class Text(val value: String) : ScannedTxUr
+    data class Rejected(val message: String) : ScannedTxUr
+}
+
+/** Routes a decode result: a text payload is delivered, a rejection shows its message. */
+internal fun dispatchScannedTxUr(
+    decoded: ScannedTxUr,
+    deliver: (String) -> Unit,
+    showError: (String?) -> Unit,
+) {
+    when (decoded) {
+        is ScannedTxUr.Text -> deliver(decoded.value)
+        is ScannedTxUr.Rejected -> showError(decoded.message)
+    }
+}
+
+internal fun decodeScannedTxUr(ur: UR): ScannedTxUr {
+    return try {
+        if (ur.registryType == RegistryType.CRYPTO_PSBT) {
+            val cryptoPSBT = ur.decodeFromRegistry() as? CryptoPSBT
+                ?: return ScannedTxUr.Rejected("not a PSBT")
+            ScannedTxUr.Text(String(Hex.encode(cryptoPSBT.psbt)))
+        } else {
+            val urBytes = ur.decodeFromRegistry() as? ByteArray
+                ?: return ScannedTxUr.Rejected("not transaction bytes")
+            val transaction = try {
+                Transaction(SentinelState.getNetworkParam(), urBytes)
+            } catch (_: ProtocolException) {
+                return ScannedTxUr.Rejected("not a signed transaction")
+            } catch (_: IndexOutOfBoundsException) {
+                return ScannedTxUr.Rejected("not a signed transaction")
+            } catch (_: IllegalArgumentException) {
+                return ScannedTxUr.Rejected("not a signed transaction")
+            }
+            ScannedTxUr.Text(String(Hex.encode(transaction.bitcoinSerialize())))
+        }
+    } catch (e: UR.InvalidCBORException) {
+        ScannedTxUr.Rejected(e.message ?: "invalid CBOR")
+    } catch (e: IndexOutOfBoundsException) {
+        ScannedTxUr.Rejected(e.message ?: "empty CBOR")
+    } catch (e: ClassCastException) {
+        ScannedTxUr.Rejected(e.message ?: "unexpected registry content")
+    }
 }

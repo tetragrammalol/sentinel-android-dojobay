@@ -629,15 +629,6 @@ class HomeActivity : SentinelActivity() {
 
     override fun onAdmittedResume() {
         super.onAdmittedResume()
-        if (liveUpdatesNoteJob != null) {
-            renderLiveUpdatesNote(
-                liveUpdatesNoteText(
-                    this,
-                    liveUpdates.state.value,
-                    hidden = balanceHiddenByStreetMode(),
-                ),
-            )
-        }
         renderNoDojoCard()
         // #787: the lock cleared the rows. Put the in-memory list back
         // once the session is open again. It was not written empty.

@@ -237,7 +237,7 @@ class SyncRoundOwnEmissionTest {
         assertEquals(1, Regex("apiService\\.getWallet").findAll(fn).count())
         listOf(
             "collection not in repository",
-            "missing from snapshot during pub update",
+            "missing during pub update",
             "saveTx found no collection",
             "empty tx round without a fee table; not wiping",
             "wallet response not usable",

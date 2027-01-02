@@ -34,6 +34,7 @@ import org.bitcoinj.core.WrongNetworkException
 import org.bitcoinj.core.ECKey
 import org.bitcoinj.core.NetworkParameters
 import org.bitcoinj.core.Transaction
+import org.bitcoinj.core.TransactionOutput
 import org.bitcoinj.params.MainNetParams
 import org.bitcoinj.params.TestNet3Params
 import org.bitcoinj.script.ScriptBuilder
@@ -87,6 +88,20 @@ class TransactionComposer {
      */
     class DuplicateDestinationException :
         ComposeException("Two payments go to the same destination")
+
+    /**
+     * #722: the built PSBT failed the value-balance guard: its inputs,
+     * read from the PSBT's own witness or non-witness UTXO records, do
+     * not equal its outputs plus the fee, the fee is not the fee for the
+     * chosen rate, or the fee is above the highest allowed fee rate. The
+     * PSBT is dropped, so nothing can review or export it.
+     */
+    open class ValueBalanceException(displayMessage: String) :
+        ComposeException(displayMessage)
+
+    /** #722: the miner fee exceeds the highest allowed fee rate. */
+    class FeeLimitException(displayMessage: String) :
+        ValueBalanceException(displayMessage)
 
     /**
      * #722: one output of a batch. [amountSats] is whole sats. With
@@ -151,6 +166,7 @@ class TransactionComposer {
      * amount was the whole selection) at the value actually sent. Null
      * until a compose succeeds.
      */
+    @Volatile
     private var composedPayments: List<Payment>? = null
 
     fun getComposedPayments(): List<Payment>? = composedPayments
@@ -242,6 +258,10 @@ class TransactionComposer {
         explicitSelection: Boolean = false,
     ): Boolean {
         composeMutex.withLock {
+            // A new compose never leaves the previous result behind,
+            // even when it fails before building a transaction.
+            psbt = null
+            composedPayments = null
             // #635: the null check was dead - the field is declared
             // non-null, so a compose before any setPubKey crashed later
             // at selectPubKeyModel[0]. An empty list is the real "no
@@ -255,7 +275,6 @@ class TransactionComposer {
             balance = 0L
             composedAmountSats = null
             composedFeeSats = null
-            composedPayments = null
             if (payments.isEmpty()) {
                 throw ComposeException("No payments")
             }
@@ -331,6 +350,24 @@ class TransactionComposer {
             // standard output.
             val paymentScripts = payments.map { outputScriptFor(it.address) }
             checkPayments(payments, paymentScripts, fixedTotal, bDust.toLong())
+            // #722: a batch can never fit in MAX_BATCH_OUTPUTS outputs once
+            // it has more payments than that, whatever the change. A batch
+            // of exactly that many payments is checked once change is known.
+            if (payments.size > MAX_BATCH_OUTPUTS) {
+                throw tooManyOutputs()
+            }
+            // #722 / #775: interim safety net. A Postmix batch that pays a
+            // P2PKH or P2SH address can send its change back as that type,
+            // and Dojo only watches the Postmix key as native SegWit, so
+            // that change would not be tracked. A single Postmix payment
+            // keeps its existing behaviour.
+            if (accountIdx1 == POSTMIX_ACCOUNT_INDEX && payments.size > 1 &&
+                payments.any { isLegacyOrNested(it.address) }
+            ) {
+                throw ComposeException(
+                    "A Postmix batch cannot pay a legacy (1...) or nested SegWit (3...) address"
+                )
+            }
             val changeAddressForFee = getNextChangeAddress(accountIdx1, changeTypeForPayments(payments))
             val changeScriptForFee = changeAddressForFee?.takeIf { it.isNotEmpty() }
                 ?.let { outputScriptFor(it) }
@@ -462,7 +499,7 @@ class TransactionComposer {
                     // the coins (or the coins minus the fee) is not dust.
                     throw ComposeException("Not enough funds")
                 }
-                if (absorbed < bDust.toLong()) {
+                if (absorbed <= bDust.toLong()) {
                     throw ComposeException("Amount after fee is dust")
                 }
                 sentAmounts[absorbingIndex] = absorbed
@@ -517,6 +554,10 @@ class TransactionComposer {
             if (change < bDust.toLong() && change != 0L) {
                 throw ComposeException("Change is dust 2")
             }
+            // #722: at most MAX_BATCH_OUTPUTS outputs, counting change.
+            if (payments.size + (if (change > 0L) 1 else 0) > MAX_BATCH_OUTPUTS) {
+                throw tooManyOutputs()
+            }
             val changeAddress = changeAddressForFee
                 ?: throw ComposeException("Change address is invalid");
 
@@ -563,6 +604,8 @@ class TransactionComposer {
             } catch (e: Exception) {
                 throw ComposeException("Unable to create tx").apply { initCause(e) }
             }
+
+            builtTxFaultForTest?.invoke(transaction)
 
             psbt = PSBT(transaction)
 
@@ -745,6 +788,33 @@ class TransactionComposer {
 
             if (psbt != null) {
                 Timber.i("compose: ${fee} ${feeCallBack.hashCode()}")
+            }
+
+            // #722: the last word on the numbers. Everything above is the
+            // composer's own arithmetic; this reads the built PSBT back and
+            // refuses it unless the values balance and the fee is the fee
+            // for the chosen rate. A refusal drops the PSBT.
+            builtPsbtFaultForTest?.invoke(psbt ?: throw ValueBalanceException("Built transaction is missing"))
+            try {
+                // Publish the fee the built PSBT actually pays, including
+                // any allowed sub-dust remainder, so the review balances.
+                fee = guardValueBalance(
+                    built = psbt ?: throw ValueBalanceException("Built transaction is missing"),
+                    paymentScripts = paymentScripts,
+                    requestedPayments = payments.map { it.amountSats },
+                    selectedInputs = outPoints,
+                    changeScript = outputScriptFor(changeAddress),
+                    maxIndex = absorbingIndex,
+                )
+            } catch (e: CancellationException) {
+                psbt = null
+                throw e
+            } catch (e: ValueBalanceException) {
+                psbt = null
+                throw e
+            } catch (e: Exception) {
+                psbt = null
+                throw ValueBalanceException("Built transaction could not be verified").apply { initCause(e) }
             }
 
             composedAmountSats = amount
@@ -932,10 +1002,10 @@ class TransactionComposer {
                 var changeAddress = ""
                 changeECKey = address?.ecKey
                 val segwitAddress = SegwitAddress(ecKey?.pubKey, SentinelState.getNetworkParam())
-                if (accountIdx == 2147483646L && toAddrType == "P2SH") {
+                if (accountIdx == POSTMIX_ACCOUNT_INDEX && toAddrType == "P2SH") {
                     changeAddress = segwitAddress.address.toString()
                 }
-                else if (accountIdx == 2147483646L && toAddrType == "P2PKH") {
+                else if (accountIdx == POSTMIX_ACCOUNT_INDEX && toAddrType == "P2PKH") {
                     changeAddress = address!!.address.toString()
                 }
                 else {
@@ -967,6 +1037,261 @@ class TransactionComposer {
      */
     @VisibleForTesting
     internal var remainderDriftForTest: Long = 0L
+
+    /**
+     * Test seam, inert (null) in production: edits the transaction
+     * SendFactory built, before the PSBT is assembled, so a test can
+     * drive the refusals the value-balance guard exists for (a dropped
+     * change output, a miscomputed send max).
+     */
+    @VisibleForTesting
+    internal var builtTxFaultForTest: ((Transaction) -> Unit)? = null
+
+    /**
+     * Test seam, inert (null) in production: edits the assembled PSBT
+     * just before the value-balance guard reads it, so a test can move a
+     * chosen number of sats into the fee without touching a payment.
+     */
+    @VisibleForTesting
+    internal var builtPsbtFaultForTest: ((PSBT) -> Unit)? = null
+
+    /**
+     * #722: hard value-balance guard on the built PSBT.
+     *
+     * 1. Balance: the outputs are exactly the payments, each once and at
+     *    its amount, plus at most one change output; the fee read as
+     *    sum(inputs) - sum(outputs) is not negative; and sum(inputs) ==
+     *    sum(payments) + change + fee. Input values come from the PSBT's
+     *    own PSBT_IN_WITNESS_UTXO or PSBT_IN_NON_WITNESS_UTXO records,
+     *    never from composer state.
+     * 2. Fee: the fee must equal the fee for the chosen rate and the size
+     *    of the transaction as built. With no change output, a remainder
+     *    below the dust limit may go to the fee; anything more is
+     *    refused, never absorbed into the fee.
+     * 3. Send max: the max output is the selected total minus the other
+     *    payments minus the no-change fee, so the fee must equal that
+     *    no-change fee exactly; there is no change to hold a remainder.
+     * 4. Sanity cap: the fee must not exceed the fee at the highest rate
+     *    the fee controls allow ([CustomFee.MAX_SAT_PER_VB]) for this transaction's size.
+     */
+    private fun guardValueBalance(
+        built: PSBT,
+        paymentScripts: List<ByteArray>,
+        requestedPayments: List<Long>,
+        selectedInputs: List<MyTransactionOutPoint>,
+        changeScript: ByteArray,
+        maxIndex: Int,
+    ): Long {
+        fun refuse(reason: String): Nothing = throw ValueBalanceException(reason)
+        val tx = built.transaction ?: refuse("Built transaction is missing")
+        val params = tx.params ?: refuse("Network parameters unavailable")
+        val spendMax = maxIndex >= 0
+        if (paymentScripts.isEmpty() || paymentScripts.size != requestedPayments.size) {
+            refuse("Payment records do not match")
+        }
+
+        // The PSBT must spend exactly the selected coins, each once.
+        val selected = selectedInputs.map { it.hash.toString() + ":" + it.index }
+        val actualInputs = tx.inputs.map { input ->
+            val outpoint = input.outpoint ?: refuse("An input does not name the output it spends")
+            val hash = outpoint.hash ?: refuse("An input does not name the output it spends")
+            hash.toString() + ":" + outpoint.index
+        }
+        if (actualInputs.size != selected.size ||
+            actualInputs.toSet().size != actualInputs.size ||
+            actualInputs.toSet() != selected.toSet()
+        ) {
+            refuse("Transaction inputs do not match the selected coins")
+        }
+
+        // Inputs, from the PSBT's own UTXO records.
+        val spent = psbtSpentOutputs(built, tx, params)
+        var inputTotal = 0L
+        var p2pkh = 0
+        var p2sh = 0
+        var p2wpkh = 0
+        for (out in spent) {
+            val value = out.value.value
+            if (value < 0L || value > MAX_MONEY_SATS - inputTotal) {
+                refuse("Input value or input total is out of range")
+            }
+            inputTotal += value
+            val script = out.scriptBytes
+            when {
+                isP2wpkhScript(script) -> p2wpkh++
+                isP2shScript(script) -> p2sh++
+                isP2pkhScript(script) -> p2pkh++
+                else -> refuse("An input is not a supported address type")
+            }
+        }
+
+        // Outputs: each payment once, at the requested amount, plus change at most once.
+        val seen = BooleanArray(paymentScripts.size)
+        var paymentSum = 0L
+        var changeSum = 0L
+        var changeOutputs = 0
+        var outputSum = 0L
+        var maxValue = 0L
+        for (out in tx.outputs) {
+            val value = out.value.value
+            if (value < 0L || value > MAX_MONEY_SATS - outputSum) {
+                refuse("Output value or output total is out of range")
+            }
+            outputSum += value
+            val script = out.scriptBytes
+            val index = paymentScripts.indexOfFirst { it.contentEquals(script) }
+            if (index >= 0) {
+                if (seen[index]) refuse("A payment output appears twice")
+                seen[index] = true
+                if (index == maxIndex) {
+                    maxValue = value
+                } else if (value != requestedPayments[index]) {
+                    refuse("A payment output does not match the amount to send")
+                }
+                paymentSum += value
+            } else if (script.contentEquals(changeScript)) {
+                changeOutputs++
+                if (changeOutputs > 1) refuse("The change output appears twice")
+                changeSum = value
+            } else {
+                refuse("An output pays neither a payment nor the change")
+            }
+        }
+        if (seen.any { !it }) refuse("A payment output is missing")
+
+        val fee = inputTotal - outputSum
+        if (fee < 0L) refuse("The outputs are worth more than the inputs")
+
+        // Fee for the chosen rate and the transaction as built.
+        val outputScripts = tx.outputs.map { it.scriptBytes }
+        val intended = feeSats(
+            FeeUtil.getInstance().estimatedFeeForOutputs(p2pkh, p2sh, p2wpkh, outputScripts)
+        )
+        val excess = fee - intended
+        if (excess < 0L) {
+            refuse("Miner fee $fee is below the fee for the selected rate ($intended)")
+        }
+        // Sentinel uses one dust threshold for every change type.
+        val changeDust = bDust.toLong()
+        if (changeOutputs == 1 || spendMax) {
+            if (excess != 0L) {
+                refuse("Miner fee $fee does not match the fee for the selected rate ($intended)")
+            }
+        } else if (excess >= changeDust) {
+            refuse("Miner fee $fee is $excess sats above the fee for the selected rate ($intended)")
+        }
+        val reportedFee = intended + excess
+        if (inputTotal != paymentSum + changeSum + reportedFee) {
+            refuse("Transaction values do not balance")
+        }
+
+        if (spendMax) {
+            if (changeOutputs != 0) refuse("A maximum payment cannot create change")
+            val otherPayments = paymentSum - maxValue
+            if (maxValue != inputTotal - otherPayments - intended) {
+                refuse("The maximum payment does not match the inputs after other payments and fee")
+            }
+            if (fee != intended) {
+                refuse("Miner fee $fee does not match the fee for the selected rate ($intended)")
+            }
+            if (maxValue <= bDust.toLong()) {
+                refuse("The maximum payment is dust")
+            }
+        }
+
+        // Sanity cap. A high fee relative to the payments is a warning
+        // on the review diagram, not a refusal.
+        val size = FeeUtil.getInstance().estimatedSizeForOutputs(p2pkh, p2sh, p2wpkh, outputScripts)
+        val ceiling = feeSats(
+            FeeUtil.getInstance().calculateFee(
+                size,
+                BigInteger.valueOf(CustomFee.MAX_SAT_PER_VB.toLong() * 1000L)
+            )
+        )
+        if (fee > ceiling) {
+            throw FeeLimitException("Miner fee $fee is above the most the highest fee rate can charge ($ceiling)")
+        }
+        return reportedFee
+    }
+
+    /**
+     * The output each input of [tx] spends, read from the PSBT input
+     * maps: the witness UTXO itself, or the referenced output of the
+     * non-witness UTXO. When both are present they must agree.
+     */
+    private fun psbtSpentOutputs(
+        built: PSBT,
+        tx: Transaction,
+        params: NetworkParameters,
+    ): List<TransactionOutput> {
+        fun refuse(reason: String): Nothing = throw ValueBalanceException(reason)
+        val maps = ArrayList<ArrayList<com.samourai.wallet.psbt.PSBTEntry>>()
+        var current = ArrayList<com.samourai.wallet.psbt.PSBTEntry>()
+        for (entry in built.psbtInputs.orEmpty()) {
+            if (entry.key == null) {
+                maps.add(current)
+                current = ArrayList()
+            } else {
+                current.add(entry)
+            }
+        }
+        if (current.isNotEmpty()) maps.add(current)
+        if (tx.inputs.isEmpty() || maps.size != tx.inputs.size) {
+            refuse("PSBT input records do not match the transaction")
+        }
+        val witnessType = PSBT.PSBT_IN_WITNESS_UTXO.toInt() and 0xff
+        val nonWitnessType = PSBT.PSBT_IN_NON_WITNESS_UTXO.toInt() and 0xff
+        return maps.mapIndexed { i, map ->
+            var witness: TransactionOutput? = null
+            var nonWitness: TransactionOutput? = null
+            for (entry in map) {
+                val type = entry.keyType?.firstOrNull()?.toInt()?.and(0xff) ?: continue
+                if (type != witnessType && type != nonWitnessType) continue
+                val data = entry.data ?: refuse("An input value is missing from the PSBT")
+                try {
+                    if (type == witnessType) {
+                        if (witness != null) refuse("An input has duplicate PSBT value records")
+                        witness = TransactionOutput(params, null, data, 0)
+                    } else {
+                        if (nonWitness != null) refuse("An input has duplicate PSBT value records")
+                        val prev = Transaction(params, data)
+                        val outpoint = tx.getInput(i.toLong()).outpoint
+                            ?: refuse("An input does not name the output it spends")
+                        if (prev.hash != outpoint.hash) {
+                            refuse("An input's previous transaction does not match the coin it spends")
+                        }
+                        val index = outpoint.index
+                        if (index < 0L || index >= prev.outputs.size) {
+                            refuse("An input does not name the output it spends")
+                        }
+                        nonWitness = prev.getOutput(index)
+                    }
+                } catch (e: ValueBalanceException) {
+                    throw e
+                } catch (e: Exception) {
+                    refuse("An input value in the PSBT could not be read")
+                }
+            }
+            val w = witness
+            val n = nonWitness
+            if (w != null && n != null &&
+                (w.value.value != n.value.value || !w.scriptBytes.contentEquals(n.scriptBytes))
+            ) {
+                refuse("An input's PSBT records disagree about its value")
+            }
+            w ?: n ?: refuse("An input value is missing from the PSBT")
+        }
+    }
+
+    private fun isP2wpkhScript(s: ByteArray): Boolean =
+        s.size == 22 && s[0] == 0x00.toByte() && s[1] == 0x14.toByte()
+
+    private fun isP2shScript(s: ByteArray): Boolean =
+        s.size == 23 && s[0] == 0xa9.toByte() && s[1] == 0x14.toByte() && s[22] == 0x87.toByte()
+
+    private fun isP2pkhScript(s: ByteArray): Boolean =
+        s.size == 25 && s[0] == 0x76.toByte() && s[1] == 0xa9.toByte() &&
+            s[2] == 0x14.toByte() && s[23] == 0x88.toByte() && s[24] == 0xac.toByte()
 
     companion object {
         private const val TAG = "TransactionComposer"
@@ -1039,6 +1364,23 @@ class TransactionComposer {
                 }
             }
         }
+
+        /**
+         * #722: the most outputs one batch may have, counting change.
+         * Hardware signers list about this many outputs on their summary.
+         */
+        internal const val MAX_BATCH_OUTPUTS = 10
+
+        /** The hardened account index of the Postmix account. */
+        internal const val POSTMIX_ACCOUNT_INDEX = 2147483646L
+
+        private fun tooManyOutputs(): ComposeException = ComposeException(
+            "A transaction can have at most $MAX_BATCH_OUTPUTS outputs, counting change"
+        )
+
+        /** True for a P2PKH (1...) or P2SH (3...) address. */
+        internal fun isLegacyOrNested(address: String): Boolean =
+            paymentScriptType(address).let { it == "P2PKH" || it == "P2SH" }
 
         /** 21 million BTC in sats. */
         internal const val MAX_MONEY_SATS = 2_100_000_000_000_000L

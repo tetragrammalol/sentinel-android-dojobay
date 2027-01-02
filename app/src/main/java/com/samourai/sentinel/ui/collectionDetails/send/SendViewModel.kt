@@ -1176,7 +1176,12 @@ class SendViewModel : ViewModel() {
         // #729: the label rides only if it is for the very address this
         // review pays; it is written when a broadcast pays it.
         val pendingLabel = labelDraft?.takeIf { it.address == address }
-        reviewedPsbt = ReviewedPsbt(raw.copyOf(), outpoints, address, pendingLabel, reviewedOffer())
+        // #722: capture every payment address with the snapshot, so the
+        // review's fee warning compares the fee with the sum of payments.
+        val batchPaymentAddresses = transactionComposer.getComposedPayments()
+            ?.takeIf { it.size > 1 }
+            ?.map { it.address }
+        reviewedPsbt = ReviewedPsbt(raw.copyOf(), outpoints, address, pendingLabel, reviewedOffer(), batchPaymentAddresses)
         // #873: a composed PSBT ends the pre-compose swap advisory.
         _autoSwapAdvisory.value = null
         // #730: the review's offer state starts from the phase the
@@ -1264,19 +1269,26 @@ class SendViewModel : ViewModel() {
                 val addressLabels = snapshot.pendingLabel
                     ?.let { storedAddressLabels + (it.address to it.label) }
                     ?: storedAddressLabels
+                val batchPayments = snapshot.batchPaymentAddresses?.takeIf { it.size > 1 }
                 val ownOutputs = identifyPaymentCollections(
                     destination, params, collections, activeIsTestnet, pickedCollectionId,
+                    batchPaymentAddresses = batchPayments,
                 ) { ensureActive() }
                 // #729 item 3: the review says when the payment still
                 // goes to a used own address (the user kept it, or it
                 // was never typed through the card). Display only.
-                val reused = try {
-                    reuseVerdictFor(destination, params, ownOutputs, collections, activeIsTestnet)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Timber.e(e, "tx diagram: used own address check failed")
-                    null
+                val reusedOutputs = buildMap {
+                    for (payment in batchPayments ?: listOf(destination)) {
+                        val reused = try {
+                            reuseVerdictFor(payment, params, ownOutputs, collections, activeIsTestnet)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Timber.e(e, "tx diagram: used own address check failed")
+                            null
+                        }
+                        reused?.let { put(ownScriptKey(scriptForAddress(payment, params)), it) }
+                    }
                 }
                 diagramFor(
                     inputs = inputs,
@@ -1291,9 +1303,8 @@ class SendViewModel : ViewModel() {
                     // Whirlpool advisory.
                     destinationFromPicker = pickedCollectionId != null,
                     ownFreshness = ownFreshness,
-                    reusedOutputs = reused
-                        ?.let { mapOf(ownScriptKey(scriptForAddress(destination, params)) to it) }
-                        .orEmpty(),
+                    reusedOutputs = reusedOutputs,
+                    batchPaymentAddresses = snapshot.batchPaymentAddresses,
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -1332,11 +1343,13 @@ class SendViewModel : ViewModel() {
         collections: List<PubKeyCollection>,
         activeIsTestnet: Boolean,
         pickedCollectionId: String?,
+        batchPaymentAddresses: List<String>? = null,
         checkCancelled: () -> Unit,
     ): Map<String, List<OwnOutputMatch>> {
         val found = try {
             identifyOwnOutputs(
-                scripts = listOf(scriptForAddress(destination, params)),
+                scripts = (batchPaymentAddresses ?: listOf(destination))
+                    .map { scriptForAddress(it, params) },
                 collections = collections,
                 params = params,
                 activeIsTestnet = activeIsTestnet,
@@ -2363,6 +2376,8 @@ class SendViewModel : ViewModel() {
         val pendingLabel: PendingDestinationLabel.Entry?,
         /** #730: the automatic offer this review pays, when the destination is a verified own pick. */
         val offer: ReviewedOffer?,
+        /** #722: every payment address of a reviewed batch, captured with its bytes. */
+        val batchPaymentAddresses: List<String>? = null,
     )
 }
 

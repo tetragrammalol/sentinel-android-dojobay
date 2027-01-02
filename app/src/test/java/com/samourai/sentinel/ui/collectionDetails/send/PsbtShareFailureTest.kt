@@ -507,12 +507,12 @@ class PsbtShareFailureTest {
         val snapshotClass = Class.forName(
             SendViewModel::class.java.name + "\$ReviewedPsbt"
         )
-        val ctor = snapshotClass.declaredConstructors.first().apply {
+        val ctor = snapshotClass.declaredConstructors.single { !it.isSynthetic }.apply {
             isAccessible = true
         }
         fieldOf(vm, "reviewedPsbt").set(
             vm,
-            ctor.newInstance(bytes, emptySet<String>(), "", null, null),
+            ctor.newInstance(bytes, emptySet<String>(), "", null, null, null),
         )
         @Suppress("UNCHECKED_CAST")
         (fieldOf(vm, "_psbt").get(vm) as MutableLiveData<String>).value =

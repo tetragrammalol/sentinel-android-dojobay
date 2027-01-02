@@ -315,8 +315,8 @@ class SendFragmentAmountTest {
     /** What makeTx leaves behind: a held snapshot and its published hex. */
     private fun plantSnapshot(vm: SendViewModel, bytes: ByteArray, idle: Boolean = true) {
         val snapshotClass = Class.forName(SendViewModel::class.java.name + "\$ReviewedPsbt")
-        val ctor = snapshotClass.declaredConstructors.first().apply { isAccessible = true }
-        fieldOf(vm, "reviewedPsbt").set(vm, ctor.newInstance(bytes, emptySet<String>(), "", null, null))
+        val ctor = snapshotClass.declaredConstructors.single { !it.isSynthetic }.apply { isAccessible = true }
+        fieldOf(vm, "reviewedPsbt").set(vm, ctor.newInstance(bytes, emptySet<String>(), "", null, null, null))
         @Suppress("UNCHECKED_CAST")
         (fieldOf(vm, "_psbt").get(vm) as MutableLiveData<String>).value =
             org.bouncycastle.util.encoders.Hex.toHexString(bytes)

@@ -779,13 +779,13 @@ class MultiOutputComposeTest {
     }
 
     @Test
-    fun theSpendAllRestIsAcceptedAtTheDustLimitAndRefusedBelowIt() {
-        // L1: the absorbed leftover is compared with < 546, so 546 is a
-        // valid rest and 545 is refused, on both the batch and the
+    fun theSpendAllRestIsAcceptedAboveTheDustLimitAndRefusedAtOrBelowIt() {
+        // The absorbed leftover must be above 546, so 547 is a
+        // valid rest and 546 is refused, on both the batch and the
         // single-payment absorb path.
         val noChangeP2wpkh = 110L // #797: 79 + 31
-        val acceptedCoin = 546L + noChangeP2wpkh
-        val refusedCoin = 545L + noChangeP2wpkh
+        val acceptedCoin = 547L + noChangeP2wpkh
+        val refusedCoin = 546L + noChangeP2wpkh
         assertTrue(
             legacy(P2WPKH, 0L, listOf(wallet.funded(acceptedCoin, 0)), spendAll = true).startsWith("in=")
         )
@@ -807,9 +807,16 @@ class MultiOutputComposeTest {
         val coin = 100_000L
         assertTrue(
             batch(
-                listOf(pay(P2TR, coin - 546L - noChangeBatch), payRest(P2WPKH)),
+                listOf(pay(P2TR, coin - 547L - noChangeBatch), payRest(P2WPKH)),
                 listOf(wallet.funded(coin, 2))
             ).startsWith("in=")
+        )
+        assertEquals(
+            "refused ComposeException: Amount after fee is dust",
+            batch(
+                listOf(pay(P2TR, coin - 546L - noChangeBatch), payRest(P2WPKH)),
+                listOf(wallet.funded(coin, 4))
+            )
         )
         assertEquals(
             "refused ComposeException: Amount after fee is dust",
@@ -974,6 +981,847 @@ class MultiOutputComposeTest {
         val unknown = TransactionComposer.outputScriptsForFee(listOf(a), null, withChange = true)
         assertEquals(2, unknown.size)
         assertEquals(0, unknown[1].size)
+    }
+
+    // ---- #722 step 3: change and output-shuffle rules ----
+
+    private fun changeTypeOf(done: Composed, from: Wallet): String {
+        for (type in listOf("P2PKH", "P2SH", "P2WPKH")) {
+            val script = scriptFromXpub(from, chain = 1, index = CHANGE_INDEX, changeType = type)
+            if (done.tx.outputs.any { it.scriptBytes.contentEquals(script) }) return type
+        }
+        return "none"
+    }
+
+    @Test
+    fun changeAlwaysUsesTheSendingCollectionsOwnAddressType() {
+        val params = SentinelState.getNetworkParam()!!
+        val bip44 = Wallet(params, purpose = 44)
+        val bip49 = Wallet(params, purpose = 49)
+        val bip84 = Wallet(params, purpose = 84)
+        val pool = { from: Wallet -> listOf(from.funded(2_000_000L, 0)) }
+        // Every payee type, alone and mixed in a batch.
+        val mixes = listOf(
+            listOf(P2PKH), listOf(P2SH), listOf(P2WPKH), listOf(P2WSH), listOf(P2TR),
+            listOf(P2PKH, P2SH, P2TR), listOf(P2TR, P2WSH, P2PKH, P2SH),
+        )
+        for ((from, own) in listOf(bip44 to "P2PKH", bip49 to "P2SH", bip84 to "P2WPKH")) {
+            for (mix in mixes) {
+                val payments = mix.mapIndexed { i, a -> pay(a, 20_000L + i) }
+                val done = composeBatch(composer(from), payments, pool(from))
+                assertEquals("$own collection paying $mix", payments.size + 1, done.tx.outputs.size)
+                assertEquals("$own collection paying $mix", own, changeTypeOf(done, from))
+            }
+        }
+    }
+
+    @Test
+    fun aSinglePostmixPaymentStillSendsChangeInThePaymentType() {
+        val pool = listOf(postmix.funded(1_000_000L, 0))
+        for ((address, own) in listOf(P2PKH to "P2PKH", P2SH to "P2SH", P2WPKH to "P2WPKH", P2TR to "P2WPKH")) {
+            val done = composeBatch(composer(postmix), listOf(pay(address, 50_000L)), pool)
+            assertEquals(address, own, changeTypeOf(done, postmix))
+        }
+    }
+
+    @Test
+    fun changeIsRederivableFromTheAccountKeyAfterTheShuffle() {
+        val params = SentinelState.getNetworkParam()!!
+        val bip49 = Wallet(params, purpose = 49).also { it.pub.fingerPrint = it.masterFingerprint }
+        val payments = listOf(pay(bip49.receiveAddress(2), 30_000L), pay(P2TR, 40_000L), pay(P2PKH, 50_000L))
+        val positions = HashSet<Int>()
+        repeat(40) {
+            val done = composeBatch(composer(bip49), payments, listOf(bip49.funded(1_000_000L, 0)))
+            // Find the one output that carries a derivation, then re-derive
+            // the key from the account xpub at the path written there.
+            val labelled = done.outputMaps.indices.filter { derivationEntries(done.outputMaps[it]).isNotEmpty() }
+            assertEquals(1, labelled.size)
+            val pos = labelled.single()
+            positions.add(pos)
+            val entry = derivationEntries(done.outputMaps[pos]).single()
+            val path = parseBip32Derivation(entry.value)
+            assertEquals(1, path.chain)
+            assertEquals(CHANGE_INDEX, path.index)
+            assertEquals(49, path.purpose)
+            assertArrayEquals(Hex.decode(bip49.masterFingerprint), path.fingerprint)
+            val rederived = scriptFromXpub(bip49, chain = path.chain, index = path.index, changeType = "P2SH")
+            assertArrayEquals("change script re-derived at the written path", rederived, done.tx.outputs[pos].scriptBytes)
+            assertArrayEquals(pubFromXpub(bip49, path.chain, path.index), entry.keyData)
+            // The own receive address payment is not the change.
+            val ownScript = scriptOf(bip49.receiveAddress(2))
+            assertFalse(ownScript.contentEquals(rederived))
+        }
+        assertTrue("change landed in more than one position", positions.size > 1)
+    }
+
+    @Test
+    fun aPaymentToOurOwnChangeAddressIsRefusedRatherThanMarkedChange() {
+        val params = SentinelState.getNetworkParam()!!
+        val hd = HD_Account(params, wallet.zpub, "", 0)
+        val ownChange = SegwitAddress(hd.getChain(1).getAddressAt(CHANGE_INDEX).ecKey.pubKey, params).bech32AsString
+        val pool = listOf(wallet.funded(1_000_000L, 0))
+        assertEquals(
+            "refused ChangeIsDestinationException: Change address is the destination",
+            batch(listOf(pay(P2TR, 30_000L), pay(ownChange, 40_000L)), pool)
+        )
+    }
+
+    @Test
+    fun aBatchIsCappedAtTenOutputsCountingChange() {
+        val pool = listOf(wallet.funded(5_000_000L, 0))
+        val tooMany = "refused ComposeException: A transaction can have at most 10 outputs, counting change"
+        fun pays(n: Int) = (0 until n).map { pay(wallet.receiveAddress(10 + it), 20_000L + it) }
+
+        // Nine payments plus change: ten outputs, allowed.
+        val nine = composeBatch(composer(), pays(9), pool)
+        assertEquals(10, nine.tx.outputs.size)
+        // Ten payments plus change: eleven outputs, refused.
+        assertEquals(tooMany, batch(pays(10), pool))
+        // Eleven payments: refused whatever the change.
+        assertEquals(tooMany, batch(pays(11), pool))
+        assertEquals(tooMany, batch(pays(10) + listOf(payRest(wallet.receiveAddress(40))), pool))
+
+        // Ten payments with no change: ten outputs, allowed. A spend-all
+        // tenth payment, and an exact fill.
+        val tenRest = composeBatch(composer(), pays(9) + listOf(payRest(wallet.receiveAddress(40))), pool)
+        assertEquals(10, tenRest.tx.outputs.size)
+        assertTrue(tenRest.tx.outputs.none { it.scriptBytes.contentEquals(wallet.changeScript) })
+        // #797: one P2WPKH input, ten P2WPKH outputs, no change: 79 + 310 = 389 vB
+        val exactPool = listOf(wallet.funded(pays(10).sumOf { it.amountSats } + 389L, 0))
+        val exact = composeBatch(composer(), pays(10), exactPool)
+        assertEquals(10, exact.tx.outputs.size)
+        assertEquals(389L, exact.fee)
+        // One sat more leaves change, which would be the eleventh output.
+        assertEquals(tooMany, batch(pays(10), listOf(wallet.funded(pays(10).sumOf { it.amountSats } + 100_000L, 0))))
+    }
+
+    @Test
+    fun aPostmixBatchRefusesLegacyAndNestedPayees() {
+        val pool = listOf(postmix.funded(2_000_000L, 0))
+        val refused =
+            "refused ComposeException: A Postmix batch cannot pay a legacy (1...) or nested SegWit (3...) address"
+        assertEquals(refused, batch(listOf(pay(P2WPKH, 30_000L), pay(P2PKH, 40_000L)), pool, from = postmix))
+        assertEquals(refused, batch(listOf(pay(P2SH, 30_000L), pay(P2TR, 40_000L)), pool, from = postmix))
+        assertEquals(refused, batch(listOf(pay(P2WPKH, 30_000L), payRest(P2SH)), pool, from = postmix))
+        // A single Postmix payment to a legacy or nested address is unchanged.
+        for (address in listOf(P2PKH, P2SH)) {
+            val done = composeBatch(composer(postmix), listOf(pay(address, 50_000L)), pool)
+            assertEquals(2, done.tx.outputs.size)
+        }
+        // A Postmix batch of native SegWit and Taproot payees is allowed,
+        // and its change is native SegWit.
+        val ok = composeBatch(
+            composer(postmix),
+            listOf(pay(P2WPKH, 30_000L), pay(P2TR, 40_000L), pay(P2WSH, 50_000L)),
+            pool
+        )
+        assertEquals(4, ok.tx.outputs.size)
+        assertEquals("P2WPKH", changeTypeOf(ok, postmix))
+        // Other collections are not affected by the Postmix rule.
+        val deposit = composeBatch(composer(), listOf(pay(P2PKH, 30_000L), pay(P2SH, 40_000L)), listOf(wallet.funded(2_000_000L, 0)))
+        assertEquals(3, deposit.tx.outputs.size)
+    }
+
+    @Test
+    fun aSendMaxPaymentInABatchTakesTheSelectedCoinsMinusTheOtherPaymentsAndTheFee() {
+        // Pinned coins: the max payee gets exactly the selected total minus
+        // the fixed payments minus the no-change fee.
+        val pinned = listOf(wallet.funded(300_000L, 0), wallet.funded(150_000L, 1))
+        val composer = composer()
+        val done = composeBatch(
+            composer,
+            listOf(pay(P2TR, 100_000L), pay(P2SH, 50_000L), payRest(P2WPKH)),
+            pinned,
+            explicit = true
+        )
+        // #797: two P2WPKH inputs 148, outputs 43 + 32 + 31, no change
+        assertEquals(254L, done.fee)
+        assertEquals(3, done.tx.outputs.size)
+        assertEquals(450_000L - 150_000L - 254L, valueTo(done, P2WPKH))
+        assertEquals(100_000L, valueTo(done, P2TR))
+        assertEquals(50_000L, valueTo(done, P2SH))
+        // Nothing left over for the max payee beyond dust is refused clearly.
+        assertEquals(
+            "refused ComposeException: Amount after fee is dust",
+            batch(listOf(pay(P2TR, 449_500L), payRest(P2WPKH)), pinned, explicit = true)
+        )
+        assertEquals(
+            "refused ComposeException: Only one payment can spend the rest",
+            batch(listOf(payRest(P2TR), pay(P2SH, 1_000L), payRest(P2WPKH)), pinned, explicit = true)
+        )
+    }
+
+    // ---- value-balance guard ----
+
+    /** Input values as the PSBT itself records them, read independently of the composer. */
+    private fun psbtInputSum(composer: TransactionComposer): Long {
+        val decoded = decode(composer.getPSBT()?.toBytes() ?: error("composer returned no PSBT"))
+        val params = SentinelState.getNetworkParam()!!
+        return decoded.inputMaps.mapIndexed { i, map ->
+            val witness = map.firstOrNull { it.keyType == (PSBT.PSBT_IN_WITNESS_UTXO.toInt() and 0xff) }
+            val nonWitness = map.firstOrNull { it.keyType == (PSBT.PSBT_IN_NON_WITNESS_UTXO.toInt() and 0xff) }
+            when {
+                witness != null -> TransactionOutput(params, null, witness.value, 0).value.value
+                nonWitness != null -> Transaction(params, nonWitness.value)
+                    .getOutput(decoded.tx.getInput(i.toLong()).outpoint.index).value.value
+                else -> error("input $i has no UTXO record")
+            }
+        }.sum()
+    }
+
+    private fun assertBalances(
+        composer: TransactionComposer,
+        payments: List<String>,
+        change: ByteArray?,
+        feeAbovePayments: Boolean = false,
+    ) {
+        val decoded = decode(composer.getPSBT()?.toBytes() ?: error("composer returned no PSBT"))
+        val inputs = psbtInputSum(composer)
+        val scripts = payments.map { scriptOf(it) }
+        val paid = decoded.tx.outputs.filter { o -> scripts.any { it.contentEquals(o.scriptBytes) } }.sumOf { it.value.value }
+        val changeValue = if (change == null) 0L else decoded.tx.outputs.filter { it.scriptBytes.contentEquals(change) }.sumOf { it.value.value }
+        val fee = inputs - decoded.tx.outputs.sumOf { it.value.value }
+        assertEquals(composer.getComposedFeeSats(), fee)
+        assertEquals("inputs == payments + change + fee", inputs, paid + changeValue + fee)
+        if (feeAbovePayments) {
+            assertTrue("fee $fee is above payments $paid", fee > paid)
+        } else {
+            assertTrue("fee $fee is not above payments $paid", fee <= paid)
+        }
+    }
+
+    private fun refusalOf(composer: TransactionComposer, block: suspend (TransactionComposer) -> Boolean): Throwable? =
+        runBlocking {
+            withTimeout(20_000) {
+                val fee = async { composer.getMinerFee().receive() }
+                try {
+                    block(composer)
+                    fee.await()
+                    null
+                } catch (e: TransactionComposer.ComposeException) {
+                    fee.cancel()
+                    e
+                }
+            }
+        }
+
+    @Test
+    fun theValueBalanceHoldsForSingleBatchSendMaxAndNoChangeTransactions() {
+        // single payment with change
+        var c = composer()
+        composeBatch(c, listOf(pay(P2WPKH, 50_000L)), listOf(wallet.funded(1_000_000L, 0)))
+        assertBalances(c, listOf(P2WPKH), wallet.changeScript)
+
+        // batch with change
+        c = composer()
+        composeBatch(c, listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L), pay(P2SH, 30_000L)), listOf(wallet.funded(1_000_000L, 0)))
+        assertBalances(c, listOf(P2WPKH, P2TR, P2SH), wallet.changeScript)
+
+        // single spend-all
+        c = composer()
+        runBlocking {
+            withTimeout(20_000) {
+                val fee = async { c.getMinerFee().receive() }
+                assertTrue(c.compose(ArrayList(listOf(wallet.funded(300_000L, 0).utxo, wallet.funded(200_000L, 1).utxo)), P2TR, 1000L, 0L, spendAll = true))
+                fee.await()
+            }
+        }
+        assertBalances(c, listOf(P2TR), null)
+
+        // batch send max on pinned coins
+        c = composer()
+        composeBatch(c, listOf(pay(P2TR, 100_000L), payRest(P2WPKH)), listOf(wallet.funded(300_000L, 0), wallet.funded(150_000L, 1)), explicit = true)
+        assertBalances(c, listOf(P2TR, P2WPKH), null)
+
+        // batch that fits exactly, no change
+        val feeNoChange = 153L
+        c = composer()
+        composeBatch(c, listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)), listOf(wallet.funded(90_000L + feeNoChange, 0)))
+        assertBalances(c, listOf(P2WPKH, P2TR), null)
+
+        // legacy and nested inputs, whose values ride in the non-witness UTXO
+        for (purpose in listOf(44, 49)) {
+            val from = Wallet(SentinelState.getNetworkParam()!!, purpose = purpose)
+            c = composer(from)
+            composeBatch(c, listOf(pay(P2WPKH, 50_000L)), listOf(from.funded(1_000_000L, 0)))
+            assertBalances(c, listOf(P2WPKH), from.changeScript)
+        }
+    }
+
+    @Test
+    fun aDroppedChangeOutputIsRefusedInsteadOfBecomingFee() {
+        val c = composer().apply {
+            builtTxFaultForTest = { tx ->
+                val kept = tx.outputs.filterNot { it.scriptBytes.contentEquals(wallet.changeScript) }
+                tx.clearOutputs()
+                kept.forEach { tx.addOutput(it) }
+            }
+        }
+        val failure = refusalOf(c) {
+            it.composePayments(ArrayList(listOf(wallet.funded(1_000_000L, 0).utxo)), listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)), 1000L)
+        }
+        assertTrue("got $failure", failure is TransactionComposer.ValueBalanceException)
+        assertEquals(null, c.getPSBT())
+        assertEquals(null, c.getComposedFeeSats())
+    }
+
+    @Test
+    fun aMiscomputedSendMaxIsRefused() {
+        // The max output loses 50,000 sats, which would go to the miners.
+        val c = composer().apply {
+            builtTxFaultForTest = { tx ->
+                val max = tx.outputs.first { it.scriptBytes.contentEquals(scriptOf(P2WPKH)) }
+                max.value = Coin.valueOf(max.value.value - 50_000L)
+            }
+        }
+        val failure = refusalOf(c) {
+            it.composePayments(
+                ArrayList(listOf(wallet.funded(300_000L, 0).utxo, wallet.funded(150_000L, 1).utxo)),
+                listOf(pay(P2TR, 100_000L), payRest(P2WPKH)),
+                1000L,
+                explicitSelection = true
+            )
+        }
+        assertTrue("got $failure", failure is TransactionComposer.ValueBalanceException)
+        assertEquals(null, c.getPSBT())
+
+        // A single spend-all whose output is short by more than dust.
+        val single = composer().apply {
+            builtTxFaultForTest = { tx ->
+                val out = tx.outputs[0]
+                out.value = Coin.valueOf(out.value.value - 5_000L)
+            }
+        }
+        val singleFailure = refusalOf(single) {
+            it.compose(ArrayList(listOf(wallet.funded(500_000L, 0).utxo)), P2TR, 1000L, 0L, spendAll = true)
+        }
+        assertTrue("got $singleFailure", singleFailure is TransactionComposer.ValueBalanceException)
+    }
+
+    /**
+     * Raises the witness value recorded for native SegWit input 0.
+     * The previous-transaction record is removed from this faulty PSBT:
+     * keeping it would describe the original input, and rewriting it
+     * would not match the transaction id the input spends.
+     */
+    private fun raiseRecordedInput(built: PSBT, by: Long) {
+        val params = SentinelState.getNetworkParam()!!
+        built.setPsbtInputs(ArrayList(built.psbtInputs))
+        built.psbtInputs.removeAll { entry ->
+            entry.keyType?.firstOrNull()?.toInt()?.and(0xff) == (PSBT.PSBT_IN_NON_WITNESS_UTXO.toInt() and 0xff)
+        }
+        val index = built.transaction.getInput(0).outpoint.index
+        for (entry in built.psbtInputs) {
+            val type = entry.keyType?.firstOrNull()?.toInt()?.and(0xff) ?: continue
+            if (type == (PSBT.PSBT_IN_WITNESS_UTXO.toInt() and 0xff)) {
+                val out = TransactionOutput(params, null, entry.data, 0)
+                out.value = Coin.valueOf(out.value.value + by)
+                entry.data = out.bitcoinSerialize()
+            } else if (type == (PSBT.PSBT_IN_NON_WITNESS_UTXO.toInt() and 0xff)) {
+                val prev = Transaction(params, entry.data)
+                val out = prev.getOutput(index)
+                out.value = Coin.valueOf(out.value.value + by)
+                entry.data = prev.bitcoinSerialize()
+            }
+        }
+    }
+
+    @Test
+    fun aNoChangeRemainderBelowDustMayGoToTheFeeButNotDustOrMore() {
+        // The composer refuses dust change, so a sub-dust remainder only
+        // reaches the fee through a fault. Raise the input value the PSBT
+        // records, which leaves every payment as it was and moves the
+        // difference into the fee.
+        val feeNoChange = 153L
+        fun noChangeBatch(extra: Long): Pair<TransactionComposer, Throwable?> {
+            val c = composer().apply { builtPsbtFaultForTest = { raiseRecordedInput(it, extra) } }
+            val failure = refusalOf(c) {
+                it.composePayments(
+                    ArrayList(listOf(wallet.funded(90_000L + feeNoChange, 0).utxo)),
+                    listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)),
+                    1000L
+                )
+            }
+            return c to failure
+        }
+        val dust = 546L
+        val (allowed, allowedFailure) = noChangeBatch(dust - 1)
+        assertEquals("a remainder below dust goes to the fee", null, allowedFailure)
+        val allowedTx = decode(allowed.getPSBT()!!.toBytes()!!).tx
+        assertEquals(feeNoChange + dust - 1, psbtInputSum(allowed) - allowedTx.outputs.sumOf { it.value.value })
+        assertEquals("the reported fee includes the remainder", feeNoChange + dust - 1, allowed.getComposedFeeSats())
+
+        val (refused, refusedFailure) = noChangeBatch(dust)
+        assertTrue("got $refusedFailure", refusedFailure is TransactionComposer.ValueBalanceException)
+        assertEquals(null, refused.getPSBT())
+
+        // With a change output, even one sat above the fee for the rate is refused.
+        val withChange = composer().apply { builtPsbtFaultForTest = { raiseRecordedInput(it, 1L) } }
+        val changeFailure = refusalOf(withChange) {
+            it.composePayments(ArrayList(listOf(wallet.funded(1_000_000L, 0).utxo)), listOf(pay(P2WPKH, 50_000L)), 1000L)
+        }
+        assertTrue("got $changeFailure", changeFailure is TransactionComposer.ValueBalanceException)
+
+        // A send max never leaves a remainder to the fee either.
+        val max = composer().apply { builtPsbtFaultForTest = { raiseRecordedInput(it, 1L) } }
+        val maxFailure = refusalOf(max) {
+            it.composePayments(
+                ArrayList(listOf(wallet.funded(300_000L, 0).utxo, wallet.funded(150_000L, 1).utxo)),
+                listOf(pay(P2TR, 100_000L), payRest(P2WPKH)),
+                1000L,
+                explicitSelection = true
+            )
+        }
+        assertTrue("got $maxFailure", maxFailure is TransactionComposer.ValueBalanceException)
+    }
+
+    /** The review diagram of what [composer] built, as the Send screen builds it. */
+    private fun reviewPage(composer: TransactionComposer): TxDiagramPage {
+        val decoded = decode(composer.getPSBT()?.toBytes() ?: error("composer returned no PSBT"))
+        val payments = composer.getComposedPayments()!!.map { it.address }
+        return paginateTxDiagram(
+            diagramFor(
+                inputs = listOf(TxDiagramInput("inputs", psbtInputSum(composer))),
+                outputs = decoded.tx.outputs.map { TxDiagramOutput(it.scriptBytes, it.value.value) },
+                destinationAddress = payments.first(),
+                params = SentinelState.getNetworkParam()!!,
+                coinLabels = emptyMap(),
+                addressLabels = emptyMap(),
+                batchPaymentAddresses = payments.takeIf { it.size > 1 },
+            )
+        )
+    }
+
+    @Test
+    fun aFeeAboveThePaymentsIsBuiltAndWarnedAbout() {
+        // A corrupted composer is still refused, whatever the fee warning.
+        val c = composer().apply {
+            builtTxFaultForTest = { tx ->
+                val kept = tx.outputs.filterNot { it.scriptBytes.contentEquals(wallet.changeScript) }
+                tx.clearOutputs()
+                kept.forEach { tx.addOutput(it) }
+            }
+        }
+        val failure = refusalOf(c) {
+            it.composePayments(ArrayList(listOf(wallet.funded(5_000_000L, 0).utxo)), listOf(pay(P2WPKH, 10_000L)), 1000L)
+        }
+        assertTrue("got $failure", failure is TransactionComposer.ValueBalanceException)
+
+        val elevated = SuggestedFee()
+        elevated.defaultPerKB = BigInteger.valueOf(10_000L) // 10 sat/vB
+        FeeUtil.getInstance().suggestedFee = elevated
+
+        val small = composer()
+        composeBatch(small, listOf(pay(P2WPKH, 700L), pay(P2TR, 700L)), listOf(wallet.funded(1_000_000L, 0)))
+        assertEquals(1_840L, small.getComposedFeeSats())
+        assertBalances(small, listOf(P2WPKH, P2TR), wallet.changeScript, feeAbovePayments = true)
+        val batchPage = reviewPage(small)
+        assertTrue(batchPage.feeIsHigh)
+        assertTrue(batchPage.feeExceedsPayments)
+        assertEquals(com.samourai.sentinel.R.string.send_tx_diagram_fee_exceeds_payments, highFeeWarningRes(batchPage))
+
+        val single = composer()
+        composeBatch(single, listOf(pay(P2WPKH, 700L)), listOf(wallet.funded(1_000_000L, 0)))
+        assertBalances(single, listOf(P2WPKH), wallet.changeScript, feeAbovePayments = true)
+        val singlePage = reviewPage(single)
+        assertTrue(singlePage.feeIsHigh)
+        assertTrue(singlePage.feeExceedsPayments)
+        assertEquals(com.samourai.sentinel.R.string.send_tx_diagram_fee_exceeds_payment, highFeeWarningRes(singlePage))
+
+        // A fee rate above the highest rate the fee controls allow is still refused.
+        val suggested = SuggestedFee()
+        suggested.defaultPerKB = BigInteger.valueOf(2_000_000L) // 2000 sat/vB
+        FeeUtil.getInstance().suggestedFee = suggested
+        for (payments in listOf(
+            listOf(pay(P2WPKH, 1_000_000L)),
+            listOf(pay(P2WPKH, 1_000_000L), pay(P2TR, 1_000_000L)),
+            listOf(pay(P2WPKH, 700L), pay(P2TR, 700L)),
+        )) {
+            val high = composer()
+            val highFailure = refusalOf(high) {
+                it.composePayments(ArrayList(listOf(wallet.funded(5_000_000L, 0).utxo)), payments, 1000L)
+            }
+            assertTrue("got $highFailure", highFailure is TransactionComposer.FeeLimitException)
+            assertEquals(null, high.getPSBT())
+            assertTrue(highFailure!!.message!!.contains("highest fee rate"))
+        }
+    }
+
+    @Test
+    fun theHighFeeWarningUsesTheSumOfBatchPaymentsWithoutChange() {
+        // One P2WPKH input: 79 + 31 + 43 + 31 for change = 184 sats
+        // at 1 sat/vB.
+        fun page(first: Long, second: Long, coin: Long): Pair<TransactionComposer, TxDiagramPage> {
+            val c = composer()
+            composeBatch(c, listOf(pay(P2WPKH, first), pay(P2TR, second)), listOf(wallet.funded(coin, 0)))
+            assertEquals(184L, c.getComposedFeeSats())
+            return c to reviewPage(c)
+        }
+
+        // Above 10% of the first payment alone, but below 10% of both.
+        val (quietComposer, quiet) = page(1_000L, 2_000L, 1_000_000L)
+        assertFalse(quiet.feeIsHigh)
+        assertEquals(null, highFeeWarningRes(quiet))
+        assertBalances(quietComposer, listOf(P2WPKH, P2TR), wallet.changeScript)
+
+        // Exactly 10% of the sum: quiet.
+        val exactTx = TxDiagramOutput(scriptOf(P2WPKH), 1_000L)
+        fun synthetic(fee: Long) = paginateTxDiagram(
+            diagramFor(
+                inputs = listOf(TxDiagramInput("a", 3_000L + 500_000L + fee)),
+                outputs = listOf(
+                    TxDiagramOutput(wallet.changeScript, 500_000L),
+                    exactTx,
+                    TxDiagramOutput(scriptOf(P2TR), 2_000L),
+                ),
+                destinationAddress = P2WPKH,
+                params = SentinelState.getNetworkParam()!!,
+                coinLabels = emptyMap(),
+                addressLabels = emptyMap(),
+                batchPaymentAddresses = listOf(P2WPKH, P2TR),
+            )
+        )
+        assertFalse(synthetic(300L).feeIsHigh)
+        assertTrue(synthetic(301L).feeIsHigh)
+        assertFalse(synthetic(3_000L).feeExceedsPayments)
+        assertEquals(com.samourai.sentinel.R.string.send_tx_diagram_fee_high_batch, highFeeWarningRes(synthetic(3_000L)))
+        assertTrue(synthetic(3_001L).feeExceedsPayments)
+
+        // Above 10% of both payments, below their sum: warns despite a large change.
+        val (_, warned) = page(800L, 800L, 1_000_000L)
+        assertTrue(warned.feeIsHigh)
+        assertFalse(warned.feeExceedsPayments)
+        assertEquals(com.samourai.sentinel.R.string.send_tx_diagram_fee_high_batch, highFeeWarningRes(warned))
+    }
+
+    @Test
+    fun missingOrDisagreeingPsbtInputValuesAreRefused() {
+        val missing = composer().apply {
+            builtPsbtFaultForTest = { built ->
+                built.setPsbtInputs(ArrayList(built.psbtInputs.filter { entry ->
+                    val type = entry.keyType?.firstOrNull()?.toInt()?.and(0xff)
+                    type != (PSBT.PSBT_IN_WITNESS_UTXO.toInt() and 0xff) &&
+                        type != (PSBT.PSBT_IN_NON_WITNESS_UTXO.toInt() and 0xff)
+                }))
+            }
+        }
+        val missingFailure = refusalOf(missing) {
+            it.composePayments(
+                ArrayList(listOf(wallet.funded(1_000_000L, 0).utxo)),
+                listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)),
+                1000L
+            )
+        }
+        assertTrue("got " + missingFailure, missingFailure is TransactionComposer.ValueBalanceException)
+        assertEquals(null, missing.getPSBT())
+
+        val disagree = composer().apply {
+            builtPsbtFaultForTest = { built ->
+                val entry = built.psbtInputs.first {
+                    it.keyType?.firstOrNull()?.toInt()?.and(0xff) == (PSBT.PSBT_IN_WITNESS_UTXO.toInt() and 0xff)
+                }
+                val out = TransactionOutput(SentinelState.getNetworkParam()!!, null, entry.data, 0)
+                out.value = Coin.valueOf(out.value.value + 1L)
+                entry.data = out.bitcoinSerialize()
+            }
+        }
+        val disagreeFailure = refusalOf(disagree) {
+            it.composePayments(
+                ArrayList(listOf(wallet.funded(1_000_000L, 0).utxo)),
+                listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)),
+                1000L
+            )
+        }
+        assertTrue("got " + disagreeFailure, disagreeFailure is TransactionComposer.ValueBalanceException)
+        assertEquals(null, disagree.getPSBT())
+    }
+
+    // ---- review diagram and compose state regressions ----
+
+    private fun ownMatch(label: String, account: Int = 0) =
+        OwnOutputMatch(
+            collectionId = label, collectionLabel = label, pubKey = "pub-$label",
+            chain = 0, index = 0, account = account,
+        )
+
+    private fun reusedAt(address: String, label: String) =
+        ReusedOwnAddress(
+            address = address, collectionId = label, collectionLabel = label,
+            chain = 0, index = 0, reason = ReuseReason.RECEIVED_FUNDS,
+            whirlpool = null, target = null, noSwap = null,
+            freshness = FreshnessState.CONFIRMED, lastGoodSync = 0L,
+        )
+
+    private fun batchDiagram(
+        c: TransactionComposer,
+        own: Map<String, List<OwnOutputMatch>> = emptyMap(),
+        reused: Map<String, ReusedOwnAddress> = emptyMap(),
+        labels: Map<String, String> = emptyMap(),
+        fromPicker: Boolean = false,
+    ): TxDiagram {
+        val decoded = decode(c.getPSBT()?.toBytes() ?: error("composer returned no PSBT"))
+        val payments = c.getComposedPayments()!!.map { it.address }
+        return diagramFor(
+            inputs = listOf(TxDiagramInput("inputs", psbtInputSum(c))),
+            outputs = decoded.tx.outputs.map { TxDiagramOutput(it.scriptBytes, it.value.value) },
+            destinationAddress = payments.first(),
+            params = SentinelState.getNetworkParam()!!,
+            coinLabels = emptyMap(),
+            addressLabels = labels,
+            ownOutputs = own,
+            destinationFromPicker = fromPicker,
+            reusedOutputs = reused,
+            batchPaymentAddresses = payments.takeIf { it.size > 1 },
+        )
+    }
+
+    private fun outputsOf(d: TxDiagram) = d.rows.filter { it.kind != TxDiagramRow.Kind.INPUT }
+
+    @Test
+    fun theDiagramShowsEveryBatchPaymentAndOnlyTheActualChangeAsChange() {
+        val own = wallet.receiveAddress(1)
+        val mixed = postmix.receiveAddress(2)
+        val payments = listOf(P2WPKH, P2TR, own)
+        val c = composer()
+        composeBatch(
+            c,
+            listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L), pay(own, 30_000L)),
+            listOf(wallet.funded(1_000_000L, 0)),
+        )
+        fun key(address: String) = ownScriptKey(scriptOf(address))
+        val d = batchDiagram(
+            c,
+            own = mapOf(
+                key(P2TR) to listOf(ownMatch("Mixed", WhirlpoolAccount.POSTMIX.number)),
+                key(own) to listOf(ownMatch("Savings")),
+                ownScriptKey(wallet.changeScript) to listOf(ownMatch("Change", WhirlpoolAccount.BAD_BANK.number)),
+            ),
+            reused = mapOf(
+                key(P2WPKH) to reusedAt(P2WPKH, "First"),
+                key(own) to reusedAt(own, "Savings"),
+                ownScriptKey(wallet.changeScript) to reusedAt(wallet.changeAddress, "Change"),
+            ),
+            labels = mapOf(own to "My savings", P2TR to "Second payment"),
+        )
+        val rows = outputsOf(d)
+        assertEquals(4, rows.size)
+        for (payment in payments) {
+            val row = rows.single { it.address == payment }
+            assertEquals(payment, TxDiagramRow.Kind.DESTINATION, row.kind)
+        }
+        val change = rows.single { it.kind == TxDiagramRow.Kind.CHANGE }
+        assertEquals(wallet.changeAddress, change.address)
+        assertFalse(change.selfTransfer)
+        assertEquals(emptyList<String>(), change.collections)
+
+        val ownRow = rows.single { it.address == own }
+        assertTrue(ownRow.selfTransfer)
+        assertEquals(listOf("Savings"), ownRow.collections)
+        assertEquals("My savings", ownRow.label)
+        assertEquals(30_000L, ownRow.sats)
+        val taproot = rows.single { it.address == P2TR }
+        assertTrue(taproot.taproot)
+        assertTrue(taproot.selfTransfer)
+        assertEquals(listOf("Mixed"), taproot.collections)
+        assertEquals("Second payment", taproot.label)
+        assertFalse(rows.single { it.address == P2WPKH }.selfTransfer)
+        assertEquals(
+            listOf(WhirlpoolAdvisory(WhirlpoolAccount.POSTMIX, listOf("Mixed"))),
+            d.whirlpoolAdvisories,
+        )
+        assertEquals(
+            rows.mapNotNull { it.address }.filter { it == P2WPKH || it == own },
+            d.reusedAddresses.map { it.address },
+        )
+        assertEquals(120_000L, d.paymentSats)
+        assertFalse(d.spendsEntirely)
+
+        // Several Whirlpool payments keep one advisory per account, and
+        // picking the first destination does not hide another payment's.
+        val c2 = composer()
+        composeBatch(
+            c2,
+            listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L), pay(mixed, 30_000L)),
+            listOf(wallet.funded(1_000_000L, 0)),
+        )
+        val own2 = mapOf(
+            key(P2WPKH) to listOf(ownMatch("A", WhirlpoolAccount.POSTMIX.number)),
+            key(P2TR) to listOf(ownMatch("B", WhirlpoolAccount.POSTMIX.number)),
+            key(mixed) to listOf(ownMatch("C", WhirlpoolAccount.PREMIX.number)),
+        )
+        assertEquals(
+            setOf(
+                WhirlpoolAdvisory(WhirlpoolAccount.POSTMIX, listOf("A", "B")),
+                WhirlpoolAdvisory(WhirlpoolAccount.PREMIX, listOf("C")),
+            ),
+            batchDiagram(c2, own = own2).whirlpoolAdvisories
+                .map { it.copy(collections = it.collections.sorted()) }.toSet(),
+        )
+        assertEquals(
+            setOf(
+                WhirlpoolAdvisory(WhirlpoolAccount.POSTMIX, listOf("B")),
+                WhirlpoolAdvisory(WhirlpoolAccount.PREMIX, listOf("C")),
+            ),
+            batchDiagram(c2, own = own2, fromPicker = true).whirlpoolAdvisories.toSet(),
+        )
+    }
+
+    @Test
+    fun aTwoPaymentBatchWithoutChangeSpendsEntirelyInTheDiagram() {
+        val c = composer()
+        composeBatch(
+            c,
+            listOf(pay(P2WPKH, 50_000L), payRest(P2TR)),
+            listOf(wallet.funded(300_000L, 0)),
+            explicit = true,
+        )
+        val d = batchDiagram(c)
+        assertEquals(
+            listOf(TxDiagramRow.Kind.DESTINATION, TxDiagramRow.Kind.DESTINATION),
+            outputsOf(d).map { it.kind },
+        )
+        assertTrue(d.spendsEntirely)
+        assertEquals(300_000L - c.getComposedFeeSats()!!, d.paymentSats)
+    }
+
+    private fun syntheticDiagram(
+        outputs: List<TxDiagramOutput>,
+        batch: List<String>?,
+        destination: String = P2WPKH,
+    ) = diagramFor(
+        inputs = listOf(TxDiagramInput("inputs", outputs.sumOf { it.sats } + 200L)),
+        outputs = outputs,
+        destinationAddress = destination,
+        params = SentinelState.getNetworkParam()!!,
+        coinLabels = emptyMap(),
+        addressLabels = emptyMap(),
+        batchPaymentAddresses = batch,
+    )
+
+    @Test
+    fun eachBatchPaymentMatchesAtMostOneOutput() {
+        val first = TxDiagramOutput(scriptOf(P2WPKH), 10_000L)
+        val second = TxDiagramOutput(scriptOf(P2TR), 20_000L)
+        val repeated = TxDiagramOutput(scriptOf(P2TR), 30_000L)
+        val batch = listOf(P2WPKH, P2TR)
+
+        val shuffled = syntheticDiagram(listOf(second, first), batch)
+        assertTrue(outputsOf(shuffled).all { it.kind == TxDiagramRow.Kind.DESTINATION })
+        assertTrue(shuffled.spendsEntirely)
+
+        val duplicate = syntheticDiagram(listOf(second, first, repeated), batch)
+        assertEquals(
+            listOf(
+                TxDiagramRow.Kind.DESTINATION,
+                TxDiagramRow.Kind.DESTINATION,
+                TxDiagramRow.Kind.CHANGE,
+            ),
+            outputsOf(duplicate).map { it.kind },
+        )
+        assertEquals(30_000L, duplicate.paymentSats)
+        assertFalse(duplicate.spendsEntirely)
+
+        // No change row, but one listed payment is missing.
+        val missing = syntheticDiagram(listOf(first), batch)
+        assertEquals(listOf(TxDiagramRow.Kind.DESTINATION), outputsOf(missing).map { it.kind })
+        assertEquals(10_000L, missing.paymentSats)
+        assertFalse(missing.spendsEntirely)
+        assertFalse(syntheticDiagram(emptyList(), batch).spendsEntirely)
+    }
+
+    @Test
+    fun aSinglePaymentDiagramKeepsItsClassification() {
+        val first = TxDiagramOutput(scriptOf(P2WPKH), 10_000L)
+        val repeated = TxDiagramOutput(scriptOf(P2WPKH), 20_000L)
+        val change = TxDiagramOutput(wallet.changeScript, 30_000L)
+        for (batch in listOf(null, emptyList(), listOf(P2TR))) {
+            val only = syntheticDiagram(listOf(first), batch)
+            assertEquals(listOf(TxDiagramRow.Kind.DESTINATION), outputsOf(only).map { it.kind })
+            assertEquals(P2WPKH, outputsOf(only).single().address)
+            assertTrue(only.spendsEntirely)
+            assertFalse(only.isBatch)
+
+            val more = syntheticDiagram(listOf(first, repeated, change), batch)
+            assertEquals(
+                listOf(
+                    TxDiagramRow.Kind.DESTINATION,
+                    TxDiagramRow.Kind.CHANGE,
+                    TxDiagramRow.Kind.CHANGE,
+                ),
+                outputsOf(more).map { it.kind },
+            )
+            assertEquals(10_000L, more.paymentSats)
+            assertFalse(more.spendsEntirely)
+        }
+    }
+
+    @Test
+    fun aNewComposeThatFailsClearsThePreviousPsbtAndPayments() {
+        data class Failure(
+            val name: String,
+            val payments: List<TransactionComposer.Payment>,
+            val coin: Long = 1_000_000L,
+            val from: Wallet? = null,
+            val clearAccount: Boolean = false,
+        )
+        val failures = listOf(
+            Failure("empty list", emptyList()),
+            Failure("duplicate destination", listOf(pay(P2WPKH, 10_000L), pay(P2WPKH, 20_000L))),
+            Failure("dust", listOf(pay(P2WPKH, 300L))),
+            Failure("insufficient funds", listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)), coin = 60_000L),
+            Failure("too many outputs", (1..11).map { pay(wallet.receiveAddress(it + 10), 10_000L) }),
+            Failure(
+                "postmix legacy",
+                listOf(pay(P2WPKH, 10_000L), pay(P2PKH, 20_000L)),
+                from = postmix,
+            ),
+            Failure("no account", listOf(pay(P2WPKH, 10_000L)), clearAccount = true),
+        )
+        for (failure in failures) {
+            val from = failure.from ?: wallet
+            val c = composer(from)
+            composeBatch(
+                c,
+                listOf(pay(P2WPKH, 50_000L), pay(P2TR, 40_000L)),
+                listOf(from.funded(1_000_000L, 0)),
+            )
+            assertTrue(failure.name, c.getPSBT() != null)
+            assertTrue(failure.name, c.getComposedPayments() != null)
+            if (failure.clearAccount) c.setPubKey(emptyList())
+            val failed = runBlocking {
+                withTimeout(20_000) {
+                    try {
+                        !c.composePayments(
+                            ArrayList(listOf(from.funded(failure.coin, 1).utxo)),
+                            failure.payments,
+                            1000L,
+                        )
+                    } catch (e: TransactionComposer.ComposeException) {
+                        true
+                    } catch (e: TransactionComposer.InsufficientSelectionException) {
+                        true
+                    }
+                }
+            }
+            assertTrue(failure.name + " should fail", failed)
+            assertEquals(failure.name + ": stale PSBT", null, c.getPSBT())
+            assertEquals(failure.name + ": stale payments", null, c.getComposedPayments())
+
+            // A later successful compose publishes a new result again.
+            c.setPubKey(listOf(from.pub))
+            composeBatch(c, listOf(pay(P2WPKH, 20_000L)), listOf(from.funded(500_000L, 2)))
+            assertTrue(failure.name, c.getPSBT() != null)
+            assertEquals(listOf(P2WPKH), c.getComposedPayments()!!.map { it.address })
+        }
+    }
+
+    @Test
+    fun composedPaymentsAreVisibleAcrossThreads() {
+        val field = TransactionComposer::class.java.getDeclaredField("composedPayments")
+        assertTrue(
+            "composedPayments is written on IO and read on Main",
+            java.lang.reflect.Modifier.isVolatile(field.modifiers),
+        )
     }
 
     // ---- helpers ----

@@ -1958,9 +1958,7 @@ class SendFragment : Fragment() {
         // zebra grey otherwise; every sentence joins spoken for
         // TalkBack. Non-blocking: the review still opens and exports.
         val footerLines = mutableListOf<String>()
-        if (page.feeIsHigh) {
-            footerLines += ctx.getString(R.string.send_tx_diagram_fee_high)
-        }
+        highFeeWarningRes(page)?.let { footerLines += ctx.getString(it) }
         diagram.whirlpoolAdvisories.forEach { footerLines += whirlpoolAdvisoryText(ctx, it) }
         // #729 item 3: the payment still goes to a used own address
         // (the user kept it). Amber, no swap from here: the form is

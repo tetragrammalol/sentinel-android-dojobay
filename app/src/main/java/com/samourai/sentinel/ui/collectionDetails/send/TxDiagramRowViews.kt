@@ -47,6 +47,8 @@ internal class TxDiagramRowSpec(
     val address: String? = null,
     val caption: String? = null,
     val spoken: String = "$name $value",
+    /** #722: compact diagram-only name used when a numbered payment does not fit. */
+    val compactName: String? = null,
 )
 
 /** #729: the footer sentence for one Whirlpool [advisory]. */

@@ -104,6 +104,21 @@ class TransactionComposer {
         ValueBalanceException(displayMessage)
 
     /**
+     * #722: metadata captured when a compose stops with dust change (< 546 sats)
+     * so the UI can offer the opt-in small-change fold alongside adding a coin,
+     * while preserving the exact ComposeException type and message.
+     */
+    data class DustChangeCandidate(
+        val changeSats: Long,
+        val foldedFeeSats: Long,
+        val feeNoChangeSats: Long,
+        val maxFeeCeilingNoChangeSats: Long,
+        val inputTotalSats: Long,
+        val paymentsTotalSats: Long,
+        val changeType: AddressTypes?,
+    )
+
+    /**
      * #722: one output of a batch. [amountSats] is whole sats. With
      * [spendAll] true, [amountSats] is ignored and the output takes
      * whatever the coins hold after the other payments and the fee; a
@@ -177,6 +192,35 @@ class TransactionComposer {
 
     fun getComposedFeeSats(): Long? = composedFeeSats
 
+    /** #722: verified input total, change, and small-change fold metadata of the last successful compose. */
+    @Volatile
+    private var composedInputTotalSats: Long? = null
+    fun getComposedInputTotalSats(): Long? = composedInputTotalSats
+
+    @Volatile
+    private var composedChangeSats: Long? = null
+    fun getComposedChangeSats(): Long? = composedChangeSats
+
+    @Volatile
+    private var composedFeeNoChangeSats: Long? = null
+    fun getComposedFeeNoChangeSats(): Long? = composedFeeNoChangeSats
+
+    @Volatile
+    private var composedMaxFeeCeilingNoChangeSats: Long? = null
+    fun getComposedMaxFeeCeilingNoChangeSats(): Long? = composedMaxFeeCeilingNoChangeSats
+
+    @Volatile
+    private var composedFoldedSmallChangeSats: Long? = null
+    fun getComposedFoldedSmallChangeSats(): Long? = composedFoldedSmallChangeSats
+
+    @Volatile
+    private var composedChangeAddressType: AddressTypes? = null
+    fun getComposedChangeAddressType(): AddressTypes? = composedChangeAddressType
+
+    @Volatile
+    private var lastDustChangeCandidate: DustChangeCandidate? = null
+    fun getLastDustChangeCandidate(): DustChangeCandidate? = lastDustChangeCandidate
+
     fun setPubKey(selectPubKeyModel: List<PubKeyModel>) {
         this.selectPubKeyModel = selectPubKeyModel
     }
@@ -213,12 +257,14 @@ class TransactionComposer {
         inputFee: Long,
         inputAmountSats: Long,
         explicitSelection: Boolean = false,
-        spendAll: Boolean = false
+        spendAll: Boolean = false,
+        acceptedFoldedFeeSats: Long? = null,
     ): Boolean = composePayments(
         inputUtxos = inputUtxos,
         payments = listOf(Payment(inputAddress, inputAmountSats, spendAll)),
         inputFee = inputFee,
         explicitSelection = explicitSelection,
+        acceptedFoldedFeeSats = acceptedFoldedFeeSats,
     )
 
     /**
@@ -256,6 +302,7 @@ class TransactionComposer {
         payments: List<Payment>,
         inputFee: Long,
         explicitSelection: Boolean = false,
+        acceptedFoldedFeeSats: Long? = null,
     ): Boolean {
         composeMutex.withLock {
             // A new compose never leaves the previous result behind,
@@ -275,6 +322,13 @@ class TransactionComposer {
             balance = 0L
             composedAmountSats = null
             composedFeeSats = null
+            composedInputTotalSats = null
+            composedChangeSats = null
+            composedFeeNoChangeSats = null
+            composedMaxFeeCeilingNoChangeSats = null
+            composedFoldedSmallChangeSats = null
+            composedChangeAddressType = null
+            lastDustChangeCandidate = null
             if (payments.isEmpty()) {
                 throw ComposeException("No payments")
             }
@@ -455,13 +509,31 @@ class TransactionComposer {
                 }
                 val previewTypes = FeeUtil.getInstance().getOutpointCount(Vector(preview))
                 val feeNoChange = feeForOutputs(previewTypes, withChange = false)
-                if (change != feeNoChange) {
+                if (change != feeNoChange && (acceptedFoldedFeeSats == null || change != acceptedFoldedFeeSats)) {
                     // Leftover below the no-change fee cannot
                     // cover the transaction. That is not dust
                     // change; it is not enough funds.
                     if (change < feeNoChange) {
                         throw ComposeException("Not enough funds")
                     }
+                    val noChangeSize = FeeUtil.getInstance().estimatedSizeForOutputs(
+                        previewTypes.left, previewTypes.middle, previewTypes.right, paymentScripts
+                    )
+                    val maxCeiling = feeSats(
+                        FeeUtil.getInstance().calculateFee(
+                            noChangeSize,
+                            BigInteger.valueOf(CustomFee.MAX_SAT_PER_VB.toLong() * 1000L)
+                        )
+                    )
+                    lastDustChangeCandidate = DustChangeCandidate(
+                        changeSats = change - feeNoChange,
+                        foldedFeeSats = change,
+                        feeNoChangeSats = feeNoChange,
+                        maxFeeCeilingNoChangeSats = maxCeiling,
+                        inputTotalSats = totalValueSelected,
+                        paymentsTotalSats = amount,
+                        changeType = selectPubKeyModel[0]?.type,
+                    )
                     throw ComposeException("Change is dust 1")
                 }
             }
@@ -526,8 +598,40 @@ class TransactionComposer {
             // stay at the amounts given; the fee is not taken out of
             // them. A with-change fee would go a few sats over and used
             // to be reported as dust or as not enough funds.
-            if (absorbingIndex < 0) {
-                val feeNoChange = feeForOutputs(outpointTypes, withChange = false)
+            val feeNoChange = feeForOutputs(outpointTypes, withChange = false)
+            val noChangeSize = FeeUtil.getInstance().estimatedSizeForOutputs(
+                outpointTypes.left, outpointTypes.middle, outpointTypes.right, paymentScripts
+            )
+            val maxFeeCeilingNoChange = feeSats(
+                FeeUtil.getInstance().calculateFee(
+                    noChangeSize,
+                    BigInteger.valueOf(CustomFee.MAX_SAT_PER_VB.toLong() * 1000L)
+                )
+            )
+            var acceptedExtraFeeForGuard: Long? = null
+            var foldedSmallChangeSats: Long? = null
+            if (acceptedFoldedFeeSats != null) {
+                if (absorbingIndex >= 0) {
+                    throw ValueBalanceException("Cannot fold small change when a payment uses Max")
+                }
+                val remainder = totalValueSelected - amount
+                if (remainder != acceptedFoldedFeeSats) {
+                    throw ValueBalanceException("Accepted small-change fee does not match current transaction")
+                }
+                val changeWithChange = totalValueSelected - (amount + fee)
+                val effectiveSmallChange = if (changeWithChange > 0L) changeWithChange else (remainder - feeNoChange)
+                val rateSatPerVb = SmallChange.satPerVbFromPerKb(FeeUtil.getInstance().suggestedFee.defaultPerKB.toLong())
+                val threshold = SmallChange.thresholdSats(selectPubKeyModel[0]?.type, rateSatPerVb)
+                if (effectiveSmallChange <= 0L || effectiveSmallChange >= threshold) {
+                    throw ValueBalanceException("Change is not eligible for small-change fold")
+                }
+                if (remainder > maxFeeCeilingNoChange) {
+                    throw FeeLimitException("Miner fee $remainder is above the most the highest fee rate can charge ($maxFeeCeilingNoChange)")
+                }
+                fee = remainder
+                acceptedExtraFeeForGuard = remainder - feeNoChange
+                foldedSmallChangeSats = effectiveSmallChange
+            } else if (absorbingIndex < 0) {
                 if (totalValueSelected - amount == feeNoChange) {
                     fee = feeNoChange
                 }
@@ -552,6 +656,15 @@ class TransactionComposer {
                 throw ComposeException("Not enough funds")
             }
             if (change < bDust.toLong() && change != 0L) {
+                lastDustChangeCandidate = DustChangeCandidate(
+                    changeSats = change,
+                    foldedFeeSats = totalValueSelected - amount,
+                    feeNoChangeSats = feeNoChange,
+                    maxFeeCeilingNoChangeSats = maxFeeCeilingNoChange,
+                    inputTotalSats = totalValueSelected,
+                    paymentsTotalSats = amount,
+                    changeType = selectPubKeyModel[0]?.type,
+                )
                 throw ComposeException("Change is dust 2")
             }
             // #722: at most MAX_BATCH_OUTPUTS outputs, counting change.
@@ -805,6 +918,7 @@ class TransactionComposer {
                     selectedInputs = outPoints,
                     changeScript = outputScriptFor(changeAddress),
                     maxIndex = absorbingIndex,
+                    acceptedExtraFeeSats = acceptedExtraFeeForGuard,
                 )
             } catch (e: CancellationException) {
                 psbt = null
@@ -822,6 +936,12 @@ class TransactionComposer {
                 payment.copy(amountSats = sentAmounts[i])
             }
             composedFeeSats = fee
+            composedInputTotalSats = totalValueSelected
+            composedChangeSats = change
+            composedFeeNoChangeSats = feeNoChange
+            composedMaxFeeCeilingNoChangeSats = maxFeeCeilingNoChange
+            composedFoldedSmallChangeSats = foldedSmallChangeSats
+            composedChangeAddressType = selectPubKeyModel[0]?.type
             // #612: the fee is announced only once the PSBT exists. It used
             // to go out before the prev-tx fetches, so Total miner fee could
             // show next to a button that was still waiting on the Dojo, or
@@ -1081,6 +1201,7 @@ class TransactionComposer {
         selectedInputs: List<MyTransactionOutPoint>,
         changeScript: ByteArray,
         maxIndex: Int,
+        acceptedExtraFeeSats: Long? = null,
     ): Long {
         fun refuse(reason: String): Nothing = throw ValueBalanceException(reason)
         val tx = built.transaction ?: refuse("Built transaction is missing")
@@ -1176,6 +1297,10 @@ class TransactionComposer {
         if (changeOutputs == 1 || spendMax) {
             if (excess != 0L) {
                 refuse("Miner fee $fee does not match the fee for the selected rate ($intended)")
+            }
+        } else if (acceptedExtraFeeSats != null) {
+            if (excess != acceptedExtraFeeSats) {
+                refuse("Miner fee excess $excess does not match accepted small-change fold ($acceptedExtraFeeSats)")
             }
         } else if (excess >= changeDust) {
             refuse("Miner fee $fee is $excess sats above the fee for the selected rate ($intended)")

@@ -132,7 +132,13 @@ class DestinationPickerBottomSheet : GenericBottomSheet() {
             ).show()
             return
         }
-        viewModel.setOwnDestination(collection.id, collection.pubs[index])
+        val targetRowId = arguments?.takeIf { it.containsKey(ARG_TARGET_ROW_ID) }
+            ?.getLong(ARG_TARGET_ROW_ID)
+        if (targetRowId != null) {
+            viewModel.setBatchRowOwnDestination(targetRowId, collection.id, collection.pubs[index])
+        } else {
+            viewModel.setOwnDestination(collection.id, collection.pubs[index])
+        }
         dismiss()
     }
 
@@ -241,6 +247,14 @@ class DestinationPickerBottomSheet : GenericBottomSheet() {
     }
 
     companion object {
+        private const val ARG_TARGET_ROW_ID = "target_row_id"
+
+        fun newInstance(targetRowId: Long? = null): DestinationPickerBottomSheet =
+            DestinationPickerBottomSheet().apply {
+                if (targetRowId != null) {
+                    arguments = Bundle().apply { putLong(ARG_TARGET_ROW_ID, targetRowId) }
+                }
+            }
         const val TAG = "destination_picker"
     }
 }

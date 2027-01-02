@@ -2163,6 +2163,149 @@ class MultiOutputComposeTest {
         }
     }
 
+
+    // ---- #722: opt-in small-change folding and balance-guard enforcement ----
+
+    private suspend fun composeDraining(
+        composer: TransactionComposer,
+        utxos: ArrayList<Utxo>,
+        payments: List<TransactionComposer.Payment>,
+        inputFee: Long,
+        explicitSelection: Boolean = true,
+        acceptedFoldedFeeSats: Long? = null,
+    ): Boolean = kotlinx.coroutines.coroutineScope {
+        val drain = async { composer.getMinerFee().receive() }
+        try {
+            val ok = composer.composePayments(
+                inputUtxos = utxos,
+                payments = payments,
+                inputFee = inputFee,
+                explicitSelection = explicitSelection,
+                acceptedFoldedFeeSats = acceptedFoldedFeeSats,
+            )
+            drain.await()
+            ok
+        } catch (t: Throwable) {
+            drain.cancel()
+            throw t
+        }
+    }
+
+    @Test
+    fun smallChangeFoldRequiresExplicitExactAcceptanceAndResetsOnMismatch() = runBlocking {
+        // 1 P2WPKH coin of 100,000 sats, 2 P2WPKH payments (49,000 + 50,028 = 99,028).
+        // At 1 sat/vB (1000 per KB), 1-in 3-out fee is 172 sats -> change = 800 sats (< 1,000).
+        val coin = wallet.funded(100_000L, 0)
+        val payments = listOf(
+            TransactionComposer.Payment(P2WPKH, 49_000L),
+            TransactionComposer.Payment("bc1q9vza2e8x573nczrlzms0wvx3gsqjx7vavgkx0l", 50_028L),
+        )
+        val composer = TransactionComposer().also { it.setPubKey(listOf(wallet.pub)) }
+
+        // Without acceptance: creates a normal 800-sat change output.
+        assertTrue(composeDraining(composer, arrayListOf(coin.utxo), payments, 1000L))
+        assertEquals(800L, composer.getComposedChangeSats())
+        assertEquals(null, composer.getComposedFoldedSmallChangeSats())
+        val txWithChange = PSBT.fromBytes(composer.getPSBT()!!.toBytes(), SentinelState.getNetworkParam()!!).transaction
+        assertEquals(3, txWithChange.outputs.size)
+
+        // With explicit acceptance for the exact folded fee (100,000 - 99,028 = 972):
+        // drops change output and guardValueBalance accepts exact excess.
+        val exactFoldedFee = 100_000L - 99_028L
+        assertTrue(
+            composeDraining(
+                composer,
+                arrayListOf(coin.utxo),
+                payments,
+                1000L,
+                acceptedFoldedFeeSats = exactFoldedFee,
+            )
+        )
+        assertEquals(0L, composer.getComposedChangeSats())
+        assertEquals(exactFoldedFee, composer.getComposedFeeSats())
+        assertEquals(800L, composer.getComposedFoldedSmallChangeSats())
+        val txFolded = PSBT.fromBytes(composer.getPSBT()!!.toBytes(), SentinelState.getNetworkParam()!!).transaction
+        assertEquals(2, txFolded.outputs.size)
+
+        // Mismatched accepted fee (simulating edit without resetting) is refused by guard!
+        var threwMismatch = false
+        try {
+            composeDraining(
+                composer,
+                arrayListOf(coin.utxo),
+                payments,
+                1000L,
+                acceptedFoldedFeeSats = exactFoldedFee - 1L,
+            )
+        } catch (e: TransactionComposer.ValueBalanceException) {
+            threwMismatch = true
+        }
+        assertTrue("Mismatched accepted folded fee must be refused", threwMismatch)
+        assertEquals(null, composer.getPSBT())
+    }
+
+    @Test
+    fun subDustChangeRefusesWithoutAcceptanceAndSucceedsWhenFolded() = runBlocking {
+        // 1 P2WPKH coin of 100,000 sats, 1 P2WPKH payment leaving 300 sats change (< 546 dust).
+        // At 1 sat/vB, 1-in 2-out fee is 141 sats -> payment = 100,000 - 141 - 300 = 99,559.
+        val coin = wallet.funded(100_000L, 0)
+        val payments = listOf(TransactionComposer.Payment(P2WPKH, 99_559L))
+        val composer = TransactionComposer().also { it.setPubKey(listOf(wallet.pub)) }
+
+        var threwDust = false
+        try {
+            composeDraining(composer, arrayListOf(coin.utxo), payments, 1000L)
+        } catch (e: TransactionComposer.ComposeException) {
+            threwDust = e.message?.contains("dust", ignoreCase = true) == true
+        }
+        assertTrue("Sub-546 change must be refused when not folded", threwDust)
+        val candidate = composer.getLastDustChangeCandidate()
+        assertTrue("DustChangeCandidate should be recorded", candidate != null && candidate.changeSats == 300L)
+
+        // Explicitly folding that exact dust amount succeeds with no change output!
+        assertTrue(
+            composeDraining(
+                composer,
+                arrayListOf(coin.utxo),
+                payments,
+                1000L,
+                acceptedFoldedFeeSats = candidate!!.foldedFeeSats,
+            )
+        )
+        assertEquals(0L, composer.getComposedChangeSats())
+        assertEquals(candidate.foldedFeeSats, composer.getComposedFeeSats())
+        val txFolded = PSBT.fromBytes(composer.getPSBT()!!.toBytes(), SentinelState.getNetworkParam()!!).transaction
+        assertEquals(1, txFolded.outputs.size)
+    }
+
+    @Test
+    fun smallChangeFoldRespectsThousandSatPerVbCeiling() = runBlocking {
+        // At 999 sat/vB, folding 800 sats pushes the no-change tx over 1,000 sat/vB ceiling -> refused!
+        val suggested = SuggestedFee()
+        suggested.defaultPerKB = BigInteger.valueOf(999_000L)
+        FeeUtil.getInstance().suggestedFee = suggested
+
+        val coin = wallet.funded(300_000L, 0)
+        val payments = listOf(TransactionComposer.Payment(P2WPKH, 158_341L))
+        val composer = TransactionComposer().also { it.setPubKey(listOf(wallet.pub)) }
+        val foldedFee = 300_000L - 158_341L
+
+        var threwFeeLimit = false
+        try {
+            composeDraining(
+                composer,
+                arrayListOf(coin.utxo),
+                payments,
+                999_000L,
+                acceptedFoldedFeeSats = foldedFee,
+            )
+        } catch (e: TransactionComposer.FeeLimitException) {
+            threwFeeLimit = true
+        }
+        assertTrue("Small-change fold exceeding 1,000 sat/vB must throw FeeLimitException", threwFeeLimit)
+        assertEquals(null, composer.getPSBT())
+    }
+
     companion object {
         private const val CHANGE_INDEX = 4
         private const val FINGERPRINT = "a1b2c3d4"

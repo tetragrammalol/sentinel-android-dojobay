@@ -40,6 +40,8 @@ internal data class TxDiagramPage(
     /** #722: the fee is larger than all payments together; a warning only. */
     val feeExceedsPayments: Boolean = false,
     val isBatch: Boolean = false,
+    /** #722: exact small-change amount folded into the miner fee after explicit user opt-in, or null. */
+    val foldedSmallChangeSats: Long? = null,
 )
 
 /** Sparrow's own caps: MAX_UTXOS / MAX_PAYMENTS. */
@@ -54,7 +56,7 @@ internal fun paginateTxDiagram(diagram: TxDiagram): TxDiagramPage =
         ),
         outputs = paginateSide(
             diagram.rows.filter { it.kind != TxDiagramRow.Kind.INPUT },
-            TX_DIAGRAM_MAX_OUTPUTS,
+            if (diagram.isBatch) TransactionComposer.MAX_BATCH_OUTPUTS else TX_DIAGRAM_MAX_OUTPUTS,
         ),
         feeSats = diagram.feeSats,
         feeIsHigh = diagram.paymentSats > 0L &&
@@ -63,6 +65,7 @@ internal fun paginateTxDiagram(diagram: TxDiagram): TxDiagramPage =
         feeExceedsPayments = diagram.paymentSats > 0L &&
             diagram.feeSats > diagram.paymentSats,
         isBatch = diagram.isBatch,
+        foldedSmallChangeSats = diagram.foldedSmallChangeSats,
     )
 
 internal fun highFeeWarningRes(page: TxDiagramPage): Int? = when {

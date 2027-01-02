@@ -325,6 +325,78 @@
                  its exports and its broadcast stay exactly what the
                  user reviewed, whatever this says. GONE while there is
                  no reviewed automatic offer or no opinion about it. -->
+            <!-- #722: Large PSBT QR size warning (~10 KB): suggests file export while keeping Show QR available. -->
+            <LinearLayout
+                android:id="@+id/largePsbtQrWarningCard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="24dp"
+                android:layout_marginTop="10dp"
+                android:layout_marginEnd="24dp"
+                android:background="@color/mpm_black"
+                android:orientation="vertical"
+                android:padding="12dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/largePsbtQrWarningTitle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/md_amber_500"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/largePsbtQrWarningBody"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="@string/send_qr_large_warning_body"
+                    android:textColor="@color/txt_grey"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <!-- #722: State 14 combined post-compose advisory when batch addresses became used after Compose. -->
+            <LinearLayout
+                android:id="@+id/batchStaleAdvisoryCard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="24dp"
+                android:layout_marginTop="10dp"
+                android:layout_marginEnd="24dp"
+                android:background="@color/mpm_black"
+                android:orientation="vertical"
+                android:padding="12dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/batchStaleAdvisoryTitle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/md_amber_500"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/batchStaleAdvisoryBody"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:textColor="@color/txt_grey"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/batchStaleRefreshBtn"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="end"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/send_batch_stale_recompose"
+                    android:textAllCaps="false"
+                    android:textColor="@color/text_primary"
+                    app:backgroundTint="@color/grey_accent" />
+            </LinearLayout>
+
             <LinearLayout
                 android:id="@+id/staleOfferCard"
                 android:layout_width="match_parent"

@@ -13,6 +13,7 @@ import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.snackbar.Snackbar
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -35,6 +36,9 @@ class TasksActivity : AppCompatActivity() {
     private lateinit var book: TaskBook
     private lateinit var adapter: TaskAdapter
     private var view = TaskView.TODAY
+
+    /** Tests replace this so import and export do not depend on thread scheduling. */
+    internal var fileDispatcher: CoroutineDispatcher = Dispatchers.IO
 
     private val exportLauncher = registerForActivityResult(TaskExchange.CreateFile()) { uri ->
         if (uri != null) exportTo(uri)
@@ -194,7 +198,7 @@ class TasksActivity : AppCompatActivity() {
         val snapshot = book.all
         val text = TaskExchange.export(snapshot, System.currentTimeMillis())
         lifecycleScope.launch {
-            val written = withContext(Dispatchers.IO) {
+            val written = withContext(fileDispatcher) {
                 try {
                     contentResolver.openOutputStream(uri, "wt")?.use {
                         it.write(text.toByteArray(Charsets.UTF_8))
@@ -214,7 +218,7 @@ class TasksActivity : AppCompatActivity() {
     /** Reads and checks the picked file off the main thread, then merges it into the list. */
     internal fun importFrom(uri: Uri) {
         lifecycleScope.launch {
-            val parsed = withContext(Dispatchers.IO) {
+            val parsed = withContext(fileDispatcher) {
                 try {
                     contentResolver.openInputStream(uri)?.use { TaskExchange.read(it) }
                         ?.let { TaskExchange.parse(it) }

@@ -170,7 +170,24 @@ class SendFeeRefreshAppliesTiersTest {
         // MockWebServer can miss a connection accepted while it is shutting down.
         // Close the connections tracked here so teardown does not wait on them.
         sockets.closeAll()
-        server.shutdown()
+        try {
+            server.shutdown()
+        } catch (e: java.io.IOException) {
+            if (e.message != "Gave up waiting for queue to shut down") throw e
+            val sb = StringBuilder(e.message.orEmpty())
+            for ((thread, stack) in Thread.getAllStackTraces()) {
+                val relevant = stack.any {
+                    it.className.startsWith("okhttp3.mockwebserver.") ||
+                        it.className.startsWith("okhttp3.internal.concurrent.") ||
+                        it.className.startsWith("okio.")
+                }
+                if (!relevant) continue
+                sb.append('\n').append(thread.name).append(' ').append(thread.state)
+                for (frame in stack) sb.append('\n').append("    at ").append(frame)
+            }
+            sb.append('\n').append(sockets.describe())
+            throw java.io.IOException(sb.toString(), e)
+        }
     }
 
     @Test
@@ -446,7 +463,13 @@ class SendFeeRefreshAppliesTiersTest {
     /** Tracks accepted connections independently of MockWebServer's own cleanup. */
     private class TrackingServerSockets : javax.net.ServerSocketFactory() {
         private val accepted = ArrayList<java.net.Socket>()
+        private val closed = ArrayList<java.net.Socket>()
         private var listener: java.net.ServerSocket? = null
+
+        @Synchronized
+        fun describe(): String =
+            "listener closed=" + listener?.isClosed + ", connections=" +
+                closed.joinToString { "local=" + it.localPort + ", remote=" + it.remoteSocketAddress + ", closed=" + it.isClosed }
         private var stopping = false
 
         override fun createServerSocket(): java.net.ServerSocket {
@@ -482,6 +505,7 @@ class SendFeeRefreshAppliesTiersTest {
             stopping = true
             listener?.close()
             accepted.forEach { it.close() }
+            closed.addAll(accepted)
             accepted.clear()
         }
     }

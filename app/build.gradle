@@ -294,6 +294,11 @@ def logcatGates = files(
         "${rootDir}/scripts/check-app-libs.py",
 )
 tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
+    // The full Robolectric suite retains Android resources across test classes.
+    // Gradle's default test heap of 512 MB is too small for the 32 MiB label
+    // import test, which runs near the end of the suite and needs extra space
+    // while its input buffer grows.
+    maxHeapSize = "1024m"
     inputs.files(logcatGates)
     // Robolectric fetches its android-all jars at test time. Maven Central
     // rate-limits shared GitHub runner IPs (HTTP 429); CI can pass a mirror.

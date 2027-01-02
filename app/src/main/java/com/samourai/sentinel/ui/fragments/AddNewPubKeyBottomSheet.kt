@@ -50,6 +50,7 @@ import com.samourai.sentinel.util.descriptorConfirmMessage
 import com.samourai.sentinel.util.descriptorKeyLabel
 import com.samourai.wallet.util.PrivKeyReader
 import com.samourai.wallet.util.XPUB
+import com.sparrowwallet.hummingbird.UR
 import com.sparrowwallet.hummingbird.URDecoder
 import com.sparrowwallet.hummingbird.registry.CryptoAccount
 import com.sparrowwallet.hummingbird.registry.CryptoCoinInfo
@@ -67,6 +68,7 @@ import org.json.JSONException
 import org.json.JSONObject
 import org.koin.java.KoinJavaComponent
 import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
 import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -785,15 +787,27 @@ internal fun urBytesKeys(xpubsJson: JSONObject): URAccountDecode {
         "bip49" to AddressTypes.BIP49,
         "bip84" to AddressTypes.BIP84
     )) {
+        // #913: a scanned payload is untrusted JSON; a leg with the wrong
+        // shape is named as a skip instead of throwing JSONException out
+        // of the scanner decode.
+        val leg = xpubsJson.optJSONObject(name)
         when {
             !xpubsJson.has(name) -> Unit
-            xpubsJson.getJSONObject(name).has("_pub") -> keys.add(
-                URAccountKey(
-                    xpub = xpubsJson.getJSONObject(name).getString("_pub"),
-                    label = "Deposit ${name.uppercase()}",
-                    type = type
-                )
-            )
+            leg == null -> skipped.add("$name is not an object")
+            leg.has("_pub") -> {
+                val xpub = leg.opt("_pub") as? String
+                if (xpub == null) {
+                    skipped.add("$name has no string _pub")
+                } else {
+                    keys.add(
+                        URAccountKey(
+                            xpub = xpub,
+                            label = "Deposit ${name.uppercase()}",
+                            type = type
+                        )
+                    )
+                }
+            }
             else -> skipped.add("$name present but carries no _pub")
         }
     }
@@ -1100,41 +1114,60 @@ class ScanPubKeyFragment : Fragment() {
     }
 
     private fun getXpubFromUR(it: URDecoder.Result): URAccountDecode {
-        if (it.ur.registryType == RegistryType.CRYPTO_ACCOUNT) {
-            val cryptoAccount = it.ur.decodeFromRegistry() as CryptoAccount
-            fingerprintHex = Hex.toHexString(cryptoAccount.masterFingerprint).lowercase()
-            return cryptoAccountKeys(cryptoAccount, SentinelState.isTestNet())
-        }
-        else if (it.ur.registryType == RegistryType.CRYPTO_OUTPUT) {
-            // #617: Sparrow's Show QR. The key, its script and its origin
-            // map to one account; no checksum in UR (CBOR has its own).
-            val output = it.ur.decodeFromRegistry() as CryptoOutput
-            return URAccountDecode(
-                emptyList(),
-                emptyList(),
-                descriptor = DescriptorImportParser.fromCryptoOutput(output, SentinelState.isTestNet())
-            )
-        }
-        else if (it.ur.registryType == RegistryType.BYTES) {
-            val urBytes = it.ur.decodeFromRegistry()
-            val decoder = StandardCharsets.UTF_8.newDecoder()
-            val buf = ByteBuffer.wrap(urBytes as ByteArray)
-            val charBuffer = decoder.decode(buf)
-            val xpubsJson = try {
-                // #555: UR bytes decode to untrusted JSON text. Only a
-                // parse failure yields the empty result.
-                SafeJson.parseObject(charBuffer.toString(), JsonSource.LOCAL)
-            } catch (_: JSONException) {
-                return URAccountDecode(emptyList(), emptyList())
+        // #913: decodeFromRegistry throws UR.InvalidCBORException on
+        // malformed CBOR, and hummingbird can also throw
+        // IndexOutOfBoundsException or return the wrong kind of item for
+        // a registry type. Every failure rejects the frame with the
+        // empty account (the sheet shows its decode error) instead of
+        // closing the screen.
+        return try {
+            if (it.ur.registryType == RegistryType.CRYPTO_ACCOUNT) {
+                val cryptoAccount = it.ur.decodeFromRegistry() as? CryptoAccount
+                    ?: return URAccountDecode(emptyList(), emptyList())
+                fingerprintHex = Hex.toHexString(cryptoAccount.masterFingerprint).lowercase()
+                cryptoAccountKeys(cryptoAccount, SentinelState.isTestNet())
             }
-            try {
-                fingerprintHex = xpubsJson.getString("xfp").lowercase()
-            } catch (e: Exception) {}
-            // #254: every leg the payload carries - the old read surfaced
-            // bip84 only and dropped bip44/bip49 on the floor.
-            return urBytesKeys(xpubsJson)
+            else if (it.ur.registryType == RegistryType.CRYPTO_OUTPUT) {
+                // #617: Sparrow's Show QR. The key, its script and its origin
+                // map to one account; no checksum in UR (CBOR has its own).
+                val output = it.ur.decodeFromRegistry() as? CryptoOutput
+                    ?: return URAccountDecode(emptyList(), emptyList())
+                URAccountDecode(
+                    emptyList(),
+                    emptyList(),
+                    descriptor = DescriptorImportParser.fromCryptoOutput(output, SentinelState.isTestNet())
+                )
+            }
+            else if (it.ur.registryType == RegistryType.BYTES) {
+                val urBytes = it.ur.decodeFromRegistry() as? ByteArray
+                    ?: return URAccountDecode(emptyList(), emptyList())
+                val decoder = StandardCharsets.UTF_8.newDecoder()
+                val buf = ByteBuffer.wrap(urBytes)
+                val charBuffer = decoder.decode(buf)
+                val xpubsJson = try {
+                    // #555: UR bytes decode to untrusted JSON text. Only a
+                    // parse failure yields the empty result.
+                    SafeJson.parseObject(charBuffer.toString(), JsonSource.LOCAL)
+                } catch (_: JSONException) {
+                    return URAccountDecode(emptyList(), emptyList())
+                }
+                try {
+                    fingerprintHex = xpubsJson.getString("xfp").lowercase()
+                } catch (_: JSONException) {}
+                // #254: every leg the payload carries - the old read surfaced
+                // bip84 only and dropped bip44/bip49 on the floor.
+                urBytesKeys(xpubsJson)
+            }
+            else URAccountDecode(emptyList(), emptyList())
+        } catch (_: UR.InvalidCBORException) {
+            URAccountDecode(emptyList(), emptyList())
+        } catch (_: IndexOutOfBoundsException) {
+            URAccountDecode(emptyList(), emptyList())
+        } catch (_: ClassCastException) {
+            URAccountDecode(emptyList(), emptyList())
+        } catch (_: CharacterCodingException) {
+            URAccountDecode(emptyList(), emptyList())
         }
-        return URAccountDecode(emptyList(), emptyList())
     }
 
     override fun onResume() {

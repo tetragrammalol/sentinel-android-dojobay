@@ -4,13 +4,16 @@ import android.annotation.SuppressLint
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Menu
+import android.view.ViewGroup
 import android.view.MenuItem
 import android.view.View
 import android.webkit.ConsoleMessage
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -87,8 +90,26 @@ class ExplorerWebViewActivity : SentinelActivity() {
 
     private val explorerRepository: ExplorerRepository by inject(ExplorerRepository::class.java)
 
+    /**
+     * The WebView on screen. It starts as the one in the layout and is
+     * replaced after its renderer dies (#580): a dead WebView cannot be
+     * reused, so Retry makes a new one.
+     */
+    private lateinit var pageView: WebView
+
+    /** #580: true after the renderer died, until Retry makes a new WebView. */
+    private var rendererGone = false
+
+    /**
+     * #580: true when browser data left by Erase could not be cleared
+     * before the first load, so nothing was loaded. Retry tries again.
+     */
+    private var browserClearFailed = false
+
     override fun onCreateAdmitted(savedInstanceState: Bundle?) {
         binding = ActivityExplorerWebViewBinding.inflate(layoutInflater)
+        // Assign before any early return so onDestroy always releases this WebView.
+        pageView = binding.webView
         val view = binding.root
         setContentView(view)
 
@@ -121,14 +142,11 @@ class ExplorerWebViewActivity : SentinelActivity() {
             return
         }
 
-        binding.webView.setBackgroundColor(0)
+        pageView.setBackgroundColor(0)
 
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.START_SAFE_BROWSING)) {
-            WebViewCompat.startSafeBrowsing(applicationContext) { }
-        }
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
-            WebSettingsCompat.setForceDark(binding.webView.settings, WebSettingsCompat.FORCE_DARK_ON)
-        }
+        // #580: Safe Browsing is not started for this screen, and it is
+        // turned off on the WebView in load(). A precaution only.
+        applyForceDark(pageView)
         if (!payNym && incoming == null && tx != null &&
             explorerRepository.pageUrl(ExplorerBinding.ExplorerPage.TX, tx!!.hash.split("-")[0]) == null
         ) {
@@ -199,7 +217,7 @@ class ExplorerWebViewActivity : SentinelActivity() {
             // Tor optional: going direct is the user's explicit choice.
             ExplorerLoadDecision.OFFER_DIRECT_UNSUPPORTED ->
                 this.showFloatingSnackBar(
-                    binding.webView,
+                    pageView,
                     text = getString(R.string.explorer_proxy_unsupported_optional),
                     actionText = getString(R.string.explorer_continue_without_tor),
                     actionClick = { markDirectAndLoad() }
@@ -277,9 +295,17 @@ class ExplorerWebViewActivity : SentinelActivity() {
         // the main thread, NetworkOnMainThreadException at launch.
         // hostString never resolves and exists since API 24 (= minSdk).
         try {
+            // #580: without removeImplicitRules() the proxy keeps its
+            // implicit bypass for loopback hosts (localhost, 127.0.0.1,
+            // [::1]), which would go direct. With it, they go through Tor.
             val proxyConfig = ProxyConfig.Builder()
                 .addProxyRule("socks://${address.hostString}:${address.port}")
+                .removeImplicitRules()
                 .build()
+            // The override is process-wide and is never cleared, here or
+            // on Erase: clearing it while any WebView is alive or about to
+            // load could send that page direct. It holds only the local
+            // Tor SOCKS address, no wallet data.
             // #472: the old call passed load() as the Executor and an
             // empty listener. Now the listener loads, on Main, only once
             // the override is applied.
@@ -363,11 +389,43 @@ class ExplorerWebViewActivity : SentinelActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun load() {
-        binding.webView.settings.builtInZoomControls = true
-        binding.webView.settings.javaScriptEnabled = true
-        binding.webView.settings.domStorageEnabled = true
+        // #580: the renderer died and Retry has not made a new WebView.
+        // A later Tor state change must not load into the dead one.
+        if (rendererGone) return
+        // #580: after Erase, clear the browser data left by the previous
+        // wallet before this WebView loads anything. If that fails, do not
+        // load; the panel offers Retry.
+        if (!BrowserData.clearBeforeFirstLoadIfPending(applicationContext, pageView)) {
+            browserClearFailed = true
+            payNymTimer.removeCallbacks(payNymTimeout)
+            showRendererGonePanel()
+            return
+        }
+        browserClearFailed = false
+        pageView.settings.builtInZoomControls = true
+        pageView.settings.javaScriptEnabled = true
+        pageView.settings.domStorageEnabled = true
+        // #580: no local files and no content:// providers for the page.
+        // Set before the first load.
+        pageView.settings.allowFileAccess = false
+        pageView.settings.allowContentAccess = false
+        // #580: Safe Browsing off for this screen, as a precaution. The
+        // per-WebView switch exists from Android 8.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            pageView.settings.safeBrowsingEnabled = false
+        }
 
-        binding.webView.webViewClient = object : WebViewClient() {
+        pageView.webViewClient = object : WebViewClient() {
+
+            /**
+             * #580: the renderer crashed or was reclaimed. Returning true
+             * keeps the app open; without this override the system kills
+             * the app process.
+             */
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                onRendererGone(view)
+                return true
+            }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
@@ -453,7 +511,7 @@ class ExplorerWebViewActivity : SentinelActivity() {
         // true marks the message handled, so Chromium writes
         // nothing. Nothing is re-logged here: no URL, host, or
         // txid reaches any line - the ExplorerProbeLog discipline.
-        binding.webView.webChromeClient = object : WebChromeClient() {
+        pageView.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                 return true
             }
@@ -470,7 +528,7 @@ class ExplorerWebViewActivity : SentinelActivity() {
         pageLoaded = true
         mainFrameBlockedByApp = false
         if (payNym) onPayNymEvent(PayNymLoadEvent.LOAD_STARTED)
-        binding.webView.loadUrl(url)
+        pageView.loadUrl(url)
 
     }
 
@@ -491,7 +549,7 @@ class ExplorerWebViewActivity : SentinelActivity() {
             PayNymLoad.limitFor(after)?.let { payNymTimer.postDelayed(payNymTimeout, it) }
         }
         if (after == PayNymLoadPhase.FAILED && before != PayNymLoadPhase.FAILED) {
-            binding.webView.stopLoading()
+            pageView.stopLoading()
         }
         showPayNymPhase(after)
     }
@@ -501,7 +559,7 @@ class ExplorerWebViewActivity : SentinelActivity() {
         when (phase) {
             PayNymLoadPhase.IDLE, PayNymLoadPhase.LOADED -> {
                 status.visibility = View.GONE
-                binding.webView.visibility = View.VISIBLE
+                pageView.visibility = View.VISIBLE
                 return
             }
             PayNymLoadPhase.WAITING_FOR_TOR -> bindPayNymStatus(
@@ -515,7 +573,7 @@ class ExplorerWebViewActivity : SentinelActivity() {
                 bindPayNymStatus(R.string.paynym_unreachable_title, R.string.paynym_unreachable_message, failed = true)
             }
         }
-        binding.webView.visibility = View.INVISIBLE
+        pageView.visibility = View.INVISIBLE
         status.visibility = View.VISIBLE
     }
 
@@ -525,6 +583,7 @@ class ExplorerWebViewActivity : SentinelActivity() {
         binding.payNymStatusProgress.visibility = if (failed) View.GONE else View.VISIBLE
         binding.payNymStatusActions.visibility = if (failed) View.VISIBLE else View.GONE
         binding.payNymRetry.setOnClickListener { retryPayNym() }
+        binding.payNymCopyLink.text = getString(R.string.paynym_copy_link)
         binding.payNymCopyLink.setOnClickListener {
             PayNymPage.urlFor(PayNymPage.nymOf(intent.getStringExtra(EXTRA_URL)))
                 ?.let { copyText(it, R.string.paynym_link_copied) }
@@ -533,7 +592,97 @@ class ExplorerWebViewActivity : SentinelActivity() {
 
     /** Retry: the same routing as opening the screen, so still Tor only. */
     private fun retryPayNym() {
+        if (rendererGone) {
+            retryAfterRendererGone()
+            return
+        }
+        if (browserClearFailed) {
+            // The WebView is still usable: route again, which clears first.
+            binding.payNymStatus.visibility = View.GONE
+            // PayNym shows its WebView itself once the page is drawn.
+            if (!payNym) pageView.visibility = View.VISIBLE
+            beginRouting()
+            return
+        }
         if (payNymPhase != PayNymLoadPhase.FAILED) return
+        beginRouting()
+    }
+
+    private fun applyForceDark(view: WebView) {
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
+            WebSettingsCompat.setForceDark(view.settings, WebSettingsCompat.FORCE_DARK_ON)
+        }
+    }
+
+    /**
+     * #580: the WebView renderer died. The dead WebView is removed and
+     * destroyed, any PayNym time limit is stopped, and the status panel
+     * offers Retry. PayNym also offers Copy link; explorer pages offer
+     * Close instead.
+     */
+    @VisibleForTesting
+    internal fun onRendererGone(view: WebView) {
+        if (isDestroyed) return
+        rendererGone = true
+        payNymTimer.removeCallbacks(payNymTimeout)
+        (view.parent as? ViewGroup)?.removeView(view)
+        try {
+            view.destroy()
+        } catch (e: Exception) {
+            Timber.w("Explorer WebView: could not destroy the stopped WebView")
+        }
+        pageLoaded = false
+        showRendererGonePanel()
+    }
+
+    private fun showRendererGonePanel() {
+        if (isFinishing || isDestroyed) return
+        binding.progressWeb.visibility = View.INVISIBLE
+        binding.payNymStatusTitle.setText(R.string.webview_page_stopped_title)
+        binding.payNymStatusMessage.setText(
+            if (payNym) R.string.paynym_page_stopped_message else R.string.explorer_page_stopped_message
+        )
+        binding.payNymStatusProgress.visibility = View.GONE
+        binding.payNymStatusActions.visibility = View.VISIBLE
+        binding.payNymRetry.setOnClickListener { retryPayNym() }
+        if (payNym) {
+            binding.payNymCopyLink.text = getString(R.string.paynym_copy_link)
+            binding.payNymCopyLink.setOnClickListener {
+                PayNymPage.urlFor(PayNymPage.nymOf(intent.getStringExtra(EXTRA_URL)))
+                    ?.let { copyText(it, R.string.paynym_link_copied) }
+            }
+        } else {
+            binding.payNymCopyLink.text = getString(R.string.explorer_close)
+            binding.payNymCopyLink.setOnClickListener { finish() }
+        }
+        pageView.visibility = View.INVISIBLE
+        binding.payNymStatus.visibility = View.VISIBLE
+    }
+
+    /**
+     * Retry after the renderer died: a new WebView, then the same routing
+     * as opening the screen, so the Tor proxy is set up again before
+     * anything loads.
+     */
+    private fun retryAfterRendererGone() {
+        if (!rendererGone || isFinishing || isDestroyed) return
+        val old = pageView
+        (old.parent as? ViewGroup)?.removeView(old)
+        val fresh = WebView(this)
+        fresh.id = R.id.webView
+        fresh.layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        fresh.setBackgroundColor(0)
+        applyForceDark(fresh)
+        binding.swipeRefreshLayout.addView(fresh)
+        pageView = fresh
+        rendererGone = false
+        binding.payNymStatus.visibility = View.GONE
+        if (payNym) {
+            payNymPhase = PayNymLoadPhase.IDLE
+        }
         beginRouting()
     }
 
@@ -602,8 +751,10 @@ class ExplorerWebViewActivity : SentinelActivity() {
         blockedDialog = null
         // Bounced by the session gate before the view is inflated (#694).
         if (::binding.isInitialized) {
-            binding.webView.stopLoading()
-            binding.webView.destroy()
+            if (!rendererGone) {
+                pageView.stopLoading()
+                pageView.destroy()
+            }
         }
         super.onDestroy()
     }
@@ -619,15 +770,15 @@ class ExplorerWebViewActivity : SentinelActivity() {
                 value?.let { copyText(it) }
             }
             R.id.menu_web_copy_url -> {
-                binding.webView.url?.let { copyText(it) }
+                if (!rendererGone) pageView.url?.let { copyText(it) }
             }
         }
         return super.onOptionsItemSelected(item)
     }
 
     override fun onBackPressed() {
-        if (binding.webView.canGoBack()) {
-            binding.webView.goBack()
+        if (!rendererGone && pageView.canGoBack()) {
+            pageView.goBack()
         } else {
             super.onBackPressed()
         }

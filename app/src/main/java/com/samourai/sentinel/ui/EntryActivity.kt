@@ -30,6 +30,7 @@ import com.samourai.sentinel.ui.settings.eraseWalletData
 import com.samourai.sentinel.ui.settings.eraseWalletPayloadFiles
 import com.samourai.sentinel.util.UtxoMetaUtil
 import com.samourai.sentinel.ui.utils.PrefsUtil
+import com.samourai.sentinel.ui.webview.BrowserData
 import com.samourai.sentinel.ui.views.KdfProgressOverlay
 import com.samourai.sentinel.ui.views.LockScreenDialog
 import com.samourai.sentinel.ui.views.PinHandoff
@@ -276,6 +277,9 @@ open class EntryActivity : AppCompatActivity() {
                             resetCollections = {
                                 collectionRepository.reset()
                                 UtxoMetaUtil.clearAll()
+                            },
+                            clearBrowserData = {
+                                BrowserData.clearForErase(applicationContext, noBackupDir)
                             },
                         )
                     }

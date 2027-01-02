@@ -10,6 +10,7 @@ import com.samourai.sentinel.ui.dojo.gapprobe.FoundReadHealth
 import com.samourai.sentinel.data.db.LegacySentinelDat
 import com.samourai.sentinel.data.db.appWalletPayloads
 import com.samourai.sentinel.ui.utils.PrefsUtil
+import com.samourai.sentinel.ui.webview.BrowserData
 import timber.log.Timber
 import java.io.File
 import java.util.concurrent.CancellationException
@@ -43,6 +44,12 @@ internal fun eraseWalletData(
     access: AccessFactory = AccessFactory.getInstance(null),
     /** #817: old `sentinel.dat`, when the caller has a context to point at it. */
     legacySentinel: LegacySentinelDat? = null,
+    /**
+     * #580: clears the explorer and PayNym browser data. Both erase paths
+     * pass it. It runs on the main thread inside [BrowserData.clearForErase]
+     * and never throws.
+     */
+    clearBrowserData: () -> Unit = {},
 ) {
     // The saved Community Dojos list goes
     // first, so a later step that throws
@@ -99,6 +106,17 @@ internal fun eraseWalletData(
     // behind it.
     erasePayloadFiles()
     removeLegacySentinel(legacySentinel)
+    // #580: browser data (cookies, cache, DOM storage, form and HTTP auth
+    // data) goes too. Last, after prefsUtil.clearAll(), and the pending
+    // marker is a file in noBackupDir, so the preference clearing cannot
+    // drop it. A failure here is logged inside and never stops the erase.
+    try {
+        clearBrowserData()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Timber.e("Erase: could not clear the browser data: %s", e.javaClass.simpleName)
+    }
 }
 
 /** #817: erase is an explicit request to delete wallet data, so this copy goes too. */

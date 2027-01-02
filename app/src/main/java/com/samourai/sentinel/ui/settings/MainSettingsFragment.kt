@@ -66,6 +66,7 @@ import com.samourai.sentinel.ui.views.alertWithInput
 import com.samourai.sentinel.ui.views.applyScreenshotPolicy
 import com.samourai.sentinel.ui.views.screenshotsBlocked
 import com.samourai.sentinel.ui.views.confirm
+import com.samourai.sentinel.ui.webview.BrowserData
 import com.samourai.sentinel.ui.webview.ExplorerBinding
 import com.samourai.sentinel.ui.webview.ExplorerOpener
 import com.samourai.sentinel.ui.webview.ExplorerOptions
@@ -711,6 +712,9 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                                         resetCollections = {
                                             collectionRepository.reset()
                                             UtxoMetaUtil.clearAll()
+                                        },
+                                        clearBrowserData = {
+                                            BrowserData.clearForErase(requireContext().applicationContext, noBackupDir)
                                         },
                                     )
                                     // #164: no second stop() here - the pre-wipe

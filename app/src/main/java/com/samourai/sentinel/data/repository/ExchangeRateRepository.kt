@@ -38,6 +38,9 @@ class ExchangeRateRepository {
     private var selectedExchange: ExchangeProviderImpl = exchanges.first()
 
     init {
+        // #920: a new process must use the saved price source, not the
+        // default CoinGecko until Settings is touched again.
+        reloadChanges()
         emitChanges()
     }
 
@@ -45,10 +48,21 @@ class ExchangeRateRepository {
         return selectedExchange.getCurrencies()
     }
 
+    /**
+     * #920: stores [selection], applies it now, and leaves the repository
+     * ready for the next fetch. Saving before the fetch stops the request
+     * asking the previous provider (#346).
+     */
+    fun selectExchange(selection: String) {
+        prefsUtil.exchangeSelection = selection
+        reloadChanges()
+    }
+
     fun reloadChanges() {
-        exchanges.find { it.getKey() == prefsUtil.exchangeSelection }?.let {
-            selectedExchange = it
-        }
+        // #920: an unknown saved key falls back to the default instead of
+        // keeping a previously selected provider.
+        selectedExchange = exchanges.find { it.getKey() == prefsUtil.exchangeSelection }
+            ?: exchanges.first()
     }
 
     fun getExchanges(): ArrayList<String> {
@@ -62,6 +76,9 @@ class ExchangeRateRepository {
     }
 
     fun fetch() {
+        // #920: the provider must match the saved preference even when
+        // the setting changed after this repository was created.
+        reloadChanges()
         if (prefsUtil.fiatDisabled!!) {
             return;
         }

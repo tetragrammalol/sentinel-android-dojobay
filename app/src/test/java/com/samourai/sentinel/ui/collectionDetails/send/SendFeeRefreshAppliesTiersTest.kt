@@ -86,6 +86,10 @@ class SendFeeRefreshAppliesTiersTest {
     @Before
     fun setUp() {
         server = MockWebServer()
+        // Install the dispatcher before accepting connections. The default
+        // dispatcher blocks requests until a response is enqueued, and replacing
+        // it later does not release requests already waiting on it.
+        serveFreshFees()
         server.start(InetAddress.getByName("127.0.0.1"), 0)
         val app = ApplicationProvider.getApplicationContext<Application>()
         File(app.filesDir, "app_wallet/dojo.payload").delete()

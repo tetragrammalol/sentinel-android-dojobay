@@ -77,7 +77,7 @@ class DojoLiveUpdatesIdleLockTest {
             @Suppress("UNCHECKED_CAST")
             val refreshWatched = DojoLiveUpdatesController::class.java.getDeclaredField("refreshWatched")
                 .apply { isAccessible = true }
-                .get(controller) as suspend () -> Unit
+                .get(controller) as suspend () -> Boolean
 
             session.lock {}
             refreshWatched()

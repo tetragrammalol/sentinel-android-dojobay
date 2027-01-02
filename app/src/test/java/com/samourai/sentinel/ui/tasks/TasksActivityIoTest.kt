@@ -22,7 +22,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
+import kotlinx.coroutines.CoroutineDispatcher
 import java.io.File
+import kotlin.coroutines.CoroutineContext
 
 /** Export and Import in the Tasks menu, end to end through the picked file. */
 @RunWith(RobolectricTestRunner::class)
@@ -44,6 +46,7 @@ class TasksActivityIoTest {
         app = ApplicationProvider.getApplicationContext()
         store = TaskStore.forApp(app)
         store.delete()
+        resetSnackbars()
     }
 
     @After
@@ -53,24 +56,51 @@ class TasksActivityIoTest {
         } finally {
             TasksActivity.awaitWrites()
             store.delete()
+            resetSnackbars()
+        }
+    }
+
+    private val fileTasks = ArrayDeque<Runnable>()
+    private val fileDispatcher = object : CoroutineDispatcher() {
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            fileTasks.addLast(block)
         }
     }
 
     private fun launch(): TasksActivity =
         activities.track(Robolectric.buildActivity(TasksActivity::class.java)).setup().get()
+            .also { it.fileDispatcher = fileDispatcher }
 
     private fun snackbarText(activity: TasksActivity): String? =
         activity.findViewById<TextView>(com.google.android.material.R.id.snackbar_text)?.text?.toString()
 
-    /** Background IO finishes on another thread: idle the main looper until the message shows. */
+    /** Runs the pending file operations, then the main looper work that shows the message. */
     private fun awaitMessage(activity: TasksActivity): String {
-        val deadline = System.currentTimeMillis() + 10_000
-        while (System.currentTimeMillis() < deadline) {
-            ShadowLooper.idleMainLooper()
-            snackbarText(activity)?.let { return it }
-            Thread.sleep(20)
+        assertTrue("no file operation queued", fileTasks.isNotEmpty())
+        while (fileTasks.isNotEmpty()) fileTasks.removeFirst().run()
+        ShadowLooper.idleMainLooper()
+        return snackbarText(activity) ?: error("no message shown")
+    }
+
+    /**
+     * Material queues each new snackbar behind the current one in a single
+     * manager shared by every test. A snackbar left by an earlier test stays
+     * current until that test's animation finishes, which the next test may
+     * never run. Start and end each test with no queued snackbars.
+     */
+    private fun resetSnackbars() {
+        val type = Class.forName("com.google.android.material.snackbar.SnackbarManager")
+        val manager = type.getDeclaredField("snackbarManager").apply { isAccessible = true }.get(null)
+        if (manager != null) {
+            for (name in listOf("currentSnackbar", "nextSnackbar")) {
+                type.getDeclaredField(name).apply { isAccessible = true }.set(manager, null)
+            }
+            val handler = type.getDeclaredField("handler").apply { isAccessible = true }.get(manager) as android.os.Handler
+            handler.removeCallbacksAndMessages(null)
         }
-        error("no message shown")
+        val bar = Class.forName("com.google.android.material.snackbar.BaseTransientBottomBar")
+        val handler = bar.getDeclaredField("handler").apply { isAccessible = true }.get(null) as android.os.Handler
+        handler.removeCallbacksAndMessages(null)
     }
 
     private fun item(id: String, title: String) = TaskItem(id, title, false, 1_000L, null, Priority.MEDIUM)

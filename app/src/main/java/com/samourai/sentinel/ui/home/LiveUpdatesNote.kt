@@ -1,41 +1,84 @@
 package com.samourai.sentinel.ui.home
 
 import android.content.Context
-import android.os.SystemClock
+import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.widget.TextView
 import com.samourai.sentinel.R
-import com.samourai.sentinel.service.LiveUpdatesCause
 import com.samourai.sentinel.service.LiveUpdatesPhase
 import com.samourai.sentinel.service.LiveUpdatesState
-import com.samourai.sentinel.ui.collectionDetails.receive.ReceiveNote
-import com.samourai.sentinel.ui.collectionDetails.receive.ReceiveNotePaint
-import com.samourai.sentinel.ui.collectionDetails.receive.ReceiveNoteTiming
-import com.samourai.sentinel.ui.collectionDetails.send.FreshnessState
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.launch
 
 /**
- * #917: the quiet note shown while live updates from the Dojo websocket
- * are delayed. Presentation only, the same style as the Receive advisory
- * note. It never blocks or disables any action.
- *
- * Null while live updates are live, so the note is hidden.
+ * The text of the live-updates note, shared by Home and the Network page
+ * so both name the same state in the same words.
  */
-internal fun liveUpdatesNoteText(ctx: Context, state: LiveUpdatesState): String? {
-    if (state.phase == LiveUpdatesPhase.LIVE) return null
-    val tor = state.cause == LiveUpdatesCause.TOR
-    val res = when (state.phase) {
-        LiveUpdatesPhase.RECONNECTING ->
-            if (tor) R.string.live_updates_reconnecting_tor else R.string.live_updates_reconnecting_dojo
-        LiveUpdatesPhase.DEGRADED_POLLING ->
-            if (tor) R.string.live_updates_polling_tor else R.string.live_updates_polling_dojo
-        LiveUpdatesPhase.LIVE -> return null
-    }
-    return ctx.getString(res)
+internal data class LiveUpdatesText(
+    /** The state label, for example "Checking every 1 to 2 min". */
+    val status: String,
+    /** What it means for the balance. */
+    val detail: String,
+)
+
+/**
+ * The shared wording for a live-updates state. Home shows it only for
+ * [LiveUpdatesPhase.CHECKING] and [LiveUpdatesPhase.WAITING_FOR_TOR].
+ * The Network page shows it for every state.
+ */
+internal fun liveUpdatesText(ctx: Context, state: LiveUpdatesState): LiveUpdatesText = when (state.phase) {
+    LiveUpdatesPhase.CONNECTING -> LiveUpdatesText(
+        ctx.getString(R.string.live_updates_status_connecting),
+        ctx.getString(R.string.live_updates_detail_connecting),
+    )
+    LiveUpdatesPhase.LIVE -> LiveUpdatesText(
+        ctx.getString(R.string.live_updates_status_live),
+        ctx.getString(R.string.live_updates_detail_live),
+    )
+    LiveUpdatesPhase.RECONNECTING -> LiveUpdatesText(
+        ctx.getString(R.string.live_updates_status_reconnecting),
+        ctx.getString(R.string.live_updates_detail_reconnecting),
+    )
+    LiveUpdatesPhase.WAITING_FOR_TOR -> LiveUpdatesText(
+        ctx.getString(R.string.live_updates_status_waiting_for_tor),
+        ctx.getString(R.string.live_updates_detail_waiting_for_tor),
+    )
+    LiveUpdatesPhase.CHECKING -> LiveUpdatesText(
+        ctx.getString(R.string.live_updates_status_checking),
+        when {
+            state.lastCheckFailed -> ctx.getString(R.string.live_updates_detail_check_failed)
+            state.authFailed -> ctx.getString(R.string.live_updates_detail_auth_failed)
+            else -> ctx.getString(R.string.live_updates_detail_checking)
+        },
+    )
+    LiveUpdatesPhase.OFF -> LiveUpdatesText(
+        ctx.getString(R.string.live_updates_status_off),
+        ctx.getString(R.string.live_updates_detail_off),
+    )
+}
+
+/**
+ * The quiet Home note while live updates have been unavailable past the
+ * grace period. Null for every other state, so the note is hidden.
+ * Presentation only. It never blocks or disables any action.
+ *
+ * [hidden] is true where Home hides its notes, for example while balances
+ * are masked.
+ */
+internal fun liveUpdatesNoteText(
+    ctx: Context,
+    state: LiveUpdatesState,
+    hidden: Boolean = false,
+): String? {
+    if (hidden || !state.showsHomeNote) return null
+    val text = liveUpdatesText(ctx, state)
+    return ctx.getString(
+        R.string.live_updates_note,
+        text.status,
+        text.detail,
+        ctx.getString(R.string.live_updates_view_network),
+    )
 }
 
 /** Paints [text] on the note view, or hides the view when there is no note. */
@@ -50,56 +93,37 @@ internal fun paintLiveUpdatesNote(view: TextView, text: String?) {
 }
 
 /**
- * Renders the note with the same grace delay as the Receive advisory.
- * A brief drop that recovers within the delay never shows the note.
- * Further updates while waiting keep the original deadline, and the
- * note hides as soon as live updates recover.
+ * Renders the note from the shared state. The grace period is decided by
+ * the controller, so the note appears exactly when the state says so and
+ * hides as soon as live updates are back.
  */
 internal suspend fun bindLiveUpdatesNote(
     states: StateFlow<LiveUpdatesState>,
     textFor: (LiveUpdatesState) -> String?,
     render: (String?) -> Unit,
-    clock: () -> Long = { SystemClock.uptimeMillis() },
-): Unit = coroutineScope {
-    val timing = ReceiveNoteTiming()
-    var reveal: Job? = null
-
-    fun decide(state: LiveUpdatesState): ReceiveNotePaint {
-        val text = textFor(state)
-        return if (text == null) {
-            timing.onNote(ReceiveNote.None, "", clock())
-        } else {
-            timing.onNote(
-                ReceiveNote.Waiting(
-                    state = FreshnessState.SYNCING,
-                    lastGoodSync = 0L,
-                    paymentChecking = false,
-                ),
-                text,
-                clock(),
-            )
+    preferences: SharedPreferences? = null,
+) {
+    val main = Handler(Looper.getMainLooper())
+    var active = true
+    val repaint = Runnable {
+        if (active) render(textFor(states.value))
+    }
+    // Android reports the change after the new value is stored.
+    val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == "streetMode") {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                repaint.run()
+            } else {
+                main.post(repaint)
+            }
         }
     }
-
-    fun apply(paint: ReceiveNotePaint) {
-        render(if (paint.visible) paint.text else null)
-        val wait = paint.revealInMs ?: return
-        reveal = launch {
-            delay(wait)
-            reveal = null
-            // Use the latest state, in case it changed before this
-            // collector received the update.
-            apply(decide(states.value))
-        }
-    }
-
+    preferences?.registerOnSharedPreferenceChangeListener(listener)
     try {
-        states.collect { state ->
-            reveal?.cancel()
-            reveal = null
-            apply(decide(state))
-        }
+        states.collect { state -> render(textFor(state)) }
     } finally {
-        reveal?.cancel()
+        active = false
+        preferences?.unregisterOnSharedPreferenceChangeListener(listener)
+        main.removeCallbacks(repaint)
     }
 }

@@ -36,6 +36,12 @@ import com.samourai.sentinel.ui.dojo.pairedExplorerOperator
 import com.samourai.sentinel.ui.collectionDetails.send.RecentlyPaidOwnAddresses
 import com.samourai.sentinel.ui.home.HomeActivity
 import com.samourai.sentinel.ui.utils.Preferences
+import com.samourai.sentinel.service.DojoLiveUpdatesController
+import com.samourai.sentinel.service.LiveUpdatesState
+import com.samourai.sentinel.ui.home.liveUpdatesText
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.launch
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.utils.showFloatingSnackBar
 import com.samourai.sentinel.ui.views.confirm
@@ -121,6 +127,11 @@ class NetworkActivity : SentinelActivity() {
             },
         )
     }
+    // Absent only in tests that build the screen without it. The row is hidden then.
+    private val liveUpdates: DojoLiveUpdatesController?
+        get() = org.koin.core.context.GlobalContext.getOrNull()?.getOrNull<DojoLiveUpdatesController>()
+    private var liveUpdatesJob: Job? = null
+
     private val explorerPrefListener = object : Preferences.SharedPrefsListener {
         override fun onSharedPrefChanged(property: KProperty<*>) {
             if (property.name !in EXPLORER_PREF_NAMES) return
@@ -1203,6 +1214,7 @@ class NetworkActivity : SentinelActivity() {
         explorerProbes.onScreenStart()
         dojoProbedThisVisit = false
         refreshExplorerRow()
+        bindLiveUpdatesRow()
     }
 
     /**
@@ -1226,11 +1238,44 @@ class NetworkActivity : SentinelActivity() {
         refreshExplorerRow()
     }
 
+    /** Shows the shared live-updates state while this screen is started. */
+    private fun bindLiveUpdatesRow() {
+        val controller = liveUpdates
+        if (controller == null) {
+            findViewById<View>(R.id.network_live_updates_layout)?.visibility = View.GONE
+            return
+        }
+        controller.onDojoChanged()
+        liveUpdatesJob?.cancel()
+        liveUpdatesJob = lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                controller.state.collect { state -> renderLiveUpdatesRow(state) }
+            }
+        }
+    }
+
+    private fun renderLiveUpdatesRow(state: LiveUpdatesState) {
+        val status = findViewById<TextView>(R.id.network_live_updates_status) ?: return
+        val detail = findViewById<TextView>(R.id.network_live_updates_detail)
+        val icon = findViewById<ImageView>(R.id.network_live_updates_status_icon)
+        val text = liveUpdatesText(this, state)
+        status.text = text.status
+        detail?.text = text.detail
+        val color = when (LiveUpdatesRow.present(state).tone) {
+            LiveUpdatesRowTone.GREEN -> activeColor
+            LiveUpdatesRowTone.QUIET -> quietColor
+            LiveUpdatesRowTone.AMBER -> waiting
+        }
+        icon?.setColorFilter(color)
+    }
+
     override fun onStop() {
         screenStarted = false
         cancelDojoProbe()
         dojoProbedThisVisit = false
         explorerProbes.onScreenStop()
+        liveUpdatesJob?.cancel()
+        liveUpdatesJob = null
         super.onStop()
     }
 

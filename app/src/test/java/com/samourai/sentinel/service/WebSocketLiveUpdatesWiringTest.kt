@@ -58,7 +58,7 @@ class WebSocketLiveUpdatesWiringTest {
         DojoUtility.skipAsyncPayloadRead = true
         controller = DojoLiveUpdatesController(
             scope = scope,
-            refreshWatched = {},
+            refreshWatched = { true },
             syncRoundInFlight = { false },
             causeNow = { LiveUpdatesCause.DOJO },
         )

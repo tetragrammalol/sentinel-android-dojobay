@@ -84,8 +84,13 @@ class URQRView : View {
     }
 
     fun setContent(ur: UR) {
+        setContent(ur, prepareContent(ur))
+    }
+
+    /** #685: content prepared off the main thread by [prepareContent]. */
+    fun setContent(ur: UR, preparedContent: String) {
         this._ur = ur
-        this._content = ur.toBytes().decodeToString()
+        this._content = preparedContent
         this.makeUR()
     }
 
@@ -383,6 +388,8 @@ class URQRView : View {
     }
 
     companion object {
+        fun prepareContent(ur: UR): String = ur.toBytes().decodeToString()
+
         private const val TAG = "URQRView"
 
         /**

@@ -9,10 +9,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlin.random.Random
-
-/** #917: consecutive failed reconnects before polling takes over. */
-internal const val LIVE_UPDATES_FAILURES_BEFORE_POLLING = 3
 
 /** #917: reconnects closer together than this share one catch-up refresh. */
 internal const val LIVE_UPDATES_CATCH_UP_COALESCE_MS = 2_000L
@@ -20,42 +16,96 @@ internal const val LIVE_UPDATES_CATCH_UP_COALESCE_MS = 2_000L
 /** #917: minimum time between the starts of two catch-up refreshes. */
 internal const val LIVE_UPDATES_CATCH_UP_MIN_SPACING_MS = 60_000L
 
-/** #917: this many drops within the window degrade the socket, even if it reconnects. */
+/** This many real drops within the window keep the unavailable time across brief recoveries. */
 internal const val LIVE_UPDATES_DROPS_BEFORE_POLLING = 3
 internal const val LIVE_UPDATES_DROP_WINDOW_MS = 5 * 60_000L
 
-/** #917: how long a reconnected socket must stay up before polling stops. */
+/** How long a resubscribed socket must stay up before a flapping history is forgotten. */
 internal const val LIVE_UPDATES_STABLE_MS = 60_000L
 
-/** #917: polling interval bounds while the socket keeps failing, in the foreground. */
-internal const val LIVE_UPDATES_POLL_MIN_MS = 60_000L
-internal const val LIVE_UPDATES_POLL_MAX_MS = 120_000L
+/** Fixed interval between balance checks while live updates are unavailable, in the foreground. */
+internal const val LIVE_UPDATES_POLL_INTERVAL_MS = 60_000L
 
-/** #917: how often a waiting refresh looks again at a sync round in flight. */
+/** How often a waiting refresh looks again at a sync round in flight. */
 internal const val LIVE_UPDATES_BUSY_RECHECK_MS = 1_000L
 
+/** After a cold start, live updates may be unavailable this long before the Home note appears. */
+internal const val LIVE_UPDATES_STARTUP_GRACE_MS = 3 * 60_000L
+
+/** After live updates were established, they may be unavailable this long before the Home note appears. */
+internal const val LIVE_UPDATES_INTERRUPTION_GRACE_MS = 2 * 60_000L
+
+/**
+ * A planned wait for Dojo's duplicate-subscription window is not counted
+ * toward the grace period, up to this long per outage.
+ */
+internal const val LIVE_UPDATES_PLANNED_WAIT_MAX_MS = 65_000L
+
+/**
+ * The one live-updates state shown on Home and on the Network page.
+ */
 internal enum class LiveUpdatesPhase {
-    /** The socket is connected, or has not dropped yet. */
+    /** Live updates have not been established yet since the process started. */
+    CONNECTING,
+
+    /** The socket is open and the wallet subscriptions are sent. */
     LIVE,
 
-    /** The socket dropped and is reconnecting, below the polling threshold. */
+    /** Live updates are interrupted and Sentinel is reconnecting or resubscribing. */
     RECONNECTING,
 
-    /** Reconnects keep failing. Polling refreshes while the app is in the foreground. */
-    DEGRADED_POLLING,
+    /** Live updates have been unavailable past the grace period, and Tor is not connected. */
+    WAITING_FOR_TOR,
+
+    /** Live updates have been unavailable past the grace period. Balances are checked every minute. */
+    CHECKING,
+
+    /** No Dojo is paired. */
+    OFF,
 }
 
-/** #917: which side the delayed live updates point at. */
+/** Which side the unavailable live updates point at. */
 internal enum class LiveUpdatesCause { TOR, DOJO }
 
 internal data class LiveUpdatesState(
-    val phase: LiveUpdatesPhase = LiveUpdatesPhase.LIVE,
-    /** Set while live updates are delayed, null while [LiveUpdatesPhase.LIVE]. */
+    val phase: LiveUpdatesPhase = LiveUpdatesPhase.CONNECTING,
+    /** Set unless live updates are [LiveUpdatesPhase.LIVE] or [LiveUpdatesPhase.OFF]. */
     val cause: LiveUpdatesCause? = null,
-)
+    /** The latest balance check while live updates were unavailable failed. */
+    val lastCheckFailed: Boolean = false,
+    /** Dojo rejected the sign-in for live updates and renewing it failed. */
+    val authFailed: Boolean = false,
+) {
+    /** True for the states that show the Home note. */
+    val showsHomeNote: Boolean
+        get() = phase == LiveUpdatesPhase.CHECKING || phase == LiveUpdatesPhase.WAITING_FOR_TOR
+}
 
 /**
- * #917: keeps the wallet current when the Dojo websocket drops.
+ * Why a socket that had opened ended. Only [SERVER_CLOSED] and
+ * [TRANSPORT_FAILED] are real drops. The others are Sentinel's own doing
+ * or are resolved by renewing the sign-in, and are not counted.
+ */
+internal enum class SocketEndReason {
+    /** Dojo closed the socket (onClosing or onClosed). */
+    SERVER_CLOSED,
+
+    /** The transport failed after the wallet subscriptions were sent. */
+    TRANSPORT_FAILED,
+
+    /** The transport failed before the wallet subscriptions were sent. */
+    TRANSPORT_FAILED_BEFORE_SUBSCRIBE,
+
+    /** Sentinel cancelled the socket itself: Tor ready, reset, stop, dispose. */
+    LOCAL_RESET,
+
+    /** Dojo rejected the sign-in. Counted only if renewing it fails. */
+    AUTH_REJECTED,
+}
+
+/**
+ * Keeps the wallet current when the Dojo websocket drops, and publishes
+ * the one live-updates state that Home and the Network page show.
  *
  * The websocket speeds updates up but is never what the wallet depends on:
  * - after every reconnect that re-subscribed, one catch-up refresh of the
@@ -64,14 +114,20 @@ internal data class LiveUpdatesState(
  *   queues exactly one trailing catch-up. Catch-ups start at least
  *   [LIVE_UPDATES_CATCH_UP_MIN_SPACING_MS] apart. The first connect is
  *   skipped while the initial sync round is running;
- * - [LIVE_UPDATES_DROPS_BEFORE_POLLING] drops within
- *   [LIVE_UPDATES_DROP_WINDOW_MS] also start polling;
- * - after [LIVE_UPDATES_FAILURES_BEFORE_POLLING] failed reconnects in a row,
- *   the watched collections refresh every 60 to 120 seconds, with jitter,
- *   while the app is in the foreground. Polling stops once the socket has
- *   stayed connected for [LIVE_UPDATES_STABLE_MS];
- * - [state] tells screens whether live updates are live, reconnecting or
- *   degraded, and whether Tor or the Dojo is the cause.
+ * - while live updates are unavailable in the foreground, the watched
+ *   collections are checked every [LIVE_UPDATES_POLL_INTERVAL_MS]. Checks
+ *   stop as soon as the wallet subscriptions are sent again;
+ * - only real drops are counted: a close from Dojo, or a transport failure
+ *   after the wallet subscriptions were sent. Sentinel's own resets,
+ *   reconnect attempts that fail before a socket opens, and a rejected
+ *   sign-in that is renewed are not counted. After an interruption,
+ *   unavailable time is kept across brief recoveries until the socket has
+ *   stayed subscribed for [LIVE_UPDATES_STABLE_MS];
+ * - [state] is the shared display state. It shows the Home note only when
+ *   live updates have been unavailable for [LIVE_UPDATES_STARTUP_GRACE_MS]
+ *   after a cold start, or [LIVE_UPDATES_INTERRUPTION_GRACE_MS] after a
+ *   later interruption, counted in foreground time. It returns to
+ *   [LiveUpdatesPhase.LIVE] as soon as the wallet subscriptions are sent.
  *
  * Every refresh goes through one mutex, one cycle at a time, and waits
  * while a sync round (startup, pull to refresh, Retry) is in flight, so it
@@ -82,15 +138,13 @@ internal data class LiveUpdatesState(
  */
 internal class DojoLiveUpdatesController(
     private val scope: CoroutineScope,
-    private val refreshWatched: suspend () -> Unit,
+    private val refreshWatched: suspend () -> Boolean,
     private val syncRoundInFlight: () -> Boolean,
     private val causeNow: () -> LiveUpdatesCause,
+    private val dojoEnabled: () -> Boolean = { true },
     private val coalesceMs: Long = LIVE_UPDATES_CATCH_UP_COALESCE_MS,
-    private val failuresBeforePolling: Int = LIVE_UPDATES_FAILURES_BEFORE_POLLING,
     private val stableMs: Long = LIVE_UPDATES_STABLE_MS,
-    private val pollMinMs: Long = LIVE_UPDATES_POLL_MIN_MS,
-    private val pollMaxMs: Long = LIVE_UPDATES_POLL_MAX_MS,
-    private val random: Random = Random.Default,
+    private val pollIntervalMs: Long = LIVE_UPDATES_POLL_INTERVAL_MS,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private val lock = Any()
@@ -100,15 +154,37 @@ internal class DojoLiveUpdatesController(
     val state: StateFlow<LiveUpdatesState> = mutableState.asStateFlow()
 
     private var everOpened = false
+    /** Wallet subscriptions have been sent at least once in this process. */
+    private var everSubscribed = false
+    /** The socket is open and the wallet subscriptions are sent. */
     private var connected = false
     // The transport is open, but wallet subscriptions are waiting for Dojo's
-    // duplicate window. Live updates remain delayed until those are sent.
+    // duplicate window.
     private var subscriptionsDeferred = false
-    private var failures = 0
-    private var foreground = false
-    private var degraded = false
+    // Assumed until the process lifecycle reports otherwise, so a controller
+    // created after the app came to the foreground still counts startup time.
+    private var foreground = true
+    /** Set when Dojo rejected the sign-in, until a later socket subscribes. */
+    private var authRejected = false
+    /** Renewing the rejected sign-in failed. */
+    private var authFailed = false
+    private var lastCheckFailed = false
 
     private val recentDrops = ArrayDeque<Long>()
+    /**
+     * The socket was subscribed and then interrupted, and has not stayed
+     * subscribed for [stableMs] since. Unavailable time is kept across brief
+     * recoveries until then.
+     */
+    private var interrupted = false
+
+    // Foreground time without live updates in the current outage, and in the
+    // current planned wait. Accumulated while running, plus the running stretch.
+    private var unavailableMs = 0L
+    private var unavailableSinceMs: Long? = null
+    private var plannedWaitMs = 0L
+    private var plannedWaitSinceMs: Long? = null
+
     private var lastCatchUpAtMs: Long? = null
     // Set under [lock] and cleared under it when the job decides to end,
     // so a reconnect cannot land between that decision and the job ending.
@@ -120,6 +196,14 @@ internal class DojoLiveUpdatesController(
     private var catchUpJob: Job? = null
     private var stableJob: Job? = null
     private var pollJob: Job? = null
+    private var graceJob: Job? = null
+
+    init {
+        synchronized(lock) {
+            updateClocksLocked()
+            publishLocked()
+        }
+    }
 
     /** The socket opened. [deferred] means wallet subscriptions follow later. */
     fun onSocketOpened(deferred: Boolean = false) {
@@ -131,67 +215,86 @@ internal class DojoLiveUpdatesController(
             if (deferred) {
                 stableJob?.cancel()
                 stableJob = null
-                publishLocked()
-                updatePollingLocked()
-            } else if (degraded) {
-                // Stay degraded until the socket has stayed up.
-                stableJob?.cancel()
-                stableJob = scope.launch {
-                    delay(stableMs)
-                    onStable()
-                }
-                publishLocked()
             } else {
-                failures = 0
-                publishLocked()
+                onSubscribedLocked()
             }
+            updateClocksLocked()
+            publishLocked()
             updatePollingLocked()
             if (first && syncRoundInFlight()) return
             scheduleCatchUpLocked()
         }
     }
 
-    /** The socket closed, failed, or was torn down after having been in use. */
-    fun onSocketDisconnected(openedSocket: Boolean = false) {
+    /**
+     * A socket that had opened ended. [reason] says why. Only a close from
+     * Dojo, or a transport failure after the wallet subscriptions were
+     * sent, counts as a drop.
+     */
+    fun onSocketEnded(reason: SocketEndReason) {
         synchronized(lock) {
-            if (!connected && !subscriptionsDeferred && !openedSocket) {
-                // Already down, or never opened: a repeated report is not a new failure.
+            val wasUp = connected || subscriptionsDeferred
+            if (!wasUp && (reason != SocketEndReason.SERVER_CLOSED || everOpened)) {
+                // Already down, or never opened: a repeated report is not a new event.
                 return
             }
             // The server can close a socket while it is still subscribing,
             // before onSocketOpened reported it. That is still a drop.
             everOpened = true
+            val wasSubscribed = connected
             connected = false
             subscriptionsDeferred = false
             stableJob?.cancel()
             stableJob = null
-            failures++
-            val now = nowMs()
-            while (recentDrops.isNotEmpty() && now - recentDrops.first() >= LIVE_UPDATES_DROP_WINDOW_MS) {
-                recentDrops.removeFirst()
+            val counts = when (reason) {
+                SocketEndReason.SERVER_CLOSED -> !authRejected
+                SocketEndReason.TRANSPORT_FAILED -> wasSubscribed && !authRejected
+                SocketEndReason.TRANSPORT_FAILED_BEFORE_SUBSCRIBE,
+                SocketEndReason.LOCAL_RESET,
+                SocketEndReason.AUTH_REJECTED,
+                -> false
             }
-            recentDrops.addLast(now)
-            if (recentDrops.size > LIVE_UPDATES_DROPS_BEFORE_POLLING) recentDrops.removeFirst()
-            if (failures >= failuresBeforePolling ||
-                recentDrops.size >= LIVE_UPDATES_DROPS_BEFORE_POLLING
-            ) {
-                degraded = true
-            }
+            if (reason == SocketEndReason.AUTH_REJECTED) authRejected = true
+            if (counts) countDropLocked()
+            updateClocksLocked()
             publishLocked()
             updatePollingLocked()
         }
     }
 
+    /** A close from Dojo ended a socket that had opened. */
+    fun onSocketDisconnected() {
+        onSocketEnded(SocketEndReason.SERVER_CLOSED)
+    }
+
     /**
      * A reconnect attempt failed before a socket existed (for example the
-     * Tor gate deferred it). Counts toward polling only once the socket
-     * has been in use, so a cold start waiting for Tor is not degraded.
+     * Tor gate deferred it). Never counted as a drop. The grace period
+     * decides when the Home note appears.
      */
     fun onReconnectAttemptFailed() {
         synchronized(lock) {
-            if (!everOpened || connected || subscriptionsDeferred) return
-            failures++
-            if (failures >= failuresBeforePolling) degraded = true
+            updateClocksLocked()
+            publishLocked()
+            updatePollingLocked()
+        }
+    }
+
+    /** Dojo rejected the sign-in for live updates on the current socket. */
+    fun onAuthRejected() {
+        synchronized(lock) {
+            authRejected = true
+            publishLocked()
+        }
+    }
+
+    /** Renewing the rejected sign-in failed. Counts as one real drop. */
+    fun onAuthRenewalFailed() {
+        synchronized(lock) {
+            if (!authRejected) return
+            authRejected = false
+            authFailed = true
+            countDropLocked()
             publishLocked()
             updatePollingLocked()
         }
@@ -200,6 +303,17 @@ internal class DojoLiveUpdatesController(
     fun onForegroundChanged(isForeground: Boolean) {
         synchronized(lock) {
             foreground = isForeground
+            updateClocksLocked()
+            publishLocked()
+            updatePollingLocked()
+        }
+    }
+
+    /** The Dojo pairing was turned on or off, or changed. */
+    fun onDojoChanged() {
+        synchronized(lock) {
+            updateClocksLocked()
+            publishLocked()
             updatePollingLocked()
         }
     }
@@ -218,21 +332,128 @@ internal class DojoLiveUpdatesController(
             catchUpJob?.cancel()
             stableJob?.cancel()
             pollJob?.cancel()
+            graceJob?.cancel()
             catchUpJob = null
             stableJob = null
             pollJob = null
+            graceJob = null
+        }
+    }
+
+    private fun countDropLocked() {
+        val now = nowMs()
+        while (recentDrops.isNotEmpty() && now - recentDrops.first() >= LIVE_UPDATES_DROP_WINDOW_MS) {
+            recentDrops.removeFirst()
+        }
+        recentDrops.addLast(now)
+        if (recentDrops.size > LIVE_UPDATES_DROPS_BEFORE_POLLING) recentDrops.removeFirst()
+        if (everSubscribed) interrupted = true
+    }
+
+    /** Wallet subscriptions are sent. Live updates are back at once. */
+    private fun onSubscribedLocked() {
+        everSubscribed = true
+        authRejected = false
+        authFailed = false
+        lastCheckFailed = false
+        // Keep the unavailable time until the socket has stayed up.
+        stableJob?.cancel()
+        stableJob = null
+        if (interrupted) {
+            stableJob = scope.launch {
+                delay(stableMs)
+                onStable()
+            }
+        } else {
+            unavailableMs = 0L
+            plannedWaitMs = 0L
         }
     }
 
     private fun onStable() {
         synchronized(lock) {
-            if (!connected || !degraded) return
-            degraded = false
-            failures = 0
-            recentDrops.clear()
             stableJob = null
+            if (!connected) return
+            interrupted = false
+            recentDrops.clear()
+            unavailableMs = 0L
+            plannedWaitMs = 0L
+            updateClocksLocked()
             publishLocked()
-            updatePollingLocked()
+        }
+    }
+
+    private fun unavailableNowLocked(): Boolean =
+        dojoEnabled() && !connected
+
+    /** Starts or pauses the foreground clocks for unavailable time and planned waits. */
+    private fun updateClocksLocked() {
+        val now = nowMs()
+        val unavailable = unavailableNowLocked()
+        // A planned wait is excused only up to its bound. Past it, the wait
+        // counts as unavailable time.
+        var plannedSoFar = plannedWaitMs
+        plannedWaitSinceMs?.let { plannedSoFar += now - it }
+        val planned = unavailable && subscriptionsDeferred &&
+            plannedSoFar < LIVE_UPDATES_PLANNED_WAIT_MAX_MS
+        val countUnavailable = unavailable && foreground && !planned
+
+        if (countUnavailable) {
+            if (unavailableSinceMs == null) unavailableSinceMs = now
+        } else if (unavailableSinceMs != null) {
+            unavailableMs += now - unavailableSinceMs!!
+            unavailableSinceMs = null
+        }
+        if (planned && foreground) {
+            if (plannedWaitSinceMs == null) plannedWaitSinceMs = now
+        } else if (plannedWaitSinceMs != null) {
+            plannedWaitMs += now - plannedWaitSinceMs!!
+            plannedWaitSinceMs = null
+        }
+        if (!unavailable && !interrupted) {
+            unavailableMs = 0L
+            plannedWaitMs = 0L
+        }
+        scheduleGraceLocked(now)
+    }
+
+    private fun countedUnavailableLocked(now: Long): Long {
+        var total = unavailableMs
+        unavailableSinceMs?.let { total += now - it }
+        var planned = plannedWaitMs
+        plannedWaitSinceMs?.let { planned += now - it }
+        // A planned wait is excused only up to its bound.
+        total += (planned - LIVE_UPDATES_PLANNED_WAIT_MAX_MS).coerceAtLeast(0L)
+        return total
+    }
+
+    private fun graceMsLocked(): Long =
+        if (everSubscribed) LIVE_UPDATES_INTERRUPTION_GRACE_MS else LIVE_UPDATES_STARTUP_GRACE_MS
+
+    private fun scheduleGraceLocked(now: Long) {
+        graceJob?.cancel()
+        graceJob = null
+        if (!unavailableNowLocked() || !foreground) return
+        val remaining = graceMsLocked() - countedUnavailableLocked(now)
+        val plannedRemaining = if (subscriptionsDeferred && plannedWaitSinceMs != null) {
+            var planned = plannedWaitMs + (now - plannedWaitSinceMs!!)
+            if (planned < LIVE_UPDATES_PLANNED_WAIT_MAX_MS) LIVE_UPDATES_PLANNED_WAIT_MAX_MS - planned else null
+        } else {
+            null
+        }
+        val wait = when {
+            remaining > 0L && unavailableSinceMs != null -> remaining
+            plannedRemaining != null -> plannedRemaining
+            else -> return
+        }
+        graceJob = scope.launch {
+            delay(wait)
+            synchronized(lock) {
+                graceJob = null
+                updateClocksLocked()
+                publishLocked()
+                updatePollingLocked()
+            }
         }
     }
 
@@ -299,14 +520,27 @@ internal class DojoLiveUpdatesController(
         }
     }
 
+    /**
+     * Checks run while live updates are unavailable in the foreground: after
+     * a real drop, or once the grace period has passed. They stop as soon
+     * as the wallet subscriptions are sent.
+     */
     private fun updatePollingLocked() {
-        val shouldPoll = degraded && !connected && foreground
+        val unavailable = unavailableNowLocked()
+        val pastGrace = unavailable && countedUnavailableLocked(nowMs()) >= graceMsLocked()
+        val shouldPoll = unavailable && foreground && (interrupted || pastGrace)
         if (shouldPoll) {
             if (pollJob?.isActive == true) return
             pollJob = scope.launch {
                 while (true) {
-                    delay(nextPollDelayMs())
-                    refreshOneCycle()
+                    delay(pollIntervalMs)
+                    val ok = refreshOneCycle()
+                    synchronized(lock) {
+                        if (ok != null && unavailableNowLocked()) {
+                            lastCheckFailed = !ok
+                            publishLocked()
+                        }
+                    }
                 }
             }
         } else {
@@ -315,29 +549,37 @@ internal class DojoLiveUpdatesController(
         }
     }
 
-    private fun nextPollDelayMs(): Long =
-        pollMinMs + (random.nextDouble() * (pollMaxMs - pollMinMs)).toLong()
-
     /** One refresh cycle: never concurrent with another, never over a sync round. */
-    private suspend fun refreshOneCycle(onStart: (() -> Unit)? = null) {
+    private suspend fun refreshOneCycle(onStart: (() -> Unit)? = null): Boolean? {
+        var result: Boolean? = null
         refreshMutex.withLock {
             while (syncRoundInFlight()) {
                 delay(LIVE_UPDATES_BUSY_RECHECK_MS)
             }
             onStart?.invoke()
-            refreshWatched()
+            result = refreshWatched()
         }
+        return result
     }
 
     private fun publishLocked() {
+        val now = nowMs()
+        val enabled = dojoEnabled()
+        val pastGrace = countedUnavailableLocked(now) >= graceMsLocked()
+        val cause = if (!enabled || connected) null else causeNow()
         val phase = when {
-            degraded -> LiveUpdatesPhase.DEGRADED_POLLING
-            !connected && everOpened -> LiveUpdatesPhase.RECONNECTING
-            else -> LiveUpdatesPhase.LIVE
+            !enabled -> LiveUpdatesPhase.OFF
+            connected -> LiveUpdatesPhase.LIVE
+            pastGrace && cause == LiveUpdatesCause.TOR -> LiveUpdatesPhase.WAITING_FOR_TOR
+            pastGrace -> LiveUpdatesPhase.CHECKING
+            !everSubscribed -> LiveUpdatesPhase.CONNECTING
+            else -> LiveUpdatesPhase.RECONNECTING
         }
         mutableState.value = LiveUpdatesState(
             phase = phase,
-            cause = if (phase == LiveUpdatesPhase.LIVE) null else causeNow(),
+            cause = cause,
+            lastCheckFailed = phase != LiveUpdatesPhase.LIVE && phase != LiveUpdatesPhase.OFF && lastCheckFailed,
+            authFailed = phase != LiveUpdatesPhase.LIVE && phase != LiveUpdatesPhase.OFF && authFailed,
         )
     }
 }

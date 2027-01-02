@@ -133,9 +133,10 @@
         </com.samourai.sentinel.ui.home.NoDojoCardLayout>
 
         <!--
-          #917: quiet, non-blocking note while live updates from the Dojo
-          websocket are delayed. It names Tor or the Dojo and goes away
-          once live updates are back. It never blocks an action.
+          Quiet, non-blocking note while live updates from the Dojo
+          websocket have been unavailable past the grace period. It uses
+          the same words as the Live updates row on the Network page, and
+          a tap opens that page. It never blocks an action.
         -->
         <TextView
             android:id="@+id/liveUpdatesNote"
@@ -150,6 +151,10 @@
             android:textColor="@color/grey_accent"
             android:textSize="12sp"
             android:visibility="gone"
+            android:clickable="true"
+            android:focusable="true"
+            android:minHeight="48dp"
+            android:background="?attr/selectableItemBackground"
             tools:visibility="visible" />
 
         <FrameLayout

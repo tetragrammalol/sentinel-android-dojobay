@@ -192,6 +192,8 @@ class SentinelApplication : Application() {
                         val session = AccessFactory.getInstance(null).payloadSession
                         if (payloadIoDecision(session.isPaused) == PayloadIoDecision.WAIT_FOR_UNLOCK) {
                             session.noteRefreshPending()
+                            // Waiting for unlock is not a failed check.
+                            true
                         } else {
                             inbound.refreshAndAwait(collections.collectionsSnapshot().map { it.id })
                         }
@@ -199,6 +201,7 @@ class SentinelApplication : Application() {
                     syncRoundInFlight = {
                         isSyncInFlight(SyncStateBus.syncState.value ?: SyncState.Idle)
                     },
+                    dojoEnabled = { SentinelState.isDojoEnabled() },
                     causeNow = {
                         // Tor when Tor is required and not live, otherwise
                         // the socket reached Tor but not the Dojo.

@@ -104,6 +104,10 @@ class WebSocketHandler : WebSocketListener() {
     private var subscriptionsDeferred = false
     // Guarded by socketMutex. Null until the current socket has subscribed.
     private var subscribedSinceMs: Long? = null
+    // Guarded by socketMutex. The current socket has sent its wallet subscriptions.
+    private var subscriptionsSent = false
+    // Guarded by socketMutex. Dojo rejected the sign-in on the current socket.
+    private var authRejectedSocket: WebSocket? = null
 
     @Volatile private var mainJob = SupervisorJob()
     @Volatile private var webSocketScope = CoroutineScope(Dispatchers.IO) + mainJob
@@ -302,10 +306,12 @@ class WebSocketHandler : WebSocketListener() {
 
         return ensureScope().launch {
             try {
+                refreshExpiredTokenBeforeFirstConnect()
                 val request = Request.Builder()
                     .url(webSocketEndPoint)
                     .build()
                 synchronized(socketMutex) {
+                    if (socketState != SocketState.CONNECTING || socket != null) return@launch
                     socket = client.newWebSocket(request, this@WebSocketHandler)
                 }
             } catch (e: Exception) {
@@ -314,6 +320,33 @@ class WebSocketHandler : WebSocketListener() {
                 liveUpdates?.onReconnectAttemptFailed()
                 scheduleReconnect()
             }
+        }
+    }
+
+    private val firstConnectTokenChecked = AtomicBoolean(false)
+
+    /**
+     * Minimal proactive check before the first websocket connect of this
+     * process. The stored Dojo access token lasts 15 minutes, so after a
+     * restart it has often expired, and Dojo then rejects the first
+     * subscriptions and closes the socket. If the token's expiry has passed,
+     * renew it first through the existing refresh flow, which falls back to
+     * login. A failed renewal does not stop the connection attempt: the
+     * existing reaction to a rejected token still applies. Later messages
+     * are not covered here.
+     */
+    private suspend fun refreshExpiredTokenBeforeFirstConnect() {
+        if (!firstConnectTokenChecked.compareAndSet(false, true)) return
+        if (!SentinelState.isDojoEnabled()) return
+        val token = prefsUtil.authorization
+        if (token.isNullOrEmpty()) return
+        if (!dojoAccessTokenExpired(token, System.currentTimeMillis())) return
+        try {
+            apiService.refreshDojoAuth()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w("Dojo token renewal before the first websocket connect failed")
         }
     }
 
@@ -350,19 +383,19 @@ class WebSocketHandler : WebSocketListener() {
         try {
             webSocket.close(1000, null)
         } finally {
-            onTerminal(webSocket)
+            onTerminal(webSocket, serverClosed = true)
         }
     }
 
     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
         Timber.i("onClosed")
-        onTerminal(webSocket)
+        onTerminal(webSocket, serverClosed = true)
     }
 
     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
         Timber.i("onFailure ${t.message}")
         Timber.e(t)
-        onTerminal(webSocket)
+        onTerminal(webSocket, serverClosed = false)
     }
 
     /**
@@ -371,11 +404,15 @@ class WebSocketHandler : WebSocketListener() {
      * onClosed called connect() directly, which is how duplicates stacked
      * into the 4-socket subscription pattern (#41).
      */
-    private fun onTerminal(webSocket: WebSocket) {
+    private fun onTerminal(webSocket: WebSocket, serverClosed: Boolean) {
         var wasConnected = false
         val isCurrent = synchronized(socketMutex) {
             if (webSocket !== socket) return
             wasConnected = socketState == SocketState.CONNECTED
+            val wasSubscribed = subscriptionsSent
+            val authRejected = authRejectedSocket === webSocket
+            subscriptionsSent = false
+            authRejectedSocket = null
             detachSubscriptionsLocked()
             serverClosedSocket = webSocket
             // A later onClosed or onFailure for this socket must not count again.
@@ -383,10 +420,22 @@ class WebSocketHandler : WebSocketListener() {
             socketState = SocketState.IDLE
             acceptedOrigin = null
             socketStatus = Status.DISCONNECTED
-            // #917: a drop of an open socket and a failed reconnect attempt
-            // both count toward the polling fallback. Notify before a new
-            // socket can open, using the same lock as open notifications.
-            if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true) else liveUpdates?.onReconnectAttemptFailed()
+            // Notify before a new socket can open, using the same lock as
+            // open notifications. Only a close from Dojo, or a transport
+            // failure after the wallet subscriptions were sent, is a real
+            // drop. A rejected sign-in is counted only if renewing it fails.
+            if (wasConnected) {
+                liveUpdates?.onSocketEnded(
+                    when {
+                        authRejected -> SocketEndReason.AUTH_REJECTED
+                        serverClosed -> SocketEndReason.SERVER_CLOSED
+                        wasSubscribed -> SocketEndReason.TRANSPORT_FAILED
+                        else -> SocketEndReason.TRANSPORT_FAILED_BEFORE_SUBSCRIBE
+                    },
+                )
+            } else {
+                liveUpdates?.onReconnectAttemptFailed()
+            }
             true
         }
         if (!isCurrent) return
@@ -436,7 +485,9 @@ class WebSocketHandler : WebSocketListener() {
             socketState = SocketState.IDLE
             acceptedOrigin = null
             socketStatus = Status.DISCONNECTED
-            if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true)
+            subscriptionsSent = false
+            authRejectedSocket = null
+            if (wasConnected) liveUpdates?.onSocketEnded(SocketEndReason.LOCAL_RESET)
         }
         if (reason == "jwt-refresh") {
             // Allow one prompt reconnect with fresh credentials. If Dojo keeps
@@ -477,13 +528,19 @@ class WebSocketHandler : WebSocketListener() {
             socketState = SocketState.IDLE
             acceptedOrigin = null
             socketStatus = Status.DISCONNECTED
-            if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true)
+            subscriptionsSent = false
+            authRejectedSocket = null
+            if (wasConnected) liveUpdates?.onSocketEnded(SocketEndReason.LOCAL_RESET)
         }
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
         val payload = readDojoWsFrame(webSocket, text) ?: return
         if (text.contains("Invalid JSON Web Token")) {
+            synchronized(socketMutex) {
+                if (webSocket === socket) authRejectedSocket = webSocket
+            }
+            liveUpdates?.onAuthRejected()
             // QA round 2 (PR #45): Dojo replies with one error frame PER
             // subscription, and every frame spawned its own auth+reset —
             // 15 reconnects in one second. Coalesce to one re-auth cycle,
@@ -494,6 +551,7 @@ class WebSocketHandler : WebSocketListener() {
                 if (throwable != null) {
                     // Auth itself failed (offline / bad key): take the bounded
                     // backoff path instead of a hard-reset loop.
+                    liveUpdates?.onAuthRenewalFailed()
                     scheduleReconnect()
                     return@invokeOnCompletion
                 }
@@ -539,6 +597,8 @@ class WebSocketHandler : WebSocketListener() {
                     acceptedOrigin = finalUrl
                     socketState = SocketState.CONNECTED
                     subscribedSinceMs = null
+                    subscriptionsSent = false
+                    authRejectedSocket = null
                     true
                 }
             }
@@ -559,7 +619,10 @@ class WebSocketHandler : WebSocketListener() {
             if (tx == SubscribeResult.MISMATCH) return
             synchronized(socketMutex) {
                 if (webSocket !== socket || socketState != SocketState.CONNECTED) return
-                if (!subscriptionsDeferred) subscribedSinceMs = subscriptionTiming.nowMs()
+                if (!subscriptionsDeferred) {
+                    subscribedSinceMs = subscriptionTiming.nowMs()
+                    subscriptionsSent = true
+                }
                 // #917: catch up on anything pushed while down. This uses REST,
                 // so it runs even when wallet subscriptions have to wait.
                 liveUpdates?.onSocketOpened(subscriptionsDeferred)
@@ -691,6 +754,7 @@ class WebSocketHandler : WebSocketListener() {
         synchronized(socketMutex) {
             if (webSocket !== socket || socketState != SocketState.CONNECTED) return
             subscribedSinceMs = subscriptionTiming.nowMs()
+            subscriptionsSent = true
             // Catch up again for events between the earlier refresh and now.
             liveUpdates?.onSocketOpened()
         }
@@ -870,7 +934,9 @@ class WebSocketHandler : WebSocketListener() {
             socketState = SocketState.IDLE
             acceptedOrigin = null
             socketStatus = Status.DISCONNECTED
-            if (wasConnected) liveUpdates?.onSocketDisconnected(openedSocket = true)
+            subscriptionsSent = false
+            authRejectedSocket = null
+            if (wasConnected) liveUpdates?.onSocketEnded(SocketEndReason.LOCAL_RESET)
         }
         if (mainJob.isActive) {
             mainJob.cancel("Dispose")

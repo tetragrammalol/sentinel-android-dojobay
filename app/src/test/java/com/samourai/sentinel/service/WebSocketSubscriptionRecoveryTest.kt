@@ -79,7 +79,7 @@ class WebSocketSubscriptionRecoveryTest {
         DojoUtility.skipAsyncPayloadRead = true
         controller = DojoLiveUpdatesController(
             scope = scope,
-            refreshWatched = { refreshCount.incrementAndGet() },
+            refreshWatched = { refreshCount.incrementAndGet(); true },
             coalesceMs = 1L,
             nowMs = { controllerClock.get() },
             syncRoundInFlight = { false },
@@ -381,7 +381,8 @@ class WebSocketSubscriptionRecoveryTest {
             timing.now += 1_000L
         }
         assertEquals(listOf("test-pub"), sent)
-        assertEquals(LiveUpdatesPhase.DEGRADED_POLLING, phases[2])
+        // Three quick closes do not reach the grace period, so no Checking state yet.
+        assertEquals(LiveUpdatesPhase.CONNECTING, phases[2])
 
         // A connection that stayed subscribed for the stability period clears backoff.
         timing.now += DOJO_RESUBSCRIBE_AFTER_MS
@@ -429,7 +430,7 @@ class WebSocketSubscriptionRecoveryTest {
             val secondGap = TimeUnit.NANOSECONDS.toMillis(connections[2] - connections[1])
             assertTrue("first gap " + firstGap, firstGap >= 700L)
             assertTrue("second gap " + secondGap, secondGap >= 1_500L)
-            await { controller.state.value.phase == LiveUpdatesPhase.DEGRADED_POLLING }
+            await { drops(controller) == LIVE_UPDATES_DROPS_BEFORE_POLLING }
         } finally {
             handler.dispose()
             server.shutdown()

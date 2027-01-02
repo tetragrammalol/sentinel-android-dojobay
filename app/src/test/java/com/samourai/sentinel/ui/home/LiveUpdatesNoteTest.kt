@@ -6,16 +6,16 @@ import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
 import com.samourai.sentinel.service.DojoLiveUpdatesController
 import com.samourai.sentinel.service.LiveUpdatesCause
-import com.samourai.sentinel.ui.collectionDetails.receive.RECEIVE_NOTE_GRACE_MS
+import com.samourai.sentinel.service.LiveUpdatesPhase
+import com.samourai.sentinel.service.LiveUpdatesState
+import com.samourai.sentinel.ui.settings.LiveUpdatesRow
+import com.samourai.sentinel.ui.settings.LiveUpdatesRowTone
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
-import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import com.samourai.sentinel.service.LiveUpdatesPhase
-import com.samourai.sentinel.service.LiveUpdatesState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -25,7 +25,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
-/** #917: the delayed live updates state maps to the right quiet note. */
+/** The live-updates note on Home and the Live updates row on the Network page share one state. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 class LiveUpdatesNoteTest {
@@ -33,45 +33,96 @@ class LiveUpdatesNoteTest {
     private val ctx: Application = ApplicationProvider.getApplicationContext()
 
     @Test
-    fun `live shows no note`() {
-        assertNull(liveUpdatesNoteText(ctx, LiveUpdatesState(LiveUpdatesPhase.LIVE, null)))
+    fun `only the states past the grace period show the Home note`() {
+        for (phase in LiveUpdatesPhase.values()) {
+            val text = liveUpdatesNoteText(ctx, LiveUpdatesState(phase))
+            if (phase == LiveUpdatesPhase.CHECKING || phase == LiveUpdatesPhase.WAITING_FOR_TOR) {
+                assertTrue(phase.name, text != null)
+            } else {
+                assertNull(phase.name, text)
+            }
+        }
     }
 
     @Test
-    fun `reconnecting names Tor or the Dojo`() {
-        val tor = liveUpdatesNoteText(ctx, LiveUpdatesState(LiveUpdatesPhase.RECONNECTING, LiveUpdatesCause.TOR))!!
-        val dojo = liveUpdatesNoteText(ctx, LiveUpdatesState(LiveUpdatesPhase.RECONNECTING, LiveUpdatesCause.DOJO))!!
-        assertTrue(tor.contains("Tor reconnects"))
-        assertTrue(dojo.contains("reconnects to your Dojo"))
+    fun `the Home note uses the approved wording and opens the Network page`() {
+        val text = liveUpdatesNoteText(ctx, LiveUpdatesState(LiveUpdatesPhase.CHECKING))!!
+        assertEquals(
+            "Live updates: Checking every 1 min\n" +
+                "Your balance is checked every 1 min while Sentinel is open. New payments may take longer to appear.\n" +
+                "View Network",
+            text,
+        )
     }
 
     @Test
-    fun `polling names Tor or the Dojo and says we keep checking`() {
-        val tor = liveUpdatesNoteText(ctx, LiveUpdatesState(LiveUpdatesPhase.DEGRADED_POLLING, LiveUpdatesCause.TOR))!!
-        val dojo = liveUpdatesNoteText(ctx, LiveUpdatesState(LiveUpdatesPhase.DEGRADED_POLLING, LiveUpdatesCause.DOJO))!!
-        assertTrue(tor.contains("Tor is not connected"))
-        assertTrue(dojo.contains("Dojo keeps dropping"))
-        assertTrue(tor.contains("keeps checking"))
-        assertTrue(dojo.contains("keeps checking"))
+    fun `the Home note and the Network row use the same words`() {
+        for (phase in listOf(LiveUpdatesPhase.CHECKING, LiveUpdatesPhase.WAITING_FOR_TOR)) {
+            val state = LiveUpdatesState(phase)
+            val row = liveUpdatesText(ctx, state)
+            val note = liveUpdatesNoteText(ctx, state)!!
+            assertTrue(note.startsWith("Live updates: " + row.status))
+            assertTrue(note.contains(row.detail))
+        }
+        assertEquals("Waiting for Tor", liveUpdatesText(ctx, LiveUpdatesState(LiveUpdatesPhase.WAITING_FOR_TOR)).status)
+    }
+
+    @Test
+    fun `a failed check or a failed sign-in changes the detail, not the state`() {
+        val failed = LiveUpdatesState(LiveUpdatesPhase.CHECKING, lastCheckFailed = true)
+        assertTrue(liveUpdatesText(ctx, failed).detail.startsWith("The last balance check failed."))
+        val auth = LiveUpdatesState(LiveUpdatesPhase.CHECKING, authFailed = true)
+        assertTrue(liveUpdatesText(ctx, auth).detail.contains("could not sign in"))
+        assertEquals("Checking every 1 min", liveUpdatesText(ctx, auth).status)
+    }
+
+    @Test
+    fun `the note stays hidden while balances are masked`() {
+        assertNull(liveUpdatesNoteText(ctx, LiveUpdatesState(LiveUpdatesPhase.CHECKING), hidden = true))
     }
 
     @Test
     fun `notes are plain English without em dashes`() {
-        for (phase in listOf(LiveUpdatesPhase.RECONNECTING, LiveUpdatesPhase.DEGRADED_POLLING)) {
-            for (cause in LiveUpdatesCause.values()) {
-                val text = liveUpdatesNoteText(ctx, LiveUpdatesState(phase, cause))!!
-                assertFalse(text.contains("\u2014"))
-                assertFalse(text.contains("\u2013"))
+        for (phase in LiveUpdatesPhase.values()) {
+            for (state in listOf(
+                LiveUpdatesState(phase),
+                LiveUpdatesState(phase, lastCheckFailed = true),
+                LiveUpdatesState(phase, authFailed = true),
+            )) {
+                val row = liveUpdatesText(ctx, state)
+                val note = liveUpdatesNoteText(ctx, state).orEmpty()
+                for (text in listOf(row.status, row.detail, note)) {
+                    assertFalse(text.contains("\u2014"))
+                    assertFalse(text.contains("\u2013"))
+                    assertFalse(text.contains("keeps dropping"))
+                }
             }
+        }
+    }
+
+    @Test
+    fun `the Network row names every state and colours only lasting problems amber`() {
+        val expected = mapOf(
+            LiveUpdatesPhase.CONNECTING to ("Connecting" to LiveUpdatesRowTone.QUIET),
+            LiveUpdatesPhase.LIVE to ("Live" to LiveUpdatesRowTone.GREEN),
+            LiveUpdatesPhase.RECONNECTING to ("Reconnecting" to LiveUpdatesRowTone.QUIET),
+            LiveUpdatesPhase.WAITING_FOR_TOR to ("Waiting for Tor" to LiveUpdatesRowTone.AMBER),
+            LiveUpdatesPhase.CHECKING to ("Checking every 1 min" to LiveUpdatesRowTone.AMBER),
+            LiveUpdatesPhase.OFF to ("Off" to LiveUpdatesRowTone.QUIET),
+        )
+        assertEquals(LiveUpdatesPhase.values().size, expected.size)
+        for ((phase, want) in expected) {
+            val state = LiveUpdatesState(phase)
+            assertEquals(phase.name, want.first, liveUpdatesText(ctx, state).status)
+            assertEquals(phase.name, want.second, LiveUpdatesRow.present(state).tone)
         }
     }
 
     @Test
     fun `the note view shows the text and hides again on recovery`() {
         val view = TextView(ctx)
-        paintLiveUpdatesNote(view, "Live updates are delayed")
+        paintLiveUpdatesNote(view, "Live updates: Checking every 1 min")
         assertEquals(View.VISIBLE, view.visibility)
-        assertFalse(view.isClickable)
         paintLiveUpdatesNote(view, null)
         assertEquals(View.GONE, view.visibility)
     }
@@ -85,7 +136,6 @@ class LiveUpdatesNoteTest {
                 states = states,
                 textFor = { liveUpdatesNoteText(ctx, it) },
                 render = { paintLiveUpdatesNote(view, it) },
-                clock = { testScheduler.currentTime },
             )
         }
         runCurrent()
@@ -94,76 +144,35 @@ class LiveUpdatesNoteTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun `a brief drop that recovers within the Receive grace delay never shows the note`() = runTest {
-        val states = MutableStateFlow(LiveUpdatesState())
+    fun `the note follows the shared state and hides at once when live updates return`() = runTest {
+        val states = MutableStateFlow(LiveUpdatesState(LiveUpdatesPhase.CONNECTING))
         val view = bind(states)
+        assertEquals(View.GONE, view.visibility)
+
         states.value = LiveUpdatesState(LiveUpdatesPhase.RECONNECTING, LiveUpdatesCause.DOJO)
         runCurrent()
         assertEquals(View.GONE, view.visibility)
 
-        advanceTimeBy(RECEIVE_NOTE_GRACE_MS - 1)
+        val checking = LiveUpdatesState(LiveUpdatesPhase.CHECKING, LiveUpdatesCause.DOJO)
+        states.value = checking
         runCurrent()
-        assertEquals(View.GONE, view.visibility)
+        assertEquals(View.VISIBLE, view.visibility)
+        assertEquals(liveUpdatesNoteText(ctx, checking), view.text.toString())
 
-        states.value = LiveUpdatesState(LiveUpdatesPhase.LIVE, null)
-        runCurrent()
-        assertEquals(View.GONE, view.visibility)
-        advanceTimeBy(RECEIVE_NOTE_GRACE_MS * 3)
+        states.value = LiveUpdatesState(LiveUpdatesPhase.LIVE)
         runCurrent()
         assertEquals(View.GONE, view.visibility)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun `a drop that lasts shows the latest note after the Receive grace delay and recovery hides it at once`() = runTest {
-        val states = MutableStateFlow(LiveUpdatesState())
-        val view = bind(states)
-        states.value = LiveUpdatesState(LiveUpdatesPhase.RECONNECTING, LiveUpdatesCause.TOR)
-        runCurrent()
-        advanceTimeBy(RECEIVE_NOTE_GRACE_MS / 2)
-        runCurrent()
-
-        // A later update does not restart the grace delay.
-        val polling = LiveUpdatesState(LiveUpdatesPhase.DEGRADED_POLLING, LiveUpdatesCause.DOJO)
-        states.value = polling
-        runCurrent()
-        assertEquals(View.GONE, view.visibility)
-
-        advanceTimeBy(RECEIVE_NOTE_GRACE_MS - RECEIVE_NOTE_GRACE_MS / 2)
-        runCurrent()
-        assertEquals(View.VISIBLE, view.visibility)
-        assertEquals(liveUpdatesNoteText(ctx, polling), view.text.toString())
-
-        val tor = LiveUpdatesState(LiveUpdatesPhase.DEGRADED_POLLING, LiveUpdatesCause.TOR)
-        states.value = tor
-        runCurrent()
-        assertEquals(View.VISIBLE, view.visibility)
-        assertEquals(liveUpdatesNoteText(ctx, tor), view.text.toString())
-
-        states.value = LiveUpdatesState(LiveUpdatesPhase.LIVE, null)
-        runCurrent()
-        assertEquals(View.GONE, view.visibility)
-
-        // The next drop gets its own grace delay.
-        states.value = LiveUpdatesState(LiveUpdatesPhase.RECONNECTING, LiveUpdatesCause.DOJO)
-        runCurrent()
-        assertEquals(View.GONE, view.visibility)
-        advanceTimeBy(RECEIVE_NOTE_GRACE_MS)
-        runCurrent()
-        assertEquals(View.VISIBLE, view.visibility)
-    }
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    @Test
-    fun `cancelling the binding cancels a pending note and a new binding applies the grace delay`() = runTest {
+    fun `cancelling the binding stops updates to the note`() = runTest {
         val controller = DojoLiveUpdatesController(
             scope = backgroundScope,
-            refreshWatched = {},
+            refreshWatched = { true },
             syncRoundInFlight = { false },
             causeNow = { LiveUpdatesCause.DOJO },
         )
-        controller.onSocketOpened()
-        controller.onSocketDisconnected()
         val states = MutableStateFlow(controller.state.value)
         val rendered = mutableListOf<String?>()
         val job = backgroundScope.launch {
@@ -171,20 +180,13 @@ class LiveUpdatesNoteTest {
                 states = states,
                 textFor = { liveUpdatesNoteText(ctx, it) },
                 render = { rendered.add(it) },
-                clock = { testScheduler.currentTime },
             )
         }
         runCurrent()
         job.cancel()
         runCurrent()
-        advanceTimeBy(RECEIVE_NOTE_GRACE_MS * 2)
+        states.value = LiveUpdatesState(LiveUpdatesPhase.CHECKING)
         runCurrent()
         assertTrue(rendered.all { it == null })
-
-        val view = bind(states)
-        assertEquals(View.GONE, view.visibility)
-        advanceTimeBy(RECEIVE_NOTE_GRACE_MS)
-        runCurrent()
-        assertEquals(View.VISIBLE, view.visibility)
     }
 }

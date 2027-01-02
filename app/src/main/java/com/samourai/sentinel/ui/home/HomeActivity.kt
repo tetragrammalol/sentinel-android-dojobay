@@ -287,19 +287,29 @@ class HomeActivity : SentinelActivity() {
         // reports a mismatch only once per episode.
         DojoPushNotices.addListener(pushNoticeListener)
 
-        // #917: quiet note while live updates from the Dojo websocket are
-        // delayed. Display only; it never blocks an action.
+        // Quiet note while live updates have been unavailable past the grace
+        // period. It uses the same state and words as the Live updates row on
+        // the Network page, which a tap opens. Display only; it never blocks
+        // an action.
+        binding.liveUpdatesNote.setOnClickListener {
+            startActivity(Intent(this, NetworkActivity::class.java))
+        }
         liveUpdatesNoteJob = lifecycleScope.launch {
             bindLiveUpdatesNote(
                 states = liveUpdates.state,
                 textFor = { state ->
-                    if (SentinelState.isDojoEnabled()) {
-                        liveUpdatesNoteText(this@HomeActivity, state)
-                    } else {
-                        null
+                    liveUpdatesNoteText(
+                        this@HomeActivity,
+                        state,
+                        hidden = balanceHiddenByStreetMode(),
+                    )
+                },
+                render = { text ->
+                    paintLiveUpdatesNote(binding.liveUpdatesNote, text)
+                    binding.liveUpdatesNote.contentDescription = text?.let {
+                        getString(R.string.live_updates_note_description, it.replace('\n', ' '))
                     }
                 },
-                render = { text -> paintLiveUpdatesNote(binding.liveUpdatesNote, text) },
             )
         }
 

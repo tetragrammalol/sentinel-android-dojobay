@@ -194,27 +194,39 @@ class CollectionRepository {
     }
 
     /**
-     * Replaces the collection at [index]. Returns null when the index is
-     * out of range and nothing changed; otherwise the outcome of the
-     * payload write, as for [addNew].
+     * #908: replaces [pubKeyCollection] wherever its id is held, looking
+     * the position up inside the same lock as the replacement. A reorder
+     * or delete that landed before this call cannot divert the update to
+     * another collection; a deleted collection yields null and nothing
+     * is written.
      */
-    fun update(pubKeyCollection: PubKeyCollection, index: Int): Deferred<Boolean>? {
+    fun updateById(pubKeyCollection: PubKeyCollection): Deferred<Boolean>? {
+        // #908: a legacy id-less entry has no stable identity; fall back
+        // to the equality lookup under the same lock instead of refusing
+        // to update it (which would leave its sync round indeterminate).
+        if (pubKeyCollection.id.isEmpty()) return update(pubKeyCollection)
         val pathsChanged = synchronized(pubKeyCollections) {
-            if (index < 0 || index >= pubKeyCollections.size) return null
-            val existingId = pubKeyCollections[index].id
-            val changed = registrationPathsChanged(existingId, pubKeyCollection)
-            pubKeyCollections[index] = pubKeyCollection
-            pubKeyCollections[index].updateBalance()
-            if (existingId.isNotEmpty() && existingId != pubKeyCollections[index].id) {
-                registrationPaths.remove(existingId)
-            }
-            rememberRegistrationPaths(pubKeyCollections[index])
-            changed
+            val index = pubKeyCollections.indexOfFirst { it.id == pubKeyCollection.id }
+            if (index == -1) return null
+            replaceLocked(index, pubKeyCollection)
         }
         // Balance and lastRefreshed writes must not drop an in-flight
         // registration. A real key or purpose change still does.
         if (pathsChanged) dropFailedPathRegistrations()
         return this.sync()
+    }
+
+    /** Replaces the entry at [index]; callers hold the collection monitor. */
+    private fun replaceLocked(index: Int, pubKeyCollection: PubKeyCollection): Boolean {
+        val existingId = pubKeyCollections[index].id
+        val changed = registrationPathsChanged(existingId, pubKeyCollection)
+        pubKeyCollections[index] = pubKeyCollection
+        pubKeyCollections[index].updateBalance()
+        if (existingId.isNotEmpty() && existingId != pubKeyCollections[index].id) {
+            registrationPaths.remove(existingId)
+        }
+        rememberRegistrationPaths(pubKeyCollections[index])
+        return changed
     }
 
 
@@ -244,7 +256,7 @@ class CollectionRepository {
         }
         val snapshot: ArrayList<PubKeyCollection>
         synchronized(pubKeyCollections) {
-            val dupRemoved = pubKeyCollections.distinctBy { it.id }
+            val dupRemoved = dedupeCollections(pubKeyCollections)
             pubKeyCollections.clear()
             pubKeyCollections.addAll(dupRemoved)
             // #89: deep copy. Data-class copy() is shallow - the previous
@@ -323,7 +335,7 @@ class CollectionRepository {
             writeMutex.withLock {
                 val snapshot: ArrayList<PubKeyCollection>
                 synchronized(pubKeyCollections) {
-                    val dupRemoved = pubKeyCollections.distinctBy { it.id }
+                    val dupRemoved = dedupeCollections(pubKeyCollections)
                     pubKeyCollections.clear()
                     pubKeyCollections.addAll(dupRemoved)
                     // Own copy so concurrent mutation cannot race serialization.
@@ -368,7 +380,7 @@ class CollectionRepository {
             synchronized(pubKeyCollections) {
                 pubKeyCollections.clear()
                 if (readValue != null) {
-                    pubKeyCollections.addAll(readValue.distinctBy { it.id })
+                    pubKeyCollections.addAll(dedupeCollections(readValue))
                 }
                 rebuildRegistrationPaths()
             }
@@ -395,7 +407,7 @@ class CollectionRepository {
         // inner pubs mutation during import can no longer CME a consumer
         // iterating what it was handed.
         val array = synchronized(pubKeyCollections) {
-            pubKeyCollections.distinctBy { it.id }
+            dedupeCollections(pubKeyCollections)
                 .mapTo(ArrayList()) { it.copy(pubs = ArrayList(it.pubs)) }
         }
         collectionsLiveData.postValue(array)
@@ -407,13 +419,17 @@ class CollectionRepository {
      * written; otherwise the outcome of the payload write, as for [addNew].
      */
     fun update(pubKeyCollection: PubKeyCollection): Deferred<Boolean>? {
-        // #89: contains/indexOf raced mutators between the two scans; resolve
-        // the index under one lock acquisition instead.
-        val index = synchronized(pubKeyCollections) {
+        // #908: persisted collections resolve by id; an id-less in-memory
+        // collection keeps the data-class equality lookup. Both look up
+        // and replace under one lock acquisition (#89).
+        if (pubKeyCollection.id.isNotEmpty()) return updateById(pubKeyCollection)
+        val pathsChanged = synchronized(pubKeyCollections) {
             val idx = this.pubKeyCollections.indexOf(pubKeyCollection)
-            if (idx == -1) null else idx
+            if (idx == -1) return null
+            replaceLocked(idx, pubKeyCollection)
         }
-        return if (index != null) this.update(pubKeyCollection, index) else null
+        if (pathsChanged) dropFailedPathRegistrations()
+        return this.sync()
     }
 
     suspend fun remove(id: String): Unit = withContext(Dispatchers.IO) {
@@ -440,6 +456,16 @@ class CollectionRepository {
         // An intentional reset must be allowed to persist even if a prior read failed.
         isPayloadUsable = true
         this.sync()
+    }
+
+    /**
+     * Drops duplicate collection ids. An empty id is not an identity: two
+     * legacy id-less collections must not collapse into one and be
+     * erased by the next write.
+     */
+    private fun dedupeCollections(collections: List<PubKeyCollection>): List<PubKeyCollection> {
+        val seen = HashSet<String>()
+        return collections.filter { it.id.isEmpty() || seen.add(it.id) }
     }
 
     /** A key or purpose change means the failed-path set may name keys that are gone. */

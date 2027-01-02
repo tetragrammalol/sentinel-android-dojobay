@@ -128,7 +128,7 @@ class CollectionRepositoryPathRegistrationTest {
                 sent += item.pubKey
                 if (item.pubKey == "a") {
                     collection.pubs[0].type = AddressTypes.BIP44
-                    repository.update(collection, 0)
+                    repository.update(collection)
                 }
                 accepted()
             },

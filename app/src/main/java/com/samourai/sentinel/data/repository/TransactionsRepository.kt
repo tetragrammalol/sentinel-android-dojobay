@@ -563,26 +563,18 @@ class TransactionsRepository {
                         newTransactions.addAll(forPub)
                         collection.updateBalance()
                         collection.lastRefreshed = System.currentTimeMillis()
-                        // #93 phase A: one hoisted snapshot serves find and
-                        // indexOf - two live reads of the mutable field can
-                        // disagree mid-flight (a concurrent remove -> indexOf -1).
-                        val collectionsSnapshot = collectionRepository.collectionsSnapshot()
-                        val item =
-                            collectionsSnapshot.find { collection -> collection.id == collectionId }
-                        if (item == null) {
-                            // Bookkeeping: the collection left the snapshot
-                            // between pubs. The /wallet call used this
-                            // collection's own pubs, not the other rows.
+                        // #908: replace by id inside the repository lock, so
+                        // a drag or delete during the round cannot send this
+                        // update to whichever collection moved into an old
+                        // index. A deleted collection returns null and the
+                        // round is indeterminate.
+                        if (collectionRepository.updateById(collection) == null) {
                             Timber.e(
                                 "fetchFromServer: tx history indeterminate for $collectionId: " +
-                                    "missing from snapshot during pub update"
+                                    "missing during pub update"
                             )
                             return@withContext CollectionTxSyncResult.Indeterminate()
                         }
-                        collectionRepository.update(
-                            collection,
-                            collectionsSnapshot.indexOf(item)
-                        )
                     }
                 } catch (e: CancellationException) {
                     // Real cancellation still aborts the collection. A

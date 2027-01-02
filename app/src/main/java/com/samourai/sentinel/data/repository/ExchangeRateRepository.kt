@@ -25,6 +25,7 @@ class ExchangeRateRepository {
     data class Rate(var currency: String, var rate: Long)
 
     private var job: Job? = null;
+    private val selectionLock = Any()
     private val prefsUtil: PrefsUtil by KoinJavaComponent.inject(PrefsUtil::class.java);
     private val rateLiveData: MutableLiveData<Rate> = MutableLiveData()
     private val message: MutableLiveData<String> = MutableLiveData()
@@ -38,6 +39,10 @@ class ExchangeRateRepository {
     private var selectedExchange: ExchangeProviderImpl = exchanges.first()
 
     init {
+        // #920: selectedExchange starts as CoinGecko, so apply the saved
+        // source here. Otherwise every restart fetched from CoinGecko
+        // until the user changed the Exchange setting again.
+        reloadChanges()
         emitChanges()
     }
 
@@ -46,8 +51,22 @@ class ExchangeRateRepository {
     }
 
     fun reloadChanges() {
-        exchanges.find { it.getKey() == prefsUtil.exchangeSelection }?.let {
-            selectedExchange = it
+        synchronized(selectionLock) {
+            val saved = prefsUtil.exchangeSelection
+            val match = exchanges.find { it.getKey() == saved }
+            if (match != null) {
+                selectedExchange = match
+            } else {
+                // #920: new and existing repositories behave the same.
+                selectedExchange = exchanges.first()
+                if (saved != null) {
+                    prefsUtil.priceSourceFallbackPending = true
+                }
+                prefsUtil.exchangeSelection = selectedExchange.getKey()
+                if (saved != null) {
+                    com.samourai.sentinel.ui.PriceSourceFallbackNotice.notifyPending()
+                }
+            }
         }
     }
 
@@ -62,6 +81,9 @@ class ExchangeRateRepository {
     }
 
     fun fetch() {
+        // #920: the provider used is always the saved one, even if the
+        // preference changed without going through the Settings listener.
+        reloadChanges()
         if (prefsUtil.fiatDisabled!!) {
             return;
         }

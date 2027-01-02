@@ -62,6 +62,7 @@ val PREFS_OMITTED_FROM_BACKUP = setOf(
     "dojoBayPinnedCode",
     "dojoReportedVersion",
     "hideAsTasks",
+    "priceSourceFallbackPending",
 )
 const val XPUB = "xpub"
 const val SCRAMBLE_PIN = "scramblePin"
@@ -116,6 +117,8 @@ class PrefsUtil(context: Context) : Preferences(context, "${context.packageName}
             dojoTokens().accessToken = value.orEmpty()
         }
     var exchangeSelection by stringPref(defaultValue = "coingecko.com")
+    // #920: pending one-time note; stays on this device.
+    var priceSourceFallbackPending by booleanPref(defaultValue = false)
     var exchangeRate by longPref(defaultValue = 1L)
     var selectedCurrency by stringPref(defaultValue = "USD")
     var refreshToken: String?

@@ -610,9 +610,11 @@ class MainSettingsFragment : PreferenceFragmentCompat() {
                     entryValues = entries
                     value = prefsUtil.exchangeSelection
                     setOnPreferenceChangeListener { preference, newValue ->
-                        exchangeRateRepository.fetch()
+                        // #920: save and apply the new source before
+                        // fetching, so the fetch asks the source just chosen.
                         prefsUtil.exchangeSelection = newValue as String
                         exchangeRateRepository.reloadChanges()
+                        exchangeRateRepository.fetch()
                         setCurrencies()
                         true
                     }

@@ -111,9 +111,8 @@ class ImportLabelsScanBottomSheetTest {
             result.ur.registryType
         )
         assertEquals(0, result.ur.cborBytes.size)
-        // decodeFromRegistry itself throws IndexOutOfBoundsException here:
-        // the library runs CborDecoder.decode(bytes).get(0) outside its
-        // CborException handler. labelsFromUR must turn that into null.
+        // Hummingbird 1.8.0 wraps the IndexOutOfBoundsException from an
+        // empty payload in InvalidCBORException. labelsFromUR must refuse it.
         val libraryError = try {
             result.ur.decodeFromRegistry()
             null
@@ -121,8 +120,8 @@ class ImportLabelsScanBottomSheetTest {
             e
         }
         assertTrue(
-            "expected IndexOutOfBoundsException, got $libraryError",
-            libraryError is IndexOutOfBoundsException
+            "expected UR.InvalidCBORException, got $libraryError",
+            libraryError is com.sparrowwallet.hummingbird.UR.InvalidCBORException
         )
         assertNull(labelsFromUR(result))
     }

@@ -252,6 +252,26 @@ class PubSyncFreshnessRecordTest {
     }
 
     @Test(timeout = 60_000)
+    fun `keyed and single-address collections without a fee table return a Dojo failure and stay unsynced`() {
+        for (type in listOf(AddressTypes.BIP84, AddressTypes.ADDRESS)) {
+            PubSyncHealth.clearAll()
+            seen.clear()
+            val collection = PubKeyCollection(
+                collectionLabel = "keyed-$type",
+                pubs = arrayListOf(PubKeyModel(pubKey = "xpub-a", label = "key", type = type)),
+            )
+            val collections = org.koin.java.KoinJavaComponent.get(CollectionRepository::class.java)
+            collections.addNew(collection)
+            server.dispatcher = dojo(wallet = { notAWalletRound() })
+            val result = runBlocking { repo.fetchFromServer(collection.id) }
+            assertTrue("the Dojo was asked for $type", seen.any { it.startsWith("/wallet") })
+            assertEquals("$type", CollectionTxSyncResult.Indeterminate(SyncFailureKind.DOJO), result)
+            assertEquals("$type", null, PubSyncHealth.syncedAtMillis("xpub-a"))
+            assertEquals("$type", FreshnessState.INCOMPLETE, state("xpub-a"))
+        }
+    }
+
+    @Test(timeout = 60_000)
     fun `a 200 round with no txs and no fee table demotes a pub that had synced`() {
         val collection = seedCollection("poc2", "xpub-a")
         assertDemotedBy(

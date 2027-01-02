@@ -171,11 +171,12 @@ class WhatsNewPolicyTest {
         assertEquals(setOf("versions"), bundled.keys().asSequence().toSet())
         val versions = bundled.getJSONArray("versions")
         assertEquals(1, versions.length())
-        assertEquals("6.1.0-dojobay.2", versions.getJSONObject(0).getString("version"))
+        assertEquals("6.1.0-dojobay.3", versions.getJSONObject(0).getString("version"))
         val catalog = WhatsNewCatalog.parse(asset)
         assertNull(catalog.entriesFor("5.1.3-dojobay.16"))
         assertNull(catalog.entriesFor("6.1.0"))
         assertNull(catalog.entriesFor("6.1.0-dojobay.1"))
+        assertNull(catalog.entriesFor("6.1.0-dojobay.2"))
         assertEquals(
             listOf(
                 "Disguise Sentinel as a simple Tasks app; five taps on the Tasks title open it.",
@@ -185,7 +186,7 @@ class WhatsNewPolicyTest {
                 "Stronger vault security: automatic idle lock, keystore-sealed PIN protection, and brute-force throttling.",
                 "Dojo gap look-ahead to recover missed coins, one-tap path registration retries, and smoother Tor recovery.",
             ),
-            catalog.entriesFor("6.1.0-dojobay.2"),
+            catalog.entriesFor("6.1.0-dojobay.3"),
         )
         assertFalse(asset.contains("balance", ignoreCase = true))
         assertFalse(asset.contains("btc", ignoreCase = true))
@@ -201,6 +202,57 @@ class WhatsNewPolicyTest {
         assertFalse(chrome.contains("sat", ignoreCase = true))
         assertFalse(chrome.contains("$"))
         assertTrue(chrome.contains("Sentinel does not open it"))
+    }
+
+    @Test
+    fun `a first run records the version even when package times describe an update`() {
+        InstallKind.values().forEach { kind ->
+            assertTrue(
+                kind.name,
+                recordAtFirstRun("1.2.0", seenVersion = null, installKind = kind, hasAppData = false),
+            )
+        }
+        assertTrue(recordAtFirstRun("1.2.0", null, InstallKind.FRESH, hasAppData = true))
+    }
+
+    @Test
+    fun `startup leaves an upgrade with existing data pending`() {
+        assertFalse(recordAtFirstRun("1.2.0", null, InstallKind.UPGRADE, hasAppData = true))
+        assertFalse(recordAtFirstRun("1.2.0", null, InstallKind.UNKNOWN, hasAppData = true))
+        assertFalse(recordAtFirstRun("1.2.0", "1.0.0", InstallKind.UPGRADE, hasAppData = true))
+        assertFalse(recordAtFirstRun("1.2.0", "1.0.0", InstallKind.FRESH, hasAppData = false))
+        assertFalse(recordAtFirstRun("1.2.0", "1.2.0", InstallKind.UPGRADE, hasAppData = true))
+        assertFalse(recordAtFirstRun("invalid", null, InstallKind.FRESH, hasAppData = false))
+    }
+
+    @Test
+    fun `clear data stays quiet through onboarding and returning from network to home`() {
+        val kind = installKind(firstInstallTimeMillis = 1_000L, lastUpdateTimeMillis = 5_000L)
+        assertEquals(InstallKind.UPGRADE, kind)
+        assertTrue(recordAtFirstRun("1.2.0", null, kind, hasAppData = false))
+        val recorded = "1.2.0"
+        listOf(
+            request(installKind = kind, seenVersion = recorded, blockingDialog = true),
+            request(installKind = kind, seenVersion = recorded),
+            request(installKind = kind, seenVersion = recorded, surface = WhatsNewSurface.OTHER),
+            request(installKind = kind, seenVersion = recorded),
+            request(installKind = kind, seenVersion = recorded, surface = WhatsNewSurface.LOCK, sessionUnlocked = false),
+        ).forEach { assertEquals(WhatsNewAction.DONE, decide(it)) }
+
+        // The next upgrade still waits for the first unlock, then shows.
+        assertFalse(recordAtFirstRun("1.3.0", recorded, kind, hasAppData = true))
+        val next = WhatsNewRequest(
+            installedVersion = "1.3.0",
+            seenVersion = recorded,
+            installKind = kind,
+            hasNotes = true,
+            surface = WhatsNewSurface.HOME,
+            sessionUnlocked = false,
+            blockingDialog = false,
+        )
+        assertEquals(WhatsNewAction.HOLD, decide(next))
+        assertEquals(WhatsNewAction.SHOW, decide(next.copy(sessionUnlocked = true)))
+        assertEquals(WhatsNewAction.DONE, decide(next.copy(sessionUnlocked = true, seenVersion = "1.3.0")))
     }
 
     private fun request(

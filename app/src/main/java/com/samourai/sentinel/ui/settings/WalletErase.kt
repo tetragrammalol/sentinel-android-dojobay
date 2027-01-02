@@ -50,6 +50,7 @@ internal fun eraseWalletData(
     // cannot leave it behind;
     // prefs.clearAll() below resets the Dojo
     // Bay address and its code.
+    com.samourai.sentinel.ui.LabelSaveWarnings.erase()
     try {
         CommunityDojoCache.forDirectory(noBackupDir).clear()
     } catch (e: Exception) {

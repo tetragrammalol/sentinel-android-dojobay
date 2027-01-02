@@ -21,6 +21,7 @@ import com.samourai.sentinel.data.repository.ExchangeRateRepository
 import com.samourai.sentinel.data.repository.FeeFreshness
 import com.samourai.sentinel.data.repository.FeeRepository
 import com.samourai.sentinel.helpers.SafeJson
+import com.samourai.sentinel.service.WebSocketHandler
 import com.samourai.sentinel.tor.EnumTorState
 import com.samourai.sentinel.tor.SentinelTorManager
 import com.samourai.sentinel.tor.TorState
@@ -153,6 +154,7 @@ class SendFeeRefreshAppliesTiersTest {
                 },
             )
         }
+        disposePreviousWebSocketHandlers()
         feeRepository = org.koin.java.KoinJavaComponent.get(FeeRepository::class.java)
         dojoUtility = org.koin.java.KoinJavaComponent.get(DojoUtility::class.java)
     }
@@ -167,27 +169,11 @@ class SendFeeRefreshAppliesTiersTest {
         shadowOf(Looper.getMainLooper()).idle()
         GlobalContext.getOrNull()?.let { stopKoin() }
         DojoUtility.skipAsyncPayloadRead = false
-        // MockWebServer can miss a connection accepted while it is shutting down.
-        // Close the connections tracked here so teardown does not wait on them.
+        // Fee requests and connections may still be open when the test ends.
+        val received = server.requestCount
         sockets.closeAll()
-        try {
-            server.shutdown()
-        } catch (e: java.io.IOException) {
-            if (e.message != "Gave up waiting for queue to shut down") throw e
-            val sb = StringBuilder(e.message.orEmpty())
-            for ((thread, stack) in Thread.getAllStackTraces()) {
-                val relevant = stack.any {
-                    it.className.startsWith("okhttp3.mockwebserver.") ||
-                        it.className.startsWith("okhttp3.internal.concurrent.") ||
-                        it.className.startsWith("okio.")
-                }
-                if (!relevant) continue
-                sb.append('\n').append(thread.name).append(' ').append(thread.state)
-                for (frame in stack) sb.append('\n').append("    at ").append(frame)
-            }
-            sb.append('\n').append(sockets.describe())
-            throw java.io.IOException(sb.toString(), e)
-        }
+        server.shutdown()
+        assertEquals("Only the fee request should reach this test server", 1, received)
     }
 
     @Test
@@ -460,16 +446,49 @@ class SendFeeRefreshAppliesTiersTest {
         if (!condition()) error("timed out")
     }
 
+    /**
+     * WebSocketHandler observes Tor state for the lifetime of the app. Tests
+     * that create one can leave that observer registered after disposing it,
+     * so enabling Tor here starts several websocket connections to this server.
+     * Retire those handlers before they can send requests during this test.
+     */
+    private fun disposePreviousWebSocketHandlers() {
+        shadowOf(Looper.getMainLooper()).idle()
+        val live = SentinelTorManager.getTorStateLiveData()
+        @Suppress("UNCHECKED_CAST")
+        val observers = (fieldOf(live, "mObservers").get(live) as Iterable<Map.Entry<*, *>>).toList()
+        for (entry in observers) {
+            val observer = entry.key ?: continue
+            val handler = findWebSocketHandler(observer, 0) ?: continue
+            @Suppress("UNCHECKED_CAST")
+            live.removeObserver(observer as androidx.lifecycle.Observer<TorState>)
+            handler.dispose()
+        }
+    }
+
+    private fun findWebSocketHandler(value: Any?, depth: Int): WebSocketHandler? {
+        if (value == null) return null
+        if (value is WebSocketHandler) return value
+        if (depth >= 3) return null
+        val type = value.javaClass
+        // Lambda wrappers capture the handler; do not traverse unrelated observers.
+        val relevant = type.name.startsWith("com.samourai.sentinel.service.WebSocketHandler") ||
+            (type.isSynthetic && androidx.lifecycle.Observer::class.java.isAssignableFrom(type)) ||
+            (type.isSynthetic && kotlin.jvm.functions.Function1::class.java.isAssignableFrom(type))
+        if (!relevant) return null
+        for (field in type.declaredFields) {
+            if (java.lang.reflect.Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+            field.isAccessible = true
+            val handler = findWebSocketHandler(field.get(value), depth + 1)
+            if (handler != null) return handler
+        }
+        return null
+    }
+
     /** Tracks accepted connections independently of MockWebServer's own cleanup. */
     private class TrackingServerSockets : javax.net.ServerSocketFactory() {
         private val accepted = ArrayList<java.net.Socket>()
-        private val closed = ArrayList<java.net.Socket>()
         private var listener: java.net.ServerSocket? = null
-
-        @Synchronized
-        fun describe(): String =
-            "listener closed=" + listener?.isClosed + ", connections=" +
-                closed.joinToString { "local=" + it.localPort + ", remote=" + it.remoteSocketAddress + ", closed=" + it.isClosed }
         private var stopping = false
 
         override fun createServerSocket(): java.net.ServerSocket {
@@ -505,7 +524,6 @@ class SendFeeRefreshAppliesTiersTest {
             stopping = true
             listener?.close()
             accepted.forEach { it.close() }
-            closed.addAll(accepted)
             accepted.clear()
         }
     }

@@ -8,8 +8,10 @@ apply plugin: 'kotlin-parcelize'
 
 // Tagged staging builds (see .github/workflows/build-staging-apk.yml).
 // CI passes -Psentinel.versionName=<tag without the leading v>, or the
-// same value in SENTINEL_VERSION_NAME. Local and branch builds keep the
-// checked-in name plus a short git revision (or "dev" when git is absent).
+// same value in SENTINEL_VERSION_NAME. Untagged staging builds use the
+// nearest reachable release tag: <tag>-<commits>-g<sha7>. Untagged
+// production builds keep the checked-in name plus a short git revision
+// (or "dev" when git is absent).
 //
 // versionCode for a tag is packed so each later tag installs as an update
 // and never drops below the staging versionCode already shipped (57):
@@ -28,6 +30,7 @@ def productionVersionCodeLocal = 55
 // V5.2.0 and is refused by Android. Fail that build instead; only a
 // tagged build may assemble the production flavor.
 def productionVersionCodeFloor = 56
+// Fallback for untagged staging builds without git or a reachable release tag.
 def stagingBaseVersionName = '5.1.3-dojobay.4'
 def productionBaseVersionName = '5.1.2'
 
@@ -73,6 +76,81 @@ def sentinelVersionCode = { String versionName, int floor ->
     return code
 }
 
+def sentinelGit = { List<String> args ->
+    try {
+        def out = new ByteArrayOutputStream()
+        def err = new ByteArrayOutputStream()
+        def result = exec {
+            workingDir rootDir
+            commandLine(['git'] + args)
+            standardOutput = out
+            errorOutput = err
+            ignoreExitValue = true
+        }
+        if (result.exitValue == 0) {
+            return out.toString('UTF-8').trim()
+        }
+    } catch (Exception ignored) {
+    }
+    return null
+}
+
+// Every release version is only one code away from the next possible one:
+// 6.1.0 -> 6.1.0-dojobay.1 -> 6.1.0-dojobay.2, and dojobay.999 -> next patch.
+// Android installs an equal versionCode as an update. Reuse the tag's code
+// so an untagged staging APK installs over that tag without blocking the
+// next tagged release. The versionName still identifies the exact commit.
+def sentinelStagingDescription = {
+    def tags = sentinelGit(['tag', '-l', '--merged', 'HEAD'])
+    if (!tags) {
+        return null
+    }
+    // Ignore non-release tags. Accept historical uppercase V tags as well.
+    def candidates = []
+    tags.readLines().each { tag ->
+        if (tag ==~ /[vV](0|[1-9]\d{0,2})\.(0|[1-9]\d?)\.(0|[1-9]\d?)(-dojobay\.[1-9]\d{0,2})?/) {
+            def parts = []
+            def numbers = (tag =~ /(\d+)/)
+            while (numbers.find()) {
+                parts.add(numbers.group(1) as int)
+            }
+            while (parts.size() < 4) {
+                parts.add(0)
+            }
+            int code = parts[0] * 10000000 + parts[1] * 100000 + parts[2] * 1000 + parts[3]
+            if (parts[0] <= 200 && code >= stagingVersionFloor) {
+                candidates.add(tag)
+            }
+        }
+    }
+    if (candidates.isEmpty()) {
+        return null
+    }
+    candidates = candidates.sort { String left, String right ->
+        def order = sentinelVersionCode(right.substring(1), stagingVersionFloor) <=> sentinelVersionCode(left.substring(1), stagingVersionFloor)
+        return order != 0 ? order : (left <=> right)
+    }
+    def args = ['describe', '--tags', '--long', '--abbrev=7']
+    candidates.each { tag -> args.add(('--match=' + tag).toString()) }
+    args.add('HEAD')
+    def described = sentinelGit(args as List<String>)
+    if (!described) {
+        return null
+    }
+    def m = (described =~ /^[vV](.+)-(\d+)-g([0-9a-f]+)$/)
+    if (!m.matches()) {
+        return null
+    }
+    def suffix = m.group(2) + '-g' + m.group(3).substring(0, 7)
+    int code = sentinelVersionCode(m.group(1), stagingVersionFloor)
+    // A later tag can have a lower packed code (v6.1.0 is below
+    // v6.1.0-dojobay.3). Never go below another reachable release.
+    candidates.each { tag ->
+        code = Math.max(code, sentinelVersionCode(tag.substring(1), stagingVersionFloor)) as int
+    }
+    return [name: m.group(1) + '-' + suffix, code: Math.max(code, stagingVersionFloor) as int]
+}
+
 def taggedVersionRaw = findProperty('sentinel.versionName')
 if (taggedVersionRaw == null) {
     taggedVersionRaw = providers.environmentVariable('SENTINEL_VERSION_NAME').orNull
@@ -99,8 +177,14 @@ if (taggedVersionName != null) {
     resolvedProductionVersionName = taggedVersionName
     resolvedProductionVersionCode = stagingVersionCode
 } else {
-    stagingVersionName = "${stagingBaseVersionName}-${revisionSuffix}"
-    stagingVersionCode = stagingVersionFloor
+    def description = sentinelStagingDescription()
+    if (description != null) {
+        stagingVersionName = description.name
+        stagingVersionCode = description.code
+    } else {
+        stagingVersionName = "${stagingBaseVersionName}-${revisionSuffix}"
+        stagingVersionCode = stagingVersionFloor
+    }
     resolvedProductionVersionName = "${productionBaseVersionName}-${revisionSuffix}"
     resolvedProductionVersionCode = productionVersionCodeLocal
 }

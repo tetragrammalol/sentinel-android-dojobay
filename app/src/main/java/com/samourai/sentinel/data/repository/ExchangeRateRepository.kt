@@ -25,6 +25,7 @@ class ExchangeRateRepository {
     data class Rate(var currency: String, var rate: Long)
 
     private var job: Job? = null;
+    private val selectionLock = Any()
     private val prefsUtil: PrefsUtil by KoinJavaComponent.inject(PrefsUtil::class.java);
     private val rateLiveData: MutableLiveData<Rate> = MutableLiveData()
     private val message: MutableLiveData<String> = MutableLiveData()
@@ -50,8 +51,22 @@ class ExchangeRateRepository {
     }
 
     fun reloadChanges() {
-        exchanges.find { it.getKey() == prefsUtil.exchangeSelection }?.let {
-            selectedExchange = it
+        synchronized(selectionLock) {
+            val saved = prefsUtil.exchangeSelection
+            val match = exchanges.find { it.getKey() == saved }
+            if (match != null) {
+                selectedExchange = match
+            } else {
+                // #920: new and existing repositories behave the same.
+                selectedExchange = exchanges.first()
+                if (saved != null) {
+                    prefsUtil.priceSourceFallbackPending = true
+                }
+                prefsUtil.exchangeSelection = selectedExchange.getKey()
+                if (saved != null) {
+                    com.samourai.sentinel.ui.PriceSourceFallbackNotice.notifyPending()
+                }
+            }
         }
     }
 

@@ -979,4 +979,5 @@
     <string name="receive_browser_options">Address options</string>
     <string name="receive_browser_copy">Copy address</string>
     <string name="receive_browser_share">Share address</string>
+    <string name="price_source_fallback_notice" translatable="false">Your saved price source is no longer available. Sentinel now uses CoinGecko. You can choose another source in Settings.</string>
 </resources>

@@ -50,6 +50,7 @@ import com.samourai.sentinel.tor.TorRouting
 import com.samourai.sentinel.tor.TorState
 import com.samourai.sentinel.ui.utils.AndroidUtil
 import com.samourai.sentinel.ui.utils.PermissionResult
+import com.samourai.sentinel.ui.collectionDetails.send.SendDraftStore
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.ui.utils.permissionResultOf
 import com.samourai.sentinel.ui.utils.shouldAdmitScan
@@ -1398,6 +1399,9 @@ class DojoConfigureBottomSheet : GenericBottomSheet() {
         // established keychains - here the prefs listener flips
         // networkParams with nothing to strand.
         (networkDecision as? PairingNetworkDecision.ProceedAndSetNetwork)?.let {
+            if ((prefsUtil.testnet == true) != it.targetIsTestnet) {
+                SendDraftStore.wipeAndReset()
+            }
             prefsUtil.testnet = it.targetIsTestnet
         }
         // Payload, endpoints, and the version this login reported: the

@@ -80,6 +80,32 @@ class CustomFeeControl(
         feeSelector.feeUpdatedCue.visibility = if (show) View.VISIBLE else View.GONE
     }
 
+    /** #763: raw text currently in the custom fee field. */
+    fun currentRawText(): String = feeSelector.customFeeInput.text?.toString().orEmpty()
+
+    /** #763: restore a custom fee draft without stealing keyboard focus. */
+    fun restoreCustomRate(rawText: String) {
+        active = true
+        onActiveChanged(true)
+        feeSelector.customFeeLayout.visibility = View.VISIBLE
+        feeSelector.feeSlider.isEnabled = false
+        feeSelector.feeSlider.alpha = 0.4f
+        feeSelector.customFeeToggle.text = context.getString(R.string.fee_use_slider)
+        feeSelector.customFeeInput.setText(rawText)
+        apply()
+    }
+
+    /** #763: return to the slider and clear any typed custom rate. */
+    fun resetToSlider() {
+        feeSelector.customFeeInput.setText("")
+        if (active) {
+            setActive(false)
+        } else {
+            feeSelector.customFeeLayout.error = null
+            feeSelector.customFeeLayout.helperText = null
+        }
+    }
+
     private fun setActive(value: Boolean) {
         active = value
         onActiveChanged(value)

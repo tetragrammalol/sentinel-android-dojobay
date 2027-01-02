@@ -1,6 +1,7 @@
 package com.samourai.sentinel.core.access
 
 import com.samourai.sentinel.ui.dojo.concealDojoMemory
+import com.samourai.sentinel.ui.collectionDetails.send.SendDraftStore
 import com.samourai.sentinel.ui.views.PinHandoff
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -132,6 +133,8 @@ internal object IdleSecretWatch {
  * is left in place.
  */
 internal fun lockIdleSecrets(access: AccessFactory) {
+    // #763: locking clears any cached Send draft and empties live Send forms.
+    SendDraftStore.wipeOnLock()
     try {
         val expected = access.secretGeneration()
         access.payloadSession.lock {

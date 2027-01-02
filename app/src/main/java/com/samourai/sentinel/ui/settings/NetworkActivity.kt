@@ -34,6 +34,7 @@ import com.samourai.sentinel.ui.dojo.DojoDisplaySnapshot
 import com.samourai.sentinel.ui.dojo.DojoUtility
 import com.samourai.sentinel.ui.dojo.pairedExplorerOperator
 import com.samourai.sentinel.ui.collectionDetails.send.RecentlyPaidOwnAddresses
+import com.samourai.sentinel.ui.collectionDetails.send.SendDraftStore
 import com.samourai.sentinel.ui.home.HomeActivity
 import com.samourai.sentinel.ui.utils.Preferences
 import com.samourai.sentinel.ui.utils.PrefsUtil
@@ -870,6 +871,7 @@ class NetworkActivity : SentinelActivity() {
         // The process survives the relaunch; drop in-memory skips so
         // the other network (and a later switch back) starts clean.
         RecentlyPaidOwnAddresses.reset()
+        SendDraftStore.wipeAndReset()
         prefsUtil.testnet = targetIsTestnet
         dojoUtility.clearDojo()
         SentinelTorManager.stop()

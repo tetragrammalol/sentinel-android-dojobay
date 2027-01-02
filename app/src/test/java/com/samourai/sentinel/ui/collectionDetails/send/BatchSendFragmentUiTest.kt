@@ -903,4 +903,118 @@ class BatchSendFragmentUiTest {
         assertEquals("0.00030000", second.text.toString())
         assertEquals(listOf(200_000_000L, 30_000L, null), vm.batchState.value!!.rows.map { it.amountSats })
     }
+
+    @Test
+    fun draftKeepsStoredAmountsWhileFocusedBatchAmountIsHiddenByStreetMode() {
+        val fragment = openBatchWithAmounts()
+        val vm = fragment.viewModel
+        val ids = vm.batchState.value!!.rows.map { it.id }
+        val firstAddress = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+        val secondAddress = "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3"
+        vm.setBatchRowAddress(ids[0], firstAddress, BatchEntrySource.PASTED)
+        vm.setBatchRowAddress(ids[1], secondAddress, BatchEntrySource.SCANNED)
+        settle()
+        val first = rows(fragment).getChildAt(0).findViewById<android.widget.EditText>(R.id.batchRowAmount)
+        first.requestFocus()
+        stopAndResume { prefs.streetMode = true }
+        assertTrue(first.hasFocus())
+        assertEquals("", first.text.toString())
+
+        controller!!.pause()
+        settle()
+        val saved = SendDraftStore.current()!!
+        assertEquals(listOf(40_000L, 30_000L, null), saved.payments.map { it.amountSats })
+        assertEquals(listOf(firstAddress, secondAddress, ""), saved.payments.map { it.address })
+        controller!!.resume()
+        settle()
+
+        val restored = recreateSend(fragment)
+        val restoredRows = restored.viewModel.batchState.value!!.rows
+        assertEquals(listOf(40_000L, 30_000L, null), restoredRows.map { it.amountSats })
+        assertEquals(listOf(firstAddress, secondAddress, ""), restoredRows.map { it.address })
+        assertEquals(null, restored.viewModel.txDiagram.value)
+
+        stopAndResume { prefs.streetMode = false }
+        assertEquals(
+            "0.00040000",
+            rows(restored).getChildAt(0).findViewById<android.widget.EditText>(R.id.batchRowAmount).text.toString(),
+        )
+    }
+
+    @Test
+    fun scannedPaymentKeepsItsRowAfterEarlierRowsWereRemovedAndDraftRestored() {
+        var fragment = openBatch(count = 4)
+        val initial = fragment.viewModel.batchState.value!!.rows.map { it.id }
+        fragment.viewModel.setBatchRowLabel(initial[1], "Second payment")
+        fragment.viewModel.setBatchRowLabel(initial[2], "Third payment")
+        startRowScan(fragment, 2)
+        fragment.viewModel.removeBatchPayment(initial[0])
+        fragment.viewModel.removeBatchPayment(initial[2])
+        settle()
+
+        fragment = recreateSend(fragment)
+        assertEquals(
+            listOf(initial[1], initial[3]),
+            fragment.viewModel.batchState.value!!.rows.map { it.id },
+        )
+        val before = fragment.viewModel.batchState.value!!.rows
+        deliverScan(fragment, "send_scan_payment", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+        assertEquals(before, fragment.viewModel.batchState.value!!.rows)
+
+        startRowScan(fragment, 0)
+        fragment = recreateSend(fragment)
+        val address = "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3"
+        deliverScan(fragment, "send_scan_address", address)
+        assertEquals(
+            listOf(address, ""),
+            fragment.viewModel.batchState.value!!.rows.map { it.address },
+        )
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun restoringBatchWithOwnDestinationKeepsFoldForRevalidationAndDropsOldReview() {
+        val fragment = openBatch(count = 2)
+        val vm = fragment.viewModel
+        val collection = fragment.mCollection!!
+        collection.id = "draft-fold-source"
+        val repo = GlobalContext.get().get<CollectionRepository>()
+        val collections = field(repo, "pubKeyCollections").get(repo) as MutableCollection<PubKeyCollection>
+        collections.add(collection)
+        try {
+            val draft = SendDraft(
+                sourceCollectionId = collection.id,
+                sourceCollectionName = collection.collectionLabel,
+                fromPubKey = zpub,
+                fromPubLabel = "Deposit",
+                isBatchMode = true,
+                payments = listOf(
+                    DraftPayment(
+                        address = "",
+                        amountSats = 40_000L,
+                        entrySource = BatchEntrySource.PICKED,
+                        ownTarget = DraftOwnTarget(collection.id, collection.collectionLabel, zpub, null),
+                    ),
+                    DraftPayment(
+                        address = "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3",
+                        amountSats = 30_000L,
+                    ),
+                ),
+                acceptedFoldedFeeSats = 800L,
+            )
+            plantBatchReview(vm)
+            vm.restoreDraft(draft)
+            assertEquals(800L, field(vm, "acceptedFoldedFeeSats").get(vm))
+            assertEquals(800L, field(vm, "pendingDraftFoldedFeeSats").get(vm))
+            assertEquals(null, vm.txDiagram.value)
+            assertEquals(null, field(vm, "reviewedPsbt").get(vm))
+
+            vm.clearComposeForm()
+            assertEquals(null, field(vm, "acceptedFoldedFeeSats").get(vm))
+            assertEquals(null, field(vm, "pendingDraftFoldedFeeSats").get(vm))
+            assertEquals(null, vm.txDiagram.value)
+        } finally {
+            collections.remove(collection)
+        }
+    }
 }

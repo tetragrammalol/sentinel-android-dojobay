@@ -76,45 +76,119 @@
         </LinearLayout>
     </com.google.android.material.appbar.AppBarLayout>
 
-    <androidx.core.widget.NestedScrollView
-        android:layout_width="match_parent"
-        android:id="@+id/welcomeMessage"
-        app:layout_behavior="@string/appbar_scrolling_view_behavior"
-        app:layout_constraintBottom_toBottomOf="parent"
-        app:layout_constraintEnd_toEndOf="parent"
-        android:layout_margin="@dimen/spacing_xlarge"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="parent"
-        android:layout_height="wrap_content">
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center"
-            android:textColor="#9A9A9A"
-            android:text="Sentinel can organize and track many different \npublic keys such as bitcoin addresses or extended \npublic keys
-\n\nYour watch list is empty. Add your first public key to begin tracking with Sentinel
-" />
-    </androidx.core.widget.NestedScrollView>
-
-    <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
-        android:id="@+id/swipeRefreshCollection"
+    <!-- The No Dojo card and the Home content share one scrolling
+         column, so the card takes its own space above the content. -->
+    <LinearLayout
+        android:id="@+id/homeContent"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        app:layout_behavior="@string/appbar_scrolling_view_behavior"
-        app:layout_constraintBottom_toBottomOf="parent"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="parent">
+        android:orientation="vertical"
+        app:layout_behavior="@string/appbar_scrolling_view_behavior">
 
-        <androidx.recyclerview.widget.RecyclerView
-            android:id="@+id/collectionRecyclerView"
+        <!--
+          #223: quiet, non-blocking card shown while no Dojo is paired after
+          setup has started (the setup sheet was dismissed, "Not now", a
+          failed pairing, or backing out of a restore). HomeActivity decides
+          when it shows; it never shows over the first-run choice or the
+          lock screen, and it goes away once a Dojo is paired.
+        -->
+        <com.samourai.sentinel.ui.home.NoDojoCardLayout
+            android:id="@+id/noDojoCard"
             android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:layout_marginTop="8dp"
-            android:clipToPadding="false"
-            android:paddingBottom="144dp" />
-    </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+            android:layout_height="wrap_content"
+            android:layout_marginStart="@dimen/spacing_xlarge"
+            android:layout_marginTop="16dp"
+            android:layout_marginEnd="@dimen/spacing_xlarge"
+            android:background="@drawable/no_dojo_card_background"
+            android:baselineAligned="false"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="16dp"
+            android:paddingEnd="8dp"
+            android:paddingVertical="6dp"
+            android:visibility="gone"
+            tools:visibility="visible">
+
+            <TextView
+                android:id="@+id/noDojoCardText"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/no_dojo_connected"
+                android:textColor="#DDDDDD"
+                android:textSize="13sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/noDojoCardConnect"
+                style="@style/Widget.MaterialComponents.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="0dp"
+                android:paddingHorizontal="8dp"
+                android:text="@string/home_connect_a_dojo"
+                android:textAllCaps="false"
+                android:textColor="@color/green_ui_2"
+                android:textSize="13sp" />
+
+        </com.samourai.sentinel.ui.home.NoDojoCardLayout>
+
+        <!--
+          #917: quiet, non-blocking note while live updates from the Dojo
+          websocket are delayed. It names Tor or the Dojo and goes away
+          once live updates are back. It never blocks an action.
+        -->
+        <TextView
+            android:id="@+id/liveUpdatesNote"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="16dp"
+            android:layout_marginEnd="16dp"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="4dp"
+            android:fontFamily="@font/roboto_mono"
+            android:gravity="center"
+            android:textColor="@color/grey_accent"
+            android:textSize="12sp"
+            android:visibility="gone"
+            tools:visibility="visible" />
+
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1">
+
+            <androidx.core.widget.NestedScrollView
+                android:layout_width="match_parent"
+                android:id="@+id/welcomeMessage"
+                android:layout_margin="@dimen/spacing_xlarge"
+                android:layout_height="wrap_content">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:textColor="#9A9A9A"
+                    android:text="Sentinel can organize and track many different \npublic keys such as bitcoin addresses or extended \npublic keys
+\n\nYour watch list is empty. Add your first public key to begin tracking with Sentinel
+" />
+            </androidx.core.widget.NestedScrollView>
+
+            <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+                android:id="@+id/swipeRefreshCollection"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent">
+
+                <androidx.recyclerview.widget.RecyclerView
+                    android:id="@+id/collectionRecyclerView"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:layout_marginTop="8dp"
+                    android:clipToPadding="false"
+                    android:paddingBottom="144dp" />
+            </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+        </FrameLayout>
+    </LinearLayout>
 
     <!--
       Bottom stack: the FAB sits ABOVE the sync banner so the two can never

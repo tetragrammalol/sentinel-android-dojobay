@@ -158,7 +158,7 @@ class PinMigrationBackupTest {
         assertFalse(bak(dojo).exists())
         assertFalse(tmp(fee).exists())
         assertEquals("current .bak is kept for recovery", utxoBak, bak(utxo).readText())
-        assertEquals(UTXO, PayloadCipher.decrypt(utxoBak, key))
+        assertEquals(UTXO, PayloadCipher.decrypt(utxoBak, key, utxo.name))
         assertNoUnprotectedLeftover(records)
     }
 
@@ -249,7 +249,7 @@ class PinMigrationBackupTest {
             }
             io.reset()
             val key = access.dataKey!!.copyOf()
-            assertEquals("$step", COLLECTIONS_V2, readAnyFormat(collections.file.readText(), key))
+            assertEquals("$step", COLLECTIONS_V2, readAnyFormat(collections.file.readText(), key, collections.name))
             if (step != RewriteStep.DROP_BACKUP) {
                 assertEquals("$step: .bak is untouched before the replacement is verified", COLLECTIONS_V1, bak(collections).readText())
             }
@@ -285,7 +285,7 @@ class PinMigrationBackupTest {
             }
             io.reset()
             val key = access.dataKey!!.copyOf()
-            assertEquals("$step", COLLECTIONS_V2, readAnyFormat(collections.file.readText(), key))
+            assertEquals("$step", COLLECTIONS_V2, readAnyFormat(collections.file.readText(), key, collections.name))
             if (step != RewriteStep.DROP_BACKUP) {
                 assertEquals("$step", oldBak, bak(collections).readText())
             }
@@ -347,7 +347,7 @@ class PinMigrationBackupTest {
             assertEquals("$step", UnlockResult.Success, PinVault(store, access, NoAtRestSealer).unlock(PIN, records))
             io.reset()
             val key = access.dataKey!!.copyOf()
-            assertEquals("$step", COLLECTIONS_V2, readAnyFormat(collections.file.readText(), key))
+            assertEquals("$step", COLLECTIONS_V2, readAnyFormat(collections.file.readText(), key, collections.name))
             assertFalse("$step: no staged copy left behind", tmp(collections).exists())
             if (step == RewriteStep.DROP_BACKUP) {
                 // Replacement verified; only the leftover removal failed.
@@ -602,7 +602,7 @@ class PinMigrationBackupTest {
         assertEquals(null, writerError)
         assertCurrent(collections, access.dataKey!!.copyOf(), COLLECTIONS_NEWEST)
         // The writer rotated the rewritten (encrypted) bytes into .bak.
-        assertEquals(COLLECTIONS_V1, PayloadCipher.decrypt(bak(collections).readText(), access.dataKey!!))
+        assertEquals(COLLECTIONS_V1, PayloadCipher.decrypt(bak(collections).readText(), access.dataKey!!, collections.name))
         assertNoUnprotectedLeftover(records)
     }
 
@@ -789,7 +789,7 @@ class PinMigrationBackupTest {
         io.hook = { step, file ->
             if (step == RewriteStep.REPLACE_VERIFY && file == collections.file) {
                 // Opens with the key, but is not what was staged.
-                writeRaw(file, PayloadCipher.encrypt(COLLECTIONS_NEWEST, access.dataKey!!))
+                writeRaw(file, PayloadCipher.encrypt(COLLECTIONS_NEWEST, access.dataKey!!, file.name))
             }
         }
         try {
@@ -866,7 +866,7 @@ class PinMigrationBackupTest {
         val collections = records[0]
         val store = MemoryPinMaterialStore()
         PinVault(store, access, NoAtRestSealer).enable(PIN)
-        writeRaw(collections.file, PayloadCipher.encrypt(COLLECTIONS_V2, access.dataKey!!))
+        writeRaw(collections.file, PayloadCipher.encrypt(COLLECTIONS_V2, access.dataKey!!, collections.name))
         writeRaw(bak(collections), COLLECTIONS_V1)
         io.fileSyncFailure = IllegalStateException("closed")
         assertFalse(collections.dropUnprotectedLeftovers())
@@ -878,7 +878,7 @@ class PinMigrationBackupTest {
         val dir = tempDir()
         val collections = records(dir)[0]
         PinVault(MemoryPinMaterialStore(), access, NoAtRestSealer).enable(PIN)
-        writeRaw(collections.file, PayloadCipher.encrypt(COLLECTIONS_V2, access.dataKey!!))
+        writeRaw(collections.file, PayloadCipher.encrypt(COLLECTIONS_V2, access.dataKey!!, collections.name))
         writeRaw(bak(collections), COLLECTIONS_V1)
         val cancelled = CancellationException("cancelled")
         io.directorySyncFailure = cancelled
@@ -1105,7 +1105,7 @@ class PinMigrationBackupTest {
             if (!fired && step == RewriteStep.STAGE_WRITE && file == collections.file) {
                 fired = true
                 // A write that landed after the read, with the data key.
-                writeRaw(collections.file, PayloadCipher.encrypt(COLLECTIONS_NEWEST, key))
+                writeRaw(collections.file, PayloadCipher.encrypt(COLLECTIONS_NEWEST, key, collections.name))
             }
         }
         assertTrue(vault.disable(PIN, records))
@@ -1132,7 +1132,7 @@ class PinMigrationBackupTest {
         io.hook = { step, file ->
             if (step == RewriteStep.STAGE_WRITE && file == collections.file && writes < 5) {
                 writes++
-                writeRaw(collections.file, PayloadCipher.encrypt("""{"collections":[{"id":"synthetic-a","label":"w$writes"}]}""", key))
+                writeRaw(collections.file, PayloadCipher.encrypt("""{"collections":[{"id":"synthetic-a","label":"w$writes"}]}""", key, collections.name))
             }
         }
         assertFalse(vault.disable(PIN, records))
@@ -1144,7 +1144,7 @@ class PinMigrationBackupTest {
         assertTrue(PayloadCipher.isModern(collections.file.readText()))
         assertEquals(
             """{"collections":[{"id":"synthetic-a","label":"w2"}]}""",
-            PayloadCipher.decrypt(collections.file.readText(), access.dataKey!!),
+            PayloadCipher.decrypt(collections.file.readText(), access.dataKey!!, collections.name),
         )
     }
 
@@ -1172,7 +1172,7 @@ class PinMigrationBackupTest {
         val collections = records[0]
         val store = MemoryPinMaterialStore()
         PinVault(store, access, NoAtRestSealer).enable(PIN)
-        writeRaw(collections.file, PayloadCipher.encrypt(COLLECTIONS_V2, access.dataKey!!))
+        writeRaw(collections.file, PayloadCipher.encrypt(COLLECTIONS_V2, access.dataKey!!, collections.name))
         writeRaw(bak(collections), COLLECTIONS_V1)
         collections.markProtected()
         clearAccess()
@@ -1318,7 +1318,7 @@ class PinMigrationBackupTest {
     private fun assertCurrent(record: PayloadRecord, key: ByteArray, expected: String) {
         val raw = record.file.readText()
         assertTrue("${record.name} is in the current format", PayloadCipher.isModern(raw))
-        assertEquals(expected, PayloadCipher.decrypt(raw, key))
+        assertEquals(expected, PayloadCipher.decrypt(raw, key, record.name))
     }
 
     /** No plaintext or previous-format copy anywhere beside the payloads. */
@@ -1335,8 +1335,8 @@ class PinMigrationBackupTest {
         }
     }
 
-    private fun readAnyFormat(raw: String, key: ByteArray): String = when {
-        PayloadCipher.isModern(raw) -> PayloadCipher.decrypt(raw, key)
+    private fun readAnyFormat(raw: String, key: ByteArray, fileName: String): String = when {
+        PayloadCipher.isModern(raw) -> PayloadCipher.decrypt(raw, key, fileName)
         isLegacyOpenSslPayload(raw) ->
             AESUtil.decryptSHA256(raw, CharSequenceX(PIN), AESUtil.DefaultPBKDF2HMACSHA256Iterations)
         else -> raw

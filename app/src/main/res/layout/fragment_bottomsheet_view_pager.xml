@@ -21,5 +21,113 @@
         app:layout_constraintVertical_bias="0.995" />
 
 
-</androidx.constraintlayout.widget.ConstraintLayout>
+    <!--
+      #223: the pairing failure page. Shown in place of the pager when a
+      pairing fails while no Dojo is paired, so the sheet stays open with
+      a way back instead of closing on a toast. Every text is fixed; the
+      reason line is one of a few static strings, never an address or
+      exception text. The spacing follows the first Dojo setup page;
+      its buttons sit 16dp inside the 16dp body margins, so 32dp in all.
+    -->
+    <LinearLayout
+        android:id="@+id/dojoSetupFailure"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingBottom="16dp"
+        android:visibility="gone"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent"
+        tools:visibility="visible">
 
+        <TextView
+            android:id="@+id/dojoSetupFailureTitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="16dp"
+            android:layout_marginTop="16dp"
+            android:layout_marginEnd="16dp"
+            android:gravity="center"
+            android:lineSpacingExtra="2sp"
+            android:text="@string/dojo_setup_failed_title"
+            android:textAppearance="@style/TextAppearance.AppCompat.Medium"
+            android:textColor="@color/white"
+            android:textStyle="bold" />
+
+        <View
+            android:id="@+id/dojoSetupFailureDivider"
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginTop="10dp"
+            android:layout_marginBottom="8dp"
+            android:background="#4F808080" />
+
+        <!-- 10dp + 1dp + 8dp + 21dp puts the body 40dp below the title,
+             as on the first page, whether or not a reason is known. -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="16dp"
+            android:layout_marginTop="21dp"
+            android:layout_marginEnd="16dp"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/dojoSetupFailureReason"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:visibility="gone"
+                tools:text="@string/dojo_setup_failed_reason_tor"
+                tools:visibility="visible" />
+
+            <TextView
+                android:id="@+id/dojoSetupFailureBody"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/dojo_setup_failed_body" />
+
+        </LinearLayout>
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/dojoSetupFailureTryAgain"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="32dp"
+            android:layout_marginTop="32dp"
+            android:layout_marginEnd="32dp"
+            android:text="@string/dojo_setup_try_again"
+            android:textAllCaps="false"
+            android:textColor="@color/white"
+            app:backgroundTint="@color/grey_accent" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/dojoSetupFailureChooseAnother"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="32dp"
+            android:layout_marginTop="8dp"
+            android:layout_marginEnd="32dp"
+            android:text="@string/dojo_setup_choose_another"
+            android:textAllCaps="false"
+            android:textColor="@color/white"
+            app:backgroundTint="@color/grey_accent" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/dojoSetupFailureNotNow"
+            style="@style/Widget.MaterialComponents.Button.TextButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="32dp"
+            android:layout_marginTop="8dp"
+            android:layout_marginEnd="32dp"
+            android:text="@string/dojo_setup_not_now"
+            android:textAllCaps="false"
+            android:textColor="@color/green_ui_2" />
+
+    </LinearLayout>
+
+</androidx.constraintlayout.widget.ConstraintLayout>

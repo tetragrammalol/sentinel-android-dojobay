@@ -1,7 +1,6 @@
 package com.samourai.sentinel.ui.dojo
 
 import android.app.Dialog
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
@@ -27,6 +26,7 @@ import com.samourai.sentinel.core.DojoReportedVersion
 import com.samourai.sentinel.helpers.JsonSource
 import com.samourai.sentinel.helpers.SafeJson
 import com.samourai.sentinel.ui.utils.PrefsUtil
+import com.samourai.sentinel.ui.utils.SensitiveClipboard
 import com.samourai.sentinel.ui.views.GenericBottomSheet
 import com.samourai.sentinel.ui.views.keepScreenshotsBlocked
 import org.json.JSONObject
@@ -218,7 +218,8 @@ class DojoCredentialsBottomSheet : GenericBottomSheet() {
     private fun copyToClipboard(label: String, value: String) {
         val clipboard =
             requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText(label, value))
+        // #789: pairing payload, API key, and error line stay out of clipboard previews.
+        SensitiveClipboard.copy(context, clipboard, SensitiveClipboard.sensitivePlainText(label, value))
         Toast.makeText(requireContext(), R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show()
     }
 

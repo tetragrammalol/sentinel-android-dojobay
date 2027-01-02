@@ -590,6 +590,127 @@ class PayloadRecord internal constructor(
         }
     }
 
+    /**
+     * #818: crash-safe rewrite under an explicit [newKey] (used during data
+     * key rotation before [newKey] is installed as the active session key).
+     * Follows the same stage -> fsync -> verify -> atomic rename -> verify ->
+     * folder fsync -> drop old .bak sequence as [rewriteProtected].
+     */
+    internal fun rewriteWithKey(expectedRaw: String, value: String, newKey: ByteArray) {
+        val session = AccessFactory.getInstance(null).payloadSession
+        if (!session.enter()) throw PayloadLockedException()
+        try {
+            lockFor(file).withLock {
+                checkUnchanged(expectedRaw)
+                val encrypted = PayloadCipher.encrypt(value, newKey, name)
+                try {
+                    file.parentFile?.mkdirs()
+                    fault(RewriteStep.STAGE_WRITE)
+                    FileOutputStream(tempFile).use { out ->
+                        out.write(encrypted.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                    io.syncFile(tempFile)
+                    fault(RewriteStep.STAGE_VERIFY)
+                    val staged = tempFile.readText()
+                    if (staged != encrypted || PayloadCipher.decrypt(staged, newKey, name) != value) {
+                        throw PayloadReadException("Verification of staged key-rotation write for $name failed")
+                    }
+                    checkUnchanged(expectedRaw)
+                    markProtected()
+                    fault(RewriteStep.REPLACE)
+                    if (!io.rename(tempFile, file)) {
+                        throw PayloadReadException("Unable to replace $name during key rotation")
+                    }
+                } catch (e: PayloadLockedException) {
+                    tempFile.delete()
+                    throw e
+                } catch (e: Exception) {
+                    tempFile.delete()
+                    if (e is PayloadReadException) throw e
+                    throw PayloadReadException("Unable to rotate $name", e)
+                }
+                val written = try {
+                    fault(RewriteStep.REPLACE_VERIFY)
+                    PayloadCipher.decrypt(file.readText(), newKey, name)
+                } catch (e: PayloadLockedException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw PayloadReadException("Rotated $name could not be read back", e)
+                }
+                if (written != value) {
+                    throw PayloadReadException("Rotated $name did not read back")
+                }
+                if (!syncFolder()) {
+                    return@withLock
+                }
+                try {
+                    fault(RewriteStep.DROP_BACKUP)
+                    if (!removeBackup()) {
+                        Timber.w("Could not remove the previous-key backup of $name")
+                    }
+                    tempFile.delete()
+                    syncFolder()
+                } catch (e: IOException) {
+                    Timber.w(e, "Could not remove the previous-key backup of $name")
+                } catch (e: SecurityException) {
+                    Timber.w(e, "Could not remove the previous-key backup of $name")
+                }
+            }
+        } finally {
+            session.exit()
+        }
+    }
+
+    /**
+     * #818: removes any temp file and any backup file that does not decrypt
+     * under [key], only after proving the live primary decrypts under [key].
+     */
+    internal fun dropBackupNotReadableWith(key: ByteArray): Boolean {
+        lockFor(file).withLock {
+            if (!backupFile.exists() && !tempFile.exists()) return true
+            val liveOk = try {
+                file.isFile && file.length() > 0 &&
+                    PayloadCipher.decrypt(file.readText(), key, name).isNotEmpty()
+            } catch (e: Exception) {
+                false
+            }
+            if (!liveOk) return false
+            try {
+                if (tempFile.exists()) io.delete(tempFile)
+                if (backupFile.exists()) {
+                    val bakReadableWithKey = try {
+                        PayloadCipher.decrypt(backupFile.readText(), key, name)
+                        true
+                    } catch (e: Exception) {
+                        false
+                    }
+                    if (!bakReadableWithKey && syncLiveFile() && syncFolder()) {
+                        removeBackup()
+                        syncFolder()
+                    }
+                }
+            } catch (e: IOException) {
+                Timber.w(e, "Could not remove old-key leftovers of $name")
+            } catch (e: SecurityException) {
+                Timber.w(e, "Could not remove old-key leftovers of $name")
+            }
+            return !tempFile.exists() && !hasBackupNotReadableWith(key)
+        }
+    }
+
+    private fun hasBackupNotReadableWith(key: ByteArray): Boolean {
+        if (!backupFile.exists() || backupFile.length() == 0L) return false
+        return try {
+            PayloadCipher.decrypt(backupFile.readText(), key, name)
+            false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            true
+        }
+    }
+
     private fun checkUnchanged(expectedRaw: String) {
         val current = if (file.exists()) file.readText() else ""
         if (current != expectedRaw) {
@@ -714,7 +835,7 @@ class PayloadRecord internal constructor(
             val key = access.dataKey?.copyOf()
             try {
                 if (key != null && key.isNotEmpty()) {
-                    return PayloadCipher.encrypt(value, key)
+                    return PayloadCipher.encrypt(value, key, name)
                 }
                 // A PIN-configured process writes with the data key. The previous
                 // format is still readable, but new bytes are not written that way.
@@ -745,7 +866,7 @@ class PayloadRecord internal constructor(
                             "Payload $name is encrypted but the data key is not unlocked"
                         )
                     }
-                    return PayloadCipher.decrypt(value, key)
+                    return PayloadCipher.decrypt(value, key, name)
                 } finally {
                     key?.fill(0)
                 }

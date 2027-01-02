@@ -10,17 +10,24 @@ import java.security.SecureRandom
 /**
  * Versioned backup envelope.
  *
- * Format 3 is AES-256-GCM with a key from Argon2id. The header carries the
- * KDF profile that produced the key. Older envelopes stay readable:
- * version 1 uses the historical PBKDF2 count, and every later legacy
- * envelope uses [AESUtil.DefaultPBKDF2HMACSHA256Iterations], the same count
- * export used for that format. [com.samourai.sentinel.util.ExportImportUtil]
- * opens both current and legacy sentinel backups through here so the two
- * decrypt paths cannot pick different counts (#278).
+ * Format 4 is AES-256-GCM with a key from Argon2id and AEAD associated data
+ * binding the envelope format, app version, declared network, and KDF profile.
+ * Format 3 is the earlier AES-256-GCM format (no AAD) written by 6.0 and 6.1,
+ * kept readable so every previously shipped backup still opens.
+ * Older legacy envelopes stay readable: version 1 uses the historical PBKDF2
+ * count, and every later legacy envelope uses
+ * [AESUtil.DefaultPBKDF2HMACSHA256Iterations], the same count export used for
+ * that format. [com.samourai.sentinel.util.ExportImportUtil] opens both
+ * current and legacy sentinel backups through here so the two decrypt paths
+ * cannot pick different counts (#278).
  */
 object BackupCodec {
 
-    const val FORMAT_AES_GCM = 3
+    /** Previous AES-256-GCM format (no AAD), kept readable for 6.0 / 6.1 backups. */
+    const val FORMAT_AES_GCM_V3 = 3
+
+    /** Current AES-256-GCM format with AEAD associated data (#793). */
+    const val FORMAT_AES_GCM = 4
 
     private const val KDF_ARGON2ID = "argon2id"
     private const val AES_BLOCK_BYTES = 16
@@ -32,12 +39,40 @@ object BackupCodec {
     private val SALTED_PREFIX = "Salted__".toByteArray(Charsets.US_ASCII)
     private val random = SecureRandom()
 
+    /** Test-only hook to observe password characters and simulate derivation failures. */
+    @Volatile
+    private var beforeDeriveForTest: ((CharArray) -> Unit)? = null
+
+    fun backupAad(
+        format: Int,
+        version: Int,
+        declaredNetwork: String?,
+        kdf: String,
+        memoryKiB: Int,
+        iterations: Int,
+        parallelism: Int,
+    ): ByteArray {
+        val network = declaredNetwork ?: ""
+        return (
+            "sentinel-backup\u0000" +
+                "format=$format\u0000" +
+                "version=$version\u0000" +
+                "network=$network\u0000" +
+                "kdf=$kdf\u0000" +
+                "m=$memoryKiB\u0000" +
+                "t=$iterations\u0000" +
+                "p=$parallelism"
+            ).toByteArray(Charsets.UTF_8)
+    }
+
     /**
      * #404: optional network declaration for the envelope, written beside
      * format/version/time. Only a unanimous keychain produces a value; a
      * mixed or empty one passes null and nothing is written - absent
-     * means absent, readers must not guess. No format bump: older readers
-     * ignore the extra key, and no decrypt arm changes.
+     * means absent, readers must not guess.
+     *
+     * #793: writes format 4 with AEAD associated data binding format,
+     * version, declared network, and the KDF profile.
      */
     fun encrypt(
         plaintext: String,
@@ -49,27 +84,44 @@ object BackupCodec {
         if (password.isEmpty()) {
             throw BackupDecryptException("Password is empty")
         }
+        val normalizedNetwork = if (declaredNetwork == "mainnet" || declaredNetwork == "testnet") {
+            declaredNetwork
+        } else {
+            null
+        }
         val salt = ByteArray(16)
         random.nextBytes(salt)
         val passwordChars = password.toCharArray()
-        val key = Argon2Kdf.derive(
-            passwordChars,
-            salt,
-            Argon2Kdf.BACKUP_MEMORY_KIB,
-            Argon2Kdf.BACKUP_ITERATIONS,
-            Argon2Kdf.BACKUP_PARALLELISM,
-            AesGcm.KEY_LEN
-        )
+        var derivedKey: ByteArray? = null
         try {
-            val blob = AesGcm.encrypt(key, plaintext.toByteArray(Charsets.UTF_8))
+            beforeDeriveForTest?.invoke(passwordChars)
+            val key = Argon2Kdf.derive(
+                passwordChars,
+                salt,
+                Argon2Kdf.BACKUP_MEMORY_KIB,
+                Argon2Kdf.BACKUP_ITERATIONS,
+                Argon2Kdf.BACKUP_PARALLELISM,
+                AesGcm.KEY_LEN
+            )
+            derivedKey = key
+            val aad = backupAad(
+                format = FORMAT_AES_GCM,
+                version = appVersionCode,
+                declaredNetwork = normalizedNetwork,
+                kdf = KDF_ARGON2ID,
+                memoryKiB = Argon2Kdf.BACKUP_MEMORY_KIB,
+                iterations = Argon2Kdf.BACKUP_ITERATIONS,
+                parallelism = Argon2Kdf.BACKUP_PARALLELISM,
+            )
+            val blob = AesGcm.encrypt(key, plaintext.toByteArray(Charsets.UTF_8), aad)
             val envelope = JSONObject()
                 .put("format", FORMAT_AES_GCM)
                 .put("version", appVersionCode)
                 .put("time", nowMillis)
             // #404: write-site guard - only the two contract values ever
             // land in the envelope, whatever a future caller passes.
-            if (declaredNetwork == "mainnet" || declaredNetwork == "testnet") {
-                envelope.put("network", declaredNetwork)
+            if (normalizedNetwork != null) {
+                envelope.put("network", normalizedNetwork)
             }
             return envelope
                 .put("kdf", KDF_ARGON2ID)
@@ -81,7 +133,7 @@ object BackupCodec {
                 .toString()
         } finally {
             passwordChars.fill('\u0000')
-            key.fill(0)
+            derivedKey?.fill(0)
         }
     }
 
@@ -101,16 +153,20 @@ object BackupCodec {
         if (json.has("format")) {
             val format = intField(json, "format")
                 ?: throw BackupCorruptException("Invalid backup format")
-            if (format != FORMAT_AES_GCM) {
+            if (format != FORMAT_AES_GCM && format != FORMAT_AES_GCM_V3) {
                 throw BackupCorruptException("Unsupported backup format")
             }
-            validateCurrentEnvelope(json, rawPayload)
+            validateCurrentEnvelope(json, format, rawPayload)
             return
         }
         validateLegacyEnvelope(json, rawPayload)
     }
 
     private data class CurrentEnvelopeParams(
+        val format: Int,
+        val version: Int?,
+        val declaredNetwork: String?,
+        val kdf: String,
         val memoryKiB: Int,
         val iterations: Int,
         val parallelism: Int,
@@ -118,34 +174,60 @@ object BackupCodec {
         val blob: ByteArray,
     )
 
-    private fun validateCurrentEnvelope(json: JSONObject, rawPayload: String) {
-        parseCurrentEnvelope(json, rawPayload)
+    private fun validateCurrentEnvelope(json: JSONObject, format: Int, rawPayload: String) {
+        parseCurrentEnvelope(json, format, rawPayload)
     }
 
-    private fun parseCurrentEnvelope(json: JSONObject, rawPayload: String): CurrentEnvelopeParams {
-        if (json.opt("kdf") as? String != KDF_ARGON2ID) {
+    private fun parseCurrentEnvelope(
+        json: JSONObject,
+        format: Int,
+        rawPayload: String,
+    ): CurrentEnvelopeParams {
+        val kdf = json.opt("kdf") as? String
+        if (kdf != KDF_ARGON2ID) {
             throw BackupCorruptException("Unsupported backup KDF")
         }
         val memoryKiB = intField(json, "memoryKiB") ?: -1
         val iterations = intField(json, "iterations") ?: -1
         val parallelism = intField(json, "parallelism") ?: -1
-        if (memoryKiB < 8 * 1024 || memoryKiB > Argon2Kdf.BACKUP_MEMORY_KIB ||
-            iterations < 1 || iterations > Argon2Kdf.BACKUP_ITERATIONS ||
-            parallelism < 1 || parallelism > Argon2Kdf.BACKUP_PARALLELISM
-        ) {
+        // #793 / #609: allow-list check before any decoding or KDF allocation.
+        if (!Argon2Kdf.isAllowedBackupProfile(memoryKiB, iterations, parallelism)) {
             throw BackupCorruptException("Unsupported backup KDF profile")
+        }
+        val version = intField(json, "version")
+        val declaredNetwork = if (json.has("network") && !json.isNull("network")) {
+            val net = json.opt("network") as? String
+            if (format == FORMAT_AES_GCM && net != "mainnet" && net != "testnet") {
+                throw BackupCorruptException("Unsupported backup network")
+            }
+            net
+        } else {
+            null
+        }
+        if (format == FORMAT_AES_GCM && version == null) {
+            throw BackupCorruptException("Invalid backup version")
         }
         val rawSalt = json.opt("salt") as? String
             ?: throw BackupCorruptException("Unsupported backup salt")
         val salt = decodeStrictBase64(rawSalt)
-        if (salt.size < 16 || salt.size > 64) {
+        if (salt.size < Argon2Kdf.MIN_SALT_LEN || salt.size > Argon2Kdf.MAX_SALT_LEN) {
             throw BackupCorruptException("Unsupported backup salt")
         }
         val blob = decodeStrictBase64(rawPayload)
         if (blob.size < GCM_MIN_BYTES) {
             throw BackupCorruptException("Truncated backup payload")
         }
-        return CurrentEnvelopeParams(memoryKiB, iterations, parallelism, salt, blob)
+        return CurrentEnvelopeParams(
+            format = format,
+            version = version,
+            declaredNetwork = declaredNetwork,
+            kdf = kdf,
+            memoryKiB = memoryKiB,
+            iterations = iterations,
+            parallelism = parallelism,
+            salt = salt,
+            blob = blob,
+        )
     }
 
     private fun validateLegacyEnvelope(json: JSONObject, rawPayload: String) {
@@ -188,8 +270,9 @@ object BackupCodec {
         if (password.isEmpty()) {
             throw BackupDecryptException("Password is empty")
         }
-        if (json.optInt("format", 0) == FORMAT_AES_GCM) {
-            return DecryptedEnvelope(decryptCurrent(json, password), authenticated = true)
+        val format = intField(json, "format")
+        if (format == FORMAT_AES_GCM || format == FORMAT_AES_GCM_V3) {
+            return DecryptedEnvelope(decryptCurrent(json, format, password), authenticated = true)
         }
         return DecryptedEnvelope(
             decryptLegacy(json.getString("payload"), json.getInt("version"), password),
@@ -197,25 +280,41 @@ object BackupCodec {
         )
     }
 
-    private fun decryptCurrent(json: JSONObject, password: String): String {
-        val params = parseCurrentEnvelope(json, json.optString("payload"))
+    private fun decryptCurrent(json: JSONObject, format: Int, password: String): String {
+        val params = parseCurrentEnvelope(json, format, json.optString("payload"))
         val passwordChars = password.toCharArray()
-        val key = Argon2Kdf.derive(
-            passwordChars,
-            params.salt,
-            params.memoryKiB,
-            params.iterations,
-            params.parallelism,
-            AesGcm.KEY_LEN
-        )
+        var derivedKey: ByteArray? = null
         try {
-            val plain = AesGcm.decrypt(key, params.blob)
+            beforeDeriveForTest?.invoke(passwordChars)
+            val key = Argon2Kdf.derive(
+                passwordChars,
+                params.salt,
+                params.memoryKiB,
+                params.iterations,
+                params.parallelism,
+                AesGcm.KEY_LEN
+            )
+            derivedKey = key
+            val aad = if (params.format == FORMAT_AES_GCM) {
+                backupAad(
+                    format = params.format,
+                    version = params.version!!,
+                    declaredNetwork = params.declaredNetwork,
+                    kdf = params.kdf,
+                    memoryKiB = params.memoryKiB,
+                    iterations = params.iterations,
+                    parallelism = params.parallelism,
+                )
+            } else {
+                null
+            }
+            val plain = AesGcm.decrypt(key, params.blob, aad)
             return String(plain, Charsets.UTF_8)
         } catch (e: AuthTagException) {
             throw BackupDecryptException("Authentication check failed", e)
         } finally {
             passwordChars.fill('\u0000')
-            key.fill(0)
+            derivedKey?.fill(0)
         }
     }
 

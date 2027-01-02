@@ -90,7 +90,9 @@
                 android:gravity="center"
                 android:textColor="@color/grey_accent"
                 android:textSize="12sp"
-                android:visibility="gone" />
+                android:minLines="2"
+                android:importantForAccessibility="noHideDescendants"
+                android:visibility="invisible" />
 
             <LinearLayout
                 android:id="@+id/advance_button"

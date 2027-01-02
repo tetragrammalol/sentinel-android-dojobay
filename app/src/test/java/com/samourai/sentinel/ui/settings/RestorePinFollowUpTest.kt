@@ -82,7 +82,7 @@ class RestorePinFollowUpTest {
             val material = store.pinKeyMaterial!!
             val wrap = JSONObject(material)
             assertEquals("argon2id", wrap.getString("kdf"))
-            assertEquals(1, wrap.getInt("v"))
+            assertEquals(PinVault.WRAP_VERSION_V2, wrap.getInt("v"))
             assertFalse(material.contains(NEW_PIN))
             assertTrue(PayloadCipher.isModern(record.file.readText()))
             assertEquals(plain, record.decrypt(record.file.readText()))

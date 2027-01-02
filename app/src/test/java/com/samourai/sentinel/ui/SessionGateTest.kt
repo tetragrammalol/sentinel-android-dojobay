@@ -54,7 +54,8 @@ class SessionGateTest {
             ?: error("ui sources not found from ${File(".").absolutePath}")
         val offenders = root.walkTopDown().filter { it.extension == "kt" }.mapNotNull { file ->
             val text = file.readText()
-            if (!text.contains(": SentinelActivity")) return@mapNotNull null
+            // Match activity declarations, not functions that take a SentinelActivity.
+            if (!Regex(""":\s*SentinelActivity\s*\(""").containsMatchIn(text)) return@mapNotNull null
             if (file.name == "SentinelActivity.kt") return@mapNotNull null
             val overridesOnCreate = text.contains("override fun onCreate(savedInstanceState: Bundle?)")
             val waits = text.contains("override fun onCreateAdmitted(savedInstanceState: Bundle?)")

@@ -2,7 +2,6 @@ package com.samourai.sentinel.ui.collectionDetails.send
 
 import android.Manifest
 import android.app.Activity
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -52,6 +51,7 @@ import com.samourai.sentinel.ui.broadcast.BroadcastTx
 import com.samourai.sentinel.ui.utils.AndroidUtil
 import com.samourai.sentinel.ui.utils.PermissionResult
 import com.samourai.sentinel.ui.utils.PrefsUtil
+import com.samourai.sentinel.ui.utils.SensitiveClipboard
 import com.samourai.sentinel.ui.utils.permissionResultOf
 import com.samourai.sentinel.ui.utils.hideKeyboard
 import com.samourai.sentinel.ui.views.codeScanner.CameraFragmentBottomSheet
@@ -443,10 +443,9 @@ class SendFragment : Fragment() {
                 return@setOnClickListener
             }
             val cm = context?.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager?
-            val clipData = ClipData
-                    .newPlainText("PSBT", psbt)
+            val clipData = SensitiveClipboard.sensitivePlainText("PSBT", psbt)
             if (cm != null) {
-                cm.setPrimaryClip(clipData)
+                SensitiveClipboard.copy(context, cm, clipData)
                 Toast.makeText(context, getString(R.string.copied_to_clipboard), Toast.LENGTH_SHORT)
                         .show()
             }
